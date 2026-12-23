@@ -25,6 +25,11 @@ Open [localhost:8088](http://localhost:8088). Local rooms use Node and WebSocket
 
 Read the [amended upstream license](LICENSE) before use. Keep generated data local.
 
+# Known Issues
+* Main Menu has a CSS bug that covers numBots
+* Forge doesn't work right now
+* Some objects, like traffic cones, don't have physics
+
 # Attributions
 * halo 3 decomp: https://github.com/summers-aaron/halo-3
 * Halo 3
