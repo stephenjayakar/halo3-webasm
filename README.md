@@ -24,3 +24,7 @@ Open [localhost:8088](http://localhost:8088). Local rooms use Node and WebSocket
 | Extra modes | [Enable Gun Game and One in the Chamber](BUILD.md#optional-inputs) with your own scripts. |
 
 Read the [amended upstream license](LICENSE) before use. Keep generated data local.
+
+# Attributions
+* halo 3 decomp: https://github.com/summers-aaron/halo-3
+* Halo 3
