@@ -1,0 +1,85 @@
+// The original exposure history and transition run unmodified on the
+// simulation clock. Only the Xbox surface lock and TLS fields change here.
+namespace camera_bridge {
+#ifndef FLT_MAX
+constexpr float FLT_MAX=__FLT_MAX__;
+#endif
+static void _blkmov(void *destination,const void *source,unsigned long length) {
+    // The original overlapping forward copy fills 59 entries from sample 0.
+    auto *dest=static_cast<float *>(destination);
+    auto *src=static_cast<const float *>(source);
+    for(unsigned long i=0;i<length/sizeof(float);++i) dest[i]=src[i];
+}
+// @source source/render/camera_fx_values.h|class c_exposure|}
+;
+static_assert(sizeof(c_exposure)==sizeof(long)*3+sizeof(float)*63+(sizeof(long)==8?4:0));
+struct clock_t { int ticks_per_second; };
+static constexpr clock_t ticks{30};
+static constexpr const clock_t *tls_game_time_globals() {return &ticks;}
+// @source source/render/camera_fx_settings.cpp|float c_exposure::get_min_historic_exposure(|}
+// @source source/render/camera_fx_settings.cpp|float c_exposure::get_max_historic_exposure(|}
+// @source source/render/camera_fx_settings.cpp|static __forceinline void camera_fx_settings_update_exposure_buffer(|}
+
+struct s_camera_fx_globals {
+    unsigned flags;
+    float current_a,current_b,exposure_offset;
+};
+// Native tests run multiple independent simulations. The browser has an
+// isolated memory per WebAssembly instance.
+#ifdef __wasm__
+#define H3_CAMERA_FX_LOCAL
+#else
+#define H3_CAMERA_FX_LOCAL thread_local
+#endif
+static H3_CAMERA_FX_LOCAL s_camera_fx_globals globals{};
+static H3_CAMERA_FX_LOCAL auto *const camera_fx_globals=&globals;
+struct c_screen_postprocess {
+    struct settings {float exposure; bool exposure_adapt_instantly;};
+    static constexpr settings x_editable_settings{1.0f,false};
+};
+struct c_camera_fx_settings {
+    struct s_real_exposure_parameter {
+        float interpolation,history_seconds,log_intensity;
+        s_camera_fx_globals *camera_fx_globals;
+// @source source/render/camera_fx_settings_types.h|void calculate_new_value(c_exposure &exposure, unsigned long flags,|;
+    };
+};
+// @source source/render/camera_fx_settings.cpp|void c_camera_fx_settings::s_real_exposure_parameter::calculate_new_value(|char *pixels = 0;
+        // WebGL returns this value asynchronously from exposure_downsample.
+        float measured=-log_intensity;
+// @source source/render/camera_fx_settings.cpp|target = adjusted + measured;|template <class T>
+
+struct c_camera_fx_values {float current,exposure_boost;};
+static constexpr float g_postprocess_exposure_offset=0;
+extern "C" double h3_pow(double,double);
+static double pow(double x,double y){return h3_pow(x,y);}
+// @source source/render/views/render_player_view.cpp|float render_player_view_compute_exposure(|}
+
+extern "C" float h3_exposure_scale(float ev) {
+    c_camera_fx_values fx{ev,0};
+    return render_player_view_compute_exposure(&fx);
+}
+
+extern "C" void h3_exposure_start(c_exposure *self,float ev) {
+    self->next_index=0;
+    self->index0=self->surface=-1;
+    self->previous=0;
+    self->set_exposure(ev);
+}
+
+extern "C" float h3_exposure_tick(c_exposure *self,float measured,float previous,
+                                  unsigned flags,float target,float adjustment,
+                                  float minimum,float maximum,float blend,float delay,bool instant) {
+    // WebGL fences can complete later than the original two-frame delay.
+    // Keep the sampled frame's EV paired with its log intensity.
+    self->previous=previous;
+    // Let the browser warm the camera during the existing loading frames
+    // with the controller's instant_autoexposure branch. No global writes.
+    s_camera_fx_globals sample_globals{instant?1u:0u};
+    c_camera_fx_settings::s_real_exposure_parameter param{blend,delay,measured,&sample_globals};
+    param.calculate_new_value(*self,flags,target,adjustment,minimum,maximum);
+    return self->current;
+}
+}
+
+#undef H3_CAMERA_FX_LOCAL

@@ -1,0 +1,301 @@
+// The clwd widget has no gameplay authority. Its input is the weapon's
+// bounding sphere, velocity, and current render-model marker positions.
+// Execute cloth.cpp at game tick time. Keep the local cosmetic RNG separate
+// from the deterministic simulation seed used by both network peers.
+#pragma push_macro("game_globals")
+#undef game_globals
+#pragma push_macro("PIN")
+#undef PIN
+#pragma push_macro("TAG_GET")
+#undef TAG_GET
+#pragma push_macro("TAG_BLOCK_GET_ELEMENT")
+#undef TAG_BLOCK_GET_ELEMENT
+#pragma push_macro("fabs")
+#undef fabs
+#pragma push_macro("sqrt")
+#undef sqrt
+#pragma push_macro("ceilf")
+#undef ceilf
+#pragma push_macro("sin")
+#undef sin
+#pragma push_macro("cos")
+#undef cos
+#pragma push_macro("acos")
+#undef acos
+#pragma push_macro("memcpy")
+#undef memcpy
+#pragma push_macro("memset")
+#undef memset
+#pragma push_macro("offsetof")
+#undef offsetof
+#pragma push_macro("global_up3d")
+#undef global_up3d
+#pragma push_macro("global_left3d")
+#undef global_left3d
+#pragma push_macro("global_origin3d")
+#undef global_origin3d
+#pragma push_macro("global_zero_vector3d")
+#undef global_zero_vector3d
+#pragma push_macro("game_time_globals")
+#undef game_time_globals
+
+#define PIN(v,l,h) (((v)<(l)) ? (l) : ((v)>(h) ? (h) : (v)))
+#define fabs __builtin_fabs
+#define sqrt __builtin_sqrt
+#define ceilf __builtin_ceilf
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+#define offsetof __builtin_offsetof
+namespace match_cloth {
+#ifdef __wasm__
+#define CLOTH_LOCAL
+#else
+#define CLOTH_LOCAL thread_local
+#endif
+struct real_point3d { union { struct {float x,y,z;}; float n[3]; }; };
+struct real_point2d { float x,y; };
+struct real_matrix4x3 { real_vector3d forward,left,up; real_point3d position; };
+static constexpr real_matrix4x3 k_real_math_identity_matrix_storage{{{1,0,0}},{{0,1,0}},{{0,0,1}},{}};
+static constexpr real_point3d k_real_math_origin3d{};
+static constexpr real_vector3d zero{};
+static constexpr const auto *global_up3d=&k_real_math_identity_matrix_storage.up;
+static constexpr const auto *global_left3d=&k_real_math_identity_matrix_storage.left;
+static constexpr const auto *global_zero_vector3d=&zero;
+static constexpr const auto *global_origin3d=&k_real_math_origin3d;
+extern "C" double h3_cloth_sin(double), h3_cloth_cos(double), h3_cloth_acos(double);
+#define sin h3_cloth_sin
+#define cos h3_cloth_cos
+#define acos h3_cloth_acos
+// @source source/math/real_math.h|static __forceinline float square_root(float x)|}
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline float magnitude3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_point3d *point_from_line3d(const real_point3d *point,|}
+// @source source/math/real_math.h|static __forceinline float real_pin(float x, float lo, float hi)|}
+// @source source/math/real_math.cpp|float k_pi_global =|;
+// @source source/math/real_math.cpp|static __forceinline float real_math_arccosine_clamped(float x)|}
+// @source source/math/real_math.cpp|float angle_between_vectors3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math_functions.h|    real_vector3d *rotate_vector_about_axis(real_vector3d *vector, const real_vector3d *axis, float sine, float cosine)|}
+// @source source/math/real_math.cpp|void component_vectors_from_normal3d(|}
+static const real_vector3d *const global_random_directions = ::k_random_direction_table;
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(|}
+// @source source/math/random_math_range.h|static __forceinline unsigned short _random(|}
+// @source source/math/random_math_range.h|static __forceinline short _random_range(|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, const char *file,|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, float lower,|}
+
+// VMX128 XMDHENN3 boundary. widgets.cpp::get_real_vector3d uses three
+// signed 10/11/11 fields. __vrfin rounds to nearest with ties to even.
+// @source source/geometry/geometry_sampling.cpp|const unsigned int k_dhenn3_unpack_scale[4] =|;
+// @source source/geometry/geometry_sampling.cpp|const unsigned int k_dhenn3_unpack_shift[4] =|;
+// @source source/rasterizer/rasterizer_resource_definitions.cpp|static __forceinline float rasterizer_resource_definitions_clamp(|}
+struct XMVECTOR { float v[4]; };
+struct XMDHENN3 { unsigned long v; };
+static void rasterizer_resource_definitions_store_dhenn3(XMDHENN3 *d, XMVECTOR v) {
+    d->v=0;
+    for (int i=0; i<3; ++i) {
+        unsigned bits=32-(k_dhenn3_unpack_shift[i]>>16);
+        unsigned offset=32-(k_dhenn3_unpack_shift[i]&31)-bits;
+        float x=v.v[i]*float((1<<(bits-1))-1);
+        d->v |= (static_cast<unsigned>(static_cast<int>(__builtin_nearbyintf(x))) & ((1u<<bits)-1)) << offset;
+    }
+}
+// @source source/rasterizer/rasterizer_resource_definitions.cpp|extern "C" unsigned long rasterizer_pack_vector_dhenn3(|}
+struct c_dword_unit_vector {
+    unsigned long m_compressed;
+    void get_real_vector3d(real_vector3d *v) const {
+        for (int i=0;i<3;++i) {
+            unsigned shifts=k_dhenn3_unpack_shift[i];
+            int n=int(m_compressed<<(shifts&31))>>(shifts>>16);
+            v->n[i]=float(n)*__builtin_bit_cast(float,k_dhenn3_unpack_scale[i]);
+        }
+        normalize3d(v);
+    }
+};
+struct s_tag_reference { unsigned data[4]; };
+struct s_tag_block { int count, offset, unused; };
+struct s_datum_header { short identifier; };
+template<int N> struct c_static_flags {
+    unsigned m_storage[(N+31)/32];
+    bool test(int bit) const {return !!(m_storage[bit>>5] & (1u<<(bit&31)));}
+    void clear(){memset(m_storage,0,sizeof m_storage);}
+};
+// @source source/objects/cloth_definition.h|struct s_cloth_definition_vertex|#endif
+// @source source/objects/widgets/cloth.cpp|struct s_cloth_sim_vertex|namespace
+enum {
+// @source source/objects/widgets/cloth.cpp|k_maximum_cloth_attachments =|};
+};
+
+struct object_marker { real_matrix4x3 matrix; };
+struct ObjectInputs {
+    real_point3d center;
+    real_vector3d velocity;
+    real_point3d positions[4];
+};
+struct s_director_storage {
+    struct {real_point3d position; real_vector3d forward; float focus_distance;} stored_command;
+    const s_director_storage *get_director()const{return this;}
+};
+struct Camera {s_director_storage directors[1];};
+struct Observers {struct {struct {float field_of_view_scale;}camera_result;}blocks[1];};
+struct game_globals_storage {bool in_progress,initializing,active;};
+struct s_data_array {s_cloth_datum slots[8];};
+struct Time {int time,ticks_per_second;};
+struct RenderVertex {real_point3d pos;real_vector3d normal;real_point2d uv;};
+struct FlagTag {
+    s_cloth_definition def;
+    s_cloth_definition_vertex vertices[64];
+    short indices[294];
+    s_cloth_attachment_edge edges[252];
+};
+static_assert(sizeof(FlagTag)==4032 && sizeof(ObjectInputs)==72 && sizeof(RenderVertex)==32);
+struct Wind {
+// @source source/objects/widgets/cloth.cpp|unsigned long g_cloth_wind_direction_guard;|static const float cloth_wind_oscillation_step
+;
+struct State {
+    ObjectInputs inputs[8];
+    Camera camera;
+    Observers observers;
+    Time time;
+    s_data_array data;
+    int mask, next;
+    unsigned long seed;
+    Wind wind;
+    FlagTag tag;
+    RenderVertex output[8][64];
+};
+static CLOTH_LOCAL State *instance;
+#define game_time_globals (&instance->time)
+#define g_cloth_data (&instance->data)
+#define TAG_GET(group,type,i) (&instance->tag.def)
+#define TAG_BLOCK_GET_ELEMENT(b,i,type) (((type*)((char*)&instance->tag+(b)->offset))+(i))
+static unsigned long *get_local_random_seed_address(){return &instance->seed;}
+struct c_render_globals {static int get_frame_index(){return instance->time.time;}};
+static constexpr game_globals_storage active_game{true,false,true};
+static game_globals_storage game{active_game};
+static game_globals_storage *const game_globals=&game;
+static const game_globals_storage *const cinematic_globals=nullptr;
+static bool cloth_user_is_active(int user){return user==0;}
+static Camera *tls_director_globals(){return &instance->camera;}
+static Observers *observer_get_globals(){return &instance->observers;}
+static int datum_index_to_absolute_index(long i){return int(i&65535);}
+template<class T> static T *datum_get(s_data_array *a,int i){return &a->slots[datum_index_to_absolute_index(i)];}
+static long datum_new(s_data_array *a){
+    auto i=instance->next; a->slots[i]={}; return i;
+}
+static void datum_delete(s_data_array *,int i){instance->mask&=~(1<<i);}
+static int data_next_absolute_index(s_data_array *,int i){
+    for(;i<8;++i)if(instance->mask & (1<<i))return i;
+    return -1;
+}
+static int data_next_index(s_data_array *a,int i){return data_next_absolute_index(a,i+1);}
+static void *datum_get_absolute(s_data_array *a,int i){return &a->slots[i];}
+static long object_get_markers_by_string_id(int idx,long name,object_marker *markers,int cap){
+    const auto &o=instance->inputs[idx];
+    bool end=name==instance->tag.def.attachment_end_marker_name;
+    int n=end?1:3;
+    if(n>cap)n=cap;
+    for(int i=0;i<n;i++) markers[i].matrix.position=o.positions[end?3:i];
+    return n;
+}
+static long internal_object_get_markers_by_string_id(int idx,long name,object_marker *markers,int cap,bool){
+    return object_get_markers_by_string_id(idx,name,markers,cap);
+}
+static void object_get_bounding_sphere(int idx,real_point3d *pos,float *r){
+    *pos=instance->inputs[idx].center; *r=0; // cloth_enforce_attachments reads the center only.
+}
+static void object_get_velocities(int idx,real_vector3d *v,void*){*v=instance->inputs[idx].velocity;}
+// cloth_check_for_delete is exclusively a dead biped timeout. The flag is
+// a weapon, with its lifetime and disappearance supplied by the tracker.
+static void cloth_check_for_delete(long){}
+static bool cloth_setup_attachments(long);
+static void cloth_constrain_positions_relaxation(long);
+static void cloth_update_positions_verlet(long);
+// @source source/objects/widgets/cloth.cpp|static __forceinline real_point3d *cloth_vector_from_points(|void device_groups_data_set_new_base_address
+// @source source/objects/widgets/cloth.cpp|static __forceinline float cloth_distance(|extern "C" bool cloth_is_update_due
+// @source source/objects/widgets/cloth.cpp|extern "C" bool cloth_is_update_due(long index)|static __forceinline float cloth_vector_component
+// @source source/objects/widgets/cloth.cpp|static __forceinline float cloth_vector_component|void cloth_update(float dt)
+// @source source/objects/widgets/cloth.cpp|void cloth_update(float dt)|extern "C"
+#define g_cloth_wind_direction_guard (instance->wind.g_cloth_wind_direction_guard)
+#define g_cloth_wind_direction (instance->wind.g_cloth_wind_direction)
+#define g_cloth_wind_time (instance->wind.g_cloth_wind_time)
+#define g_cloth_wind_direction_valid (instance->wind.g_cloth_wind_direction_valid)
+#define g_cloth_wind_last_gust_frame (instance->wind.g_cloth_wind_last_gust_frame)
+#define g_cloth_wind_oscillation (instance->wind.g_cloth_wind_oscillation)
+#define g_cloth_wind_magnitude_bias (instance->wind.g_cloth_wind_magnitude_bias)
+// @source source/objects/widgets/cloth.cpp|static const float cloth_wind_oscillation_step|t_cloth_data_allocator g_cloth_data_allocator
+#undef g_cloth_wind_direction_guard
+#undef g_cloth_wind_direction
+#undef g_cloth_wind_time
+#undef g_cloth_wind_direction_valid
+#undef g_cloth_wind_last_gust_frame
+#undef g_cloth_wind_oscillation
+#undef g_cloth_wind_magnitude_bias
+
+extern "C" unsigned h3_cloth_bytes() {return sizeof(State);}
+extern "C" bool h3_cloth_init(State *state,const FlagTag *tag,unsigned seed){
+    // The flag tag is packed with exact processed block offsets.
+    const auto &d=tag->def;
+    if (d.grid_x_dimension!=8 || d.grid_y_dimension!=8 || d.collision_spheres.count ||
+        d.vertices.count!=64 || d.vertices.offset!=offsetof(FlagTag,vertices) ||
+        d.indices.count!=294 || d.indices.offset!=offsetof(FlagTag,indices) ||
+        d.attachment_edges.count!=252 || d.attachment_edges.offset!=offsetof(FlagTag,edges) ||
+        d.attachment_marker_name==d.attachment_end_marker_name || !d.attachment_end_marker_name) return false;
+    for (auto i:tag->indices) if(unsigned(i)>=64) return false;
+    for (const auto &e:tag->edges) if(unsigned(e.vertex_index_a)>=64||unsigned(e.vertex_index_b)>=64) return false;
+    memset(state,0,sizeof *state);
+    state->seed=seed;
+    state->tag=*tag;
+    state->time={-1,30};
+    state->wind=Wind{};
+    return true;
+}
+extern "C" RenderVertex *h3_cloth_frame(State *s, int tick, int mask, float x,float y,float z,float fov_scale) {
+    instance=s;
+    s->camera.directors[0].stored_command.position={x,y,z};
+    s->observers.blocks[0].camera_result.field_of_view_scale=fov_scale;
+    s->mask&=mask;
+    for (int i=0;i<8;++i) if ((mask & (1<<i)) && !(s->mask & (1<<i))) {
+        s->next=i;
+        if (cloth_new(0,i,nullptr)>=0) s->mask|=1<<i;
+    }
+    s->time.time=tick;
+    cloth_update(1.0f/30.0f);
+    for (int i=0;i<8;++i) if(s->mask & (1<<i)){
+        auto &cloth=s->data.slots[i];
+        for(int j=0;j<64;++j) {
+            auto &v=cloth.vertices[j];
+            auto &out=s->output[i][j];
+            out.pos=v.position;
+            c_dword_unit_vector{v.normal}.get_real_vector3d(&out.normal);
+            out.uv=s->tag.vertices[j].texcoord;
+        }
+    }
+    instance=nullptr;
+    return &s->output[0][0];
+}
+#undef g_cloth_data
+#undef CLOTH_LOCAL
+} // namespace match_cloth
+#pragma pop_macro("game_time_globals")
+#pragma pop_macro("global_zero_vector3d")
+#pragma pop_macro("global_origin3d")
+#pragma pop_macro("global_left3d")
+#pragma pop_macro("global_up3d")
+#pragma pop_macro("offsetof")
+#pragma pop_macro("memset")
+#pragma pop_macro("memcpy")
+#pragma pop_macro("acos")
+#pragma pop_macro("cos")
+#pragma pop_macro("sin")
+#pragma pop_macro("ceilf")
+#pragma pop_macro("sqrt")
+#pragma pop_macro("fabs")
+#pragma pop_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma pop_macro("TAG_GET")
+#pragma pop_macro("PIN")
+#pragma pop_macro("game_globals")

@@ -1,0 +1,291 @@
+// The same fighter routines run in the native test executable and in WASM.
+// Only the object/tag stores, the local network notification and the Havok
+// boundary are replaced. Each call has an isolated object and controller.
+namespace flight {
+using drive::physics_variable_speed;
+using drive::physics_variable_position;
+using drive::physics_variable_speed_update_seek;
+using drive::physics_variable_position_update_seek;
+using drive::dot_product3d;
+using drive::add_vectors3d;
+using drive::scale_vector3d;
+using drive::subtract_vectors3d;
+using drive::magnitude_squared3d;
+using drive::arctangent;
+using drive::atan2;
+using drive::pow;
+using drive::game_tick_length;
+using drive::global_up3d;
+using observer_projection::real_matrix3x3;
+using observer_projection::matrix3x3_transform_vector;
+using real_vector3d = ::real_vector3d;
+using real_vector2d = ::real_vector2d;
+struct real_quaternion {real_vector3d v;float w;};
+extern "C" double h3_fmod(double, double);
+static double fmod(double x, double y) { return h3_fmod(x,y); }
+static float sin(float x) { return observer_projection::h3_sin(x); }
+static float cos(float x) { return observer_projection::h3_cos(x); }
+static float game_seconds_to_ticks_real(float seconds) { return seconds * 30.0f; }
+static auto tls_game_time_globals() { return fp_motion::game_time_globals; }
+static constexpr real_vector3d fwd{1,0,0};
+static constexpr auto global_forward3d=&fwd;
+struct real_matrix4x3 { real_vector3d left; };
+static constexpr real_matrix4x3 identities[2]={{{0,1,0}},{{0,-1,0}}};
+#define k_negative_identity4x3 identities[1]
+#define __assume(x) ((void)0)
+// Only _rotl(x,0) is used by the imported X360 routine.
+#define _rotl(x,s) (x)
+#define FLAG_TEST(x,b) (((x)&(1U<<(b)))!=0)
+static float real_constant_pool_zero(){return 0.0f;}
+static float real_constant_pool_one(){return 1.0f;}
+// @source source/math/real_math.cpp|float k_pi_global =|;
+// @source source/math/real_math.cpp|float k_two_pi_global =|;
+// @source source/math/real_math.h|const float k_real_half =|;
+// @source source/math/real_math.h|static __forceinline real_vector3d *negate_vector3d(|}
+// @source source/math/real_math.h|static __forceinline float cross_product2d(|}
+// @source source/math/real_math.h|static __forceinline float dot_product2d(const real_vector2d *a, const real_vector2d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared2d(|}
+// @source source/math/real_math.cpp|void quaternion_to_angle_and_vector(|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_multiply(const real_matrix3x3 *a,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_transpose(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_quaternion *matrix3x3_rotation_to_quaternion(const real_matrix3x3 *matrix,|}
+
+using s_vehicle_steering_control_definition=drive::steering;
+using s_vehicle_turning_control_definition=drive::turning;
+// @source source/units/vehicle_alien_fighter_definition.h|struct s_vehicle_alien_fighter_definition|#endif
+struct c_animation_id {
+    short m_graph_index, m_animation_index;
+    void clear() { m_graph_index = -1; m_animation_index = -1; }
+    bool valid() const { return m_animation_index >= 0; }
+};
+static_assert(sizeof(c_animation_id) == 4);
+class c_animation_channel;
+struct render_model_definition;
+struct s_havok_vehicle_physics_instance;
+#define private public
+// @source source/units/vehicle_type_alien_fighter.h|enum e_vehicle_trick_type|#endif
+#undef private
+static_assert(sizeof(s_vehicle_alien_fighter_definition)==25*sizeof(float));
+static_assert(sizeof(c_vehicle_type_alien_fighter)==28);
+struct s_tag_block {
+    int count;
+    const void *address;
+};
+struct s_seat_acceleration_entry {
+    float seconds;
+    float scale;
+};
+static const void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (const char *)block->address + (unsigned long)index * size;
+}
+struct vehicle_definition {
+    unsigned flags;
+    float boost_peak_power,boost_peak_time,boost_dead_time,boost_decay_time,boost_fraction;
+    s_tag_block seat_accelerations;
+    struct { s_vehicle_alien_fighter_definition *address; } alien_fighter;
+};
+using unit_definition=vehicle_definition;
+struct object_datum {
+    int definition_index, object_type;
+    unsigned damage_flags;
+    real_vector3d forward, up, angular_velocity, translational_velocity;
+};
+struct Flags {
+    unsigned short bits;
+    bool test(int i) const { return FLAG_TEST(bits,i); }
+    void set(int i,bool v) { bits=v ? bits | (1u<<i) : bits & ~(1u<<i); }
+};
+struct vehicle_datum {
+    object_datum object;
+    struct {
+        real_vector3d facing_vector, throttle;
+        union {
+            float seat_acceleration_fractions[2];
+            float throttle_scale;
+        };
+        float boost_time,boost_decay_time;
+        long driver_object_index, gunner_object_index;
+        unsigned control_flags, unit_flags;
+        short stun_ticks;
+    } unit;
+    struct {
+        union { unsigned short flags; Flags m_flags; };
+        c_vehicle_type_alien_fighter* type_state;
+    } vehicle;
+};
+using unit_datum=vehicle_datum;
+constexpr int NONE=-1, _object_mask_vehicle=2, _vehicle_flag_3=3;
+struct s_havok_vehicle_physics_instance {
+    float mass;
+    struct {real_matrix3x3 rotation;} world_matrix;
+    real_matrix3x3 inertia_tensor;
+    struct point_definition {struct {int count;} anti_gravity_points;} *definition;
+    struct {float strength;} *anti_gravity_points;
+};
+struct Runtime {
+    vehicle_datum vehicle;
+    vehicle_definition def;
+    s_seat_acceleration_entry seat_entry;
+    bool player;
+    real_matrix3x3 inverse_inertia;
+    void get_rigid_body_inverse_inertia_tensor(int,real_matrix3x3 *out){*out=inverse_inertia;}
+};
+#ifdef __wasm__
+static Runtime *active;
+#else
+static thread_local Runtime *active;
+#endif
+static struct {real_vector3d velocity_frame;} physics_constants{};
+static auto g_physics_constants=&physics_constants;
+static auto unit_get(long){return &active->vehicle;}
+static auto object_get(long){return &active->vehicle.object;}
+static auto object_get_and_verify_type(long,long){return &active->vehicle;}
+static auto tag_get(long,long){return &active->def;}
+static void object_get_velocities(long,real_vector3d *linear,real_vector3d *angular){
+    if(linear)*linear=active->vehicle.object.translational_velocity;
+    if(angular)*angular=active->vehicle.object.angular_velocity;
+}
+static bool unit_is_player_controlled(long){return active->player;}
+static bool units_control_driven_by_ai(long){return !active->player;}
+static int vehicle_get_type(long){return 4;}
+static bool vehicle_is_running_trick(long id){return active->vehicle.vehicle.type_state->is_running_trick(id);}
+// @source source/units/units.cpp|float unit_compute_boost_fraction(long unit_index)|}
+} // namespace flight
+using flight::unit_compute_boost_fraction;
+using flight::vehicle_is_running_trick;
+namespace flight {
+// @source source/units/vehicle_utilities.cpp|extern "C" unsigned char vehicle_update_boost(|void vehicle_try_to_join_local_physics(
+// @source source/units/units.cpp|inline bool limit3d(real_vector3d *vector, float maximum)|}
+// @source source/units/vehicle_utilities.cpp|real_vector3d *vehicle_compute_acceleration(|}
+static bool advance_seat_power(long unit_index) {
+    unit_datum *unit=unit_get(unit_index);
+    unit_definition *definition=&active->def;
+    bool changed=false;
+    {
+        for (long index = 0; index < definition->seat_accelerations.count; index++)
+        {
+// @source source/units/units.cpp|s_seat_acceleration_entry *acceleration =|bool unit_test_seat_entrance_markers(
+
+static void advance_boost(long unit_index) {
+    auto *unit=unit_get(unit_index);
+    auto *definition=&active->def;
+    bool result=false;
+    (void)result;
+// @source source/units/units.cpp|bool trick = (unsigned char)unit->object.object_type == 1|
+// @source source/units/units.cpp|unsigned char boost = trick|
+// @source source/units/units.cpp|if (FLAG_TEST(definition->flags, 28) && (boost|block
+}
+
+// The fighter has no contact wheels or antigravity points in the supplied
+// definition. Havok handles the solver and world collisions after this step.
+static void havok_vehicle_physics_update(long,s_havok_vehicle_physics_instance *instance,
+    float,bool,real_vector3d *magic_force,real_vector3d *magic_torque,int) {
+    auto *component=active;
+    auto force=*magic_force, torque=*magic_torque;
+    auto &linear_velocity=component->vehicle.object.translational_velocity;
+    auto &angular_velocity=component->vehicle.object.angular_velocity;
+    float tick_length=game_tick_length();
+// @source source/physics/havok_vehicle_physics.cpp|real_vector3d linear_acceleration, angular_acceleration;|if (damping > 0.0f)
+}
+// @source source/units/vehicle_type_alien_fighter.cpp|static __forceinline bool alien_fighter_flags_test(|void c_vehicle_type_alien_fighter::process_animation_channels(
+// @source source/units/vehicle_type_alien_fighter.cpp|const double k_alien_fighter_trick_angle_period =|;
+extern "C" {
+// @source source/units/vehicle_type_alien_fighter.cpp|const float k_alien_fighter_backward_trick_minimum_angle =|}
+// @source source/units/vehicle_type_alien_fighter.cpp|e_vehicle_trick_type c_vehicle_type_alien_fighter::compute_new_trick_type(|static __forceinline void alien_fighter_request_trick(
+static void alien_fighter_request_trick(long, e_vehicle_trick_type) { /* local session */ }
+// @source source/units/vehicle_type_alien_fighter.cpp|void c_vehicle_type_alien_fighter::start_trick(|void c_vehicle_type_alien_fighter::update_physics(
+// @source source/units/vehicle_type_alien_fighter.cpp|void c_vehicle_type_alien_fighter::update_physics(|}
+static __forceinline vehicle_datum *vehicle_type_component_get_object(long object_index) {
+    return object_get_and_verify_type(object_index, NONE);
+}
+// @source source/units/vehicle_type_component.cpp|__forceinline bool c_vehicle_type_alien_fighter::should_override_deactivation(|}
+// @source source/units/vehicle_type_component.cpp|__forceinline void c_vehicle_type_alien_fighter::adjust_gravity(|}
+static constexpr float k_vehicle_type_component_zero = 0.0f;
+static __forceinline const float &vehicle_type_component_reset_zero() {
+    return k_vehicle_type_component_zero;
+}
+static void reset_alien_fighter(c_vehicle_type_alien_fighter *fighter) {
+    auto get_type_alien_fighter = [&]() { return fighter; };
+    {
+        float zero = vehicle_type_component_reset_zero();
+// @source source/units/vehicle_type_component.cpp|get_type_alien_fighter()->lift_scale = zero;|    case 5:
+}
+
+#undef ALIEN_FIGHTER_ABS
+#undef k_negative_identity4x3
+#undef FLAG_TEST
+#undef _rotl
+#undef __assume
+} // namespace flight
+
+namespace flight {
+struct State {
+    c_vehicle_type_alien_fighter controller;
+    float seat_power[2];
+    float boost_time,boost_decay_time;
+    unsigned flags;
+};
+struct Control {
+    real_matrix3x3 basis,inertia,inverse_inertia;
+    real_vector3d facing,throttle,velocity,angular;
+    float mass,gravity,fraction;
+    float powered_seat[2];
+    unsigned flags,driver,player,active;
+};
+static_assert(sizeof(State)==48 && sizeof(Control)==192);
+
+extern "C" void h3_fighter_reset(State *state) {
+    *state = State{};
+    reset_alien_fighter(&state->controller);
+}
+
+extern "C" void h3_fighter(State *state, Control *io,
+        const s_vehicle_alien_fighter_definition *data,unsigned flags,const float *boost) {
+    // The integrator uses one thread-local object slot per evaluator. All
+    // persistent data are owned by the vehicle, including seat power and boost timers.
+    Runtime runtime{};
+    auto *previous=active;
+    active=&runtime;
+    runtime.inverse_inertia=io->inverse_inertia;
+    runtime.player=io->player!=0;
+    runtime.seat_entry={io->powered_seat[0],io->powered_seat[1]};
+    auto &actor=runtime.vehicle;
+    auto &controller=state->controller;
+    runtime.def={flags,boost[0],boost[1],boost[2],boost[3],boost[4],
+                 {(io->powered_seat[0]>0.0f||io->powered_seat[1]>0.0f)?1:0,&runtime.seat_entry},
+                 {const_cast<s_vehicle_alien_fighter_definition *>(data)}};
+    actor.object={0,1,0,io->basis.forward,io->basis.up,io->angular,io->velocity};
+    actor.unit={io->facing,io->throttle,{state->seat_power[0],state->seat_power[1]},
+                state->boost_time,state->boost_decay_time,
+                io->driver?1:NONE,io->driver?1:NONE,io->flags,0,0};
+    actor.vehicle.flags=static_cast<unsigned short>(state->flags);
+    actor.vehicle.type_state=&controller;
+    s_havok_vehicle_physics_instance::point_definition contacts{};
+    s_havok_vehicle_physics_instance instance{io->mass,{io->basis},io->inertia,&contacts,nullptr};
+    if (runtime.def.seat_accelerations.count > 0) {
+        advance_seat_power(0);
+    } else {
+        actor.unit.throttle_scale = io->driver ? 1.0f : 0.0f;
+    }
+    advance_boost(0);
+    controller.update_control(0);
+    controller.update_physics(0,&instance);
+    // physics/havok_component.cpp: gravity_scale and adjust_gravity apply only while throttle_scale != 0.
+    real_vector3d gravity{0,0,1.0f};
+    if (actor.unit.throttle_scale != 0.0f) {
+        gravity.k = io->gravity;
+        controller.adjust_gravity(0,&gravity);
+    }
+    io->velocity=actor.object.translational_velocity;
+    io->angular=actor.object.angular_velocity;
+    io->gravity=gravity.k;
+    io->fraction=unit_compute_boost_fraction(0);
+    io->active=(io->driver!=0 || actor.unit.throttle_scale!=0.0f) ? 1u : 0u;
+    state->seat_power[0]=actor.unit.seat_acceleration_fractions[0];
+    state->seat_power[1]=actor.unit.seat_acceleration_fractions[1];
+    state->boost_time=actor.unit.boost_time;
+    state->boost_decay_time=actor.unit.boost_decay_time;
+    state->flags=actor.vehicle.flags;
+    active=previous;
+}
+}

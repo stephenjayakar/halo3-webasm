@@ -1,0 +1,127 @@
+/* Local settings use the same body and heading faces as the lobby. */
+#settings {
+  --edge:#b0d5ff4a;
+  --focus:#ffd884;
+  --inset:clamp(15px,3.3vw,36px);
+  width:min(920px,96vw);
+  max-width:none;
+  max-height:96dvh;
+  margin:auto;
+  border:0;
+  border-block:1px solid #accff1a8;
+  color:#e7f4ff;
+  background:linear-gradient(115deg,#07172afc,#193c61f7 70%,#153053f7);
+  box-shadow:0 20px 70px #0008;
+  font:clamp(16px,1.6vw,20px)/1.13 "Local Body","Segoe UI",sans-serif;
+  color-scheme:dark;
+}
+#settings::backdrop {background:#010818a6;backdrop-filter:blur(5px)}
+#settings form {display:flex;flex-direction:column;max-height:calc(96dvh - 2px)}
+#settings h2 {
+  margin:0;
+  padding:clamp(12px,2.1vh,22px) var(--inset) 12px;
+  font:400 clamp(22px,3vw,35px)/1.06 "Local Title","Segoe UI",sans-serif;
+  letter-spacing:.045em;
+  text-transform:uppercase;
+}
+#settings h3 {
+  font-size:1.03em;font-weight:400;text-transform:uppercase;
+  letter-spacing:.06em;color:#b8dcff;
+  border-bottom:1px solid var(--edge);
+  padding-bottom:6px;margin:0 0 12px;
+}
+#settings button {color:inherit;cursor:pointer;border:none;background:none;font:inherit}
+.settings-tabs,.settings-footer {
+  display:flex;background:#020b1d66;
+  padding-inline:var(--inset);
+  border-block:1px solid var(--edge);
+}
+#settings [role="tab"] {
+  position:relative;padding:10px 1.05em;color:#bed6ee;
+}
+#settings [role="tab"][aria-selected="true"] {
+  color:var(--focus);background:#b5e3ff13;box-shadow:inset 0 -3px var(--focus);
+}
+#settings button:hover {color:white;background:#c8e5ff1c}
+#settings :focus-visible {outline:2px solid var(--focus);outline-offset:-2px}
+.settings-body {
+  padding:clamp(14px,2.5vh,25px) var(--inset);
+  overflow:auto;
+  overscroll-behavior:contain;
+  scrollbar-color:#7c9abe #081d33;
+}
+.settings-columns,.preset-fields {display:grid;grid-template-columns:1fr 1fr;gap:5.5%}
+.preset-fields {grid-template-columns:repeat(3,minmax(0,1fr));gap:3%}
+#settings label {font:inherit;color:#d0e4fc}
+#settings select {
+  padding:.3em .45em;
+  font:inherit;
+  color:white;
+  background:#061a32e8;
+  border:1px solid var(--edge);
+  border-radius:0;
+  cursor:pointer;
+}
+#settings input {accent-color:#c1e2ff;cursor:pointer}
+#settings input:disabled {cursor:not-allowed}
+#settings label:has(input:disabled) {opacity:.5;cursor:not-allowed}
+#settings input[type="range"] {padding:0;height:20px;margin-top:7px}
+#settings input[type="checkbox"] {width:1em;height:1em;font:inherit}
+#settings .check-row {margin:0;gap:.55em}
+#settings output {float:right;color:white;font-variant-numeric:tabular-nums}
+.settings-columns label + label {margin-top:18px!important}
+.settings-columns .check-row + .check-row {margin-top:12px!important}
+.settings-footer {justify-content:end;border-bottom:0}
+#settings-done {min-width:6em;padding:.58em 1.4em;color:var(--focus)!important}
+#settings .controls-box {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 16px;
+  color:inherit;border:none;background:transparent;margin-bottom:20px;
+  padding:0;font-size:.9em;
+}
+#settings .controls-box:last-child {margin-bottom:0}
+#settings .controls-box b {color:#b6d9ff;display:inline-block;min-width:3.3em;font-weight:400}
+.pad-toggles {display:flex;justify-content:center;flex-wrap:wrap;gap:10px 42px}
+#pad-diagram {
+  margin:2.1em auto 1.85em;
+  width:min(100%,87vh + 190px);
+  position:relative;
+  container-type:inline-size;
+}
+#pad-art {display:block;width:51%;height:auto;margin:0 auto}
+#button-map {font-size:clamp(13px,2.32cqw,20px)}
+#button-map div {position:absolute;display:flex;align-items:center;gap:.38em;transform:translateY(-50%);white-space:nowrap}
+#button-map dt {color:#ffdc99}
+#button-map dd {color:#e1efff}
+#button-map [data-action="team_broadcast"] dd {color:#aac0d6}
+#button-map [data-button="left_trigger"] {top:-4%;right:62.55%;flex-direction:row-reverse}
+#button-map [data-button="left_bumper"] {top:12%;right:69%;flex-direction:row-reverse}
+#button-map [data-button="start_button"] {top:32%;right:75.5%;flex-direction:row-reverse}
+#button-map [data-button="back_button"] {top:45%;right:75.5%;flex-direction:row-reverse}
+#button-map [data-button="left_stick"] {top:58%;right:75.5%;flex-direction:row-reverse}
+#button-map [data-button="right_trigger"] {top:-4%;left:62.55%}
+#button-map [data-button="right_bumper"] {top:12%;left:69%}
+#button-map [data-button="x_button"] {top:32%;left:75.5%}
+#button-map [data-button="y_button"] {top:45%;left:75.5%}
+#button-map [data-button="b_button"] {top:58%;left:75.5%}
+#button-map [data-button="a_button"] {top:70%;left:75.5%}
+#button-map [data-button="right_stick"] {top:85%;left:75.5%}
+#button-map [data-button="d_pad"] {top:103%;left:42.5%}
+@media (max-width:700px), (max-height:495px) {
+  #pad-art {display:none}
+  #pad-diagram {margin:1em auto}
+  #button-map {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 14px;font-size:.92em}
+  #pad-diagram #button-map div {position:static;transform:none;flex-direction:row;white-space:normal}
+  #button-map dt {min-width:2.3em}
+  #settings .controls-box {grid-template-columns:1fr 1fr}
+  #settings [role="tab"] {padding:.65em .7em}
+  #settings .settings-tabs {padding-inline:0}
+  #settings .settings-columns {gap:16px}
+}
+@media (max-width:530px) {
+  .settings-columns,.preset-fields {grid-template-columns:1fr;gap:12px}
+  .preset-fields label {display:grid;grid-template-columns:42% 58%;align-items:center}
+  #settings .preset-fields select {margin:0}
+  .pad-toggles {justify-content:start;gap:14px}
+  #button-map {font-size:.96em;grid-template-columns:1fr}
+  #button-map dt {min-width:4.2em}
+}

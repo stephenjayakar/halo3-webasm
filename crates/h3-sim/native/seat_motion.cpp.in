@@ -1,0 +1,308 @@
+// Compiled directly from the supplied Halo 3 source:
+//   - source/units/unit_seat.h (unit_seat_acceleration)
+//   - source/units/units.cpp (s_seat_acceleration_entry, unit_seat_acceleration_reset_history,
+//     unit_get_acceleration_origin_and_data, units_seat_*, unit_seat_acceleration_update,
+//     unit_update_seats)
+//   - source/math/real_math.h (subtract_vectors3d, cross_product3d)
+//   - source/math/matrix_math.cpp (matrix4x3_transform_vector, matrix4x3_rotation_from_vectors)
+// Isolated in namespace seat_motion; all persistent state lives on the calling Vehicle.
+namespace seat_motion {
+
+#define FLAG_TEST(x, b) (((x) & (1u << (b))) != 0)
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(x) ((unsigned long)(x) & 0xffffu)
+#define memcpy __builtin_memcpy
+
+enum {
+    NONE = -1,
+    _unit_flag_acceleration_stun = 24,
+    _unit_flag_exit_vehicle_immediate = 25,
+    _unit_flag_reset_seat_acceleration = 26,
+};
+
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_matrix3x3 {
+    real_vector3d forward, left, up;
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+static_assert(sizeof(real_vector3d) == 12);
+static_assert(sizeof(real_point3d) == 12);
+static_assert(sizeof(real_matrix4x3) == 52);
+
+static constexpr real_vector3d k_zero3d{{{0.0f, 0.0f, 0.0f}}};
+static constexpr auto global_zero_vector3d = &k_zero3d;
+
+static __forceinline void set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x;
+    p->y = y;
+    p->z = z;
+}
+
+// @source source/math/matrix_math.cpp|const float k_literal_f3f800000 =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f00000000 =|;
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(|}
+
+// @source source/units/unit_seat.h|struct unit_seat_acceleration|}
+;
+static_assert(sizeof(unit_seat_acceleration) == 20);
+
+// @source source/units/units.cpp|struct s_seat_acceleration_entry|}
+;
+static_assert(sizeof(s_seat_acceleration_entry) == 8);
+
+struct s_tag_block {
+    int count;
+    const void *address;
+};
+
+struct unit_seat {
+    long marker_name;
+    unit_seat_acceleration acceleration;
+};
+
+struct unit_definition {
+    unsigned long flags;
+    unit_seat_acceleration acceleration;
+    s_tag_block seat_accelerations;
+};
+
+struct UnitFlags {
+    unsigned long bits;
+    bool test(int bit) const { return FLAG_TEST(bits, bit); }
+    void set(int bit, bool value) {
+        if (value)
+            bits |= (1ul << bit);
+        else
+            bits &= ~(1ul << bit);
+    }
+};
+
+struct unit_datum {
+    struct {
+        long definition_index;
+        long parent_object_index;
+        long node_matrices_offset;
+        short parent_node_index;
+        unsigned char object_type;
+        unsigned long damage_flags;
+        real_vector3d forward;
+        real_vector3d up;
+        real_point3d position;
+    } object;
+    struct {
+        union {
+            unsigned long unit_flags;
+            UnitFlags m_unit_flags;
+        };
+        short parent_seat_index;
+        long driver_object_index;
+        long gunner_object_index;
+        short stun_ticks;
+        signed char seat_acceleration_mask;
+        float seat_acceleration_fractions[2];
+        real_vector3d seat_acceleration;
+        real_point3d seat_acceleration_history[6];
+        short seat_acceleration_history_index;
+        long seat_acceleration_reset_time;
+    } unit;
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+struct s_object_header {
+    void *datum;
+};
+struct s_object_header_data {
+    s_object_header *data;
+};
+
+struct game_globals_storage {
+    struct {
+        long game_mode;
+        long game_simulation;
+    } options;
+};
+
+struct game_time_t {
+    float tick_length;
+    long time;
+};
+
+struct Runtime {
+    unit_datum unit;
+    unit_definition def;
+    s_seat_acceleration_entry seat_entries[2];
+    s_object_header header;
+    s_object_header_data header_data;
+    game_globals_storage globals;
+    game_time_t clock;
+};
+
+#ifdef __wasm__
+static Runtime *active;
+#else
+static thread_local Runtime *active;
+#endif
+
+static unit_datum *unit_get(long) { return &active->unit; }
+static void *tag_get(long, long) { return &active->def; }
+static void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (void *)((const char *)block->address + (unsigned long)index * size);
+}
+static unit_seat *units_seat_element_get(unit_definition *, short) { return nullptr; }
+static long internal_object_get_markers_by_string_id(long, long, object_marker *, long, bool) { return 0; }
+static void object_get_origin(long, real_point3d *origin) { *origin = active->unit.object.position; }
+static bool motor_system_in_airborne_state(long) { return false; }
+static void unit_update_predicted_vehicle(long) {}
+static void action_submit_event(long, long) {}
+static float game_seconds_to_ticks_real(float seconds) { return seconds * 30.0f; }
+
+namespace game_simulation {
+static bool game_is_predicted() { return false; }
+} // namespace game_simulation
+
+// The engine tables belong to the current invocation. Borrow all three
+// through the same thread-local pointer, including in parallel native tests.
+#define object_header_data (&active->header_data)
+#define game_globals (&active->globals)
+#define game_time_globals (&active->clock)
+// @source source/units/units.cpp|extern "C" void unit_seat_acceleration_reset_history(|}
+// @source source/units/units.cpp|bool unit_get_acceleration_origin_and_data(|}
+// @source source/units/units.cpp|static __forceinline bool units_seat_predicted(|void unit_seat_acceleration_update(
+// @source source/units/units.cpp|void unit_seat_acceleration_update(long index)|}
+// @source source/units/units.cpp|bool unit_update_seats(long unit_index)|}
+#undef game_time_globals
+#undef game_globals
+#undef object_header_data
+
+struct State {
+    real_vector3d seat_acceleration;
+    real_point3d seat_acceleration_history[6];
+    short seat_acceleration_history_index;
+    short _pad;
+    int seat_acceleration_reset_time;
+    float seat_power[2];
+    unsigned int unit_flags;
+    signed char seat_acceleration_mask;
+    unsigned char _pad2[3];
+};
+static_assert(sizeof(State) == 108);
+
+struct Definition {
+    float acceleration[5];
+    float powered_seats[2][2];
+    int powered_seat_count;
+    unsigned int unit_flags;
+};
+static_assert(sizeof(Definition) == 44);
+
+struct Input {
+    real_point3d position;
+    real_vector3d forward;
+    real_vector3d up;
+    int tick;
+    unsigned char driver;
+    unsigned char gunner;
+    unsigned char dead;
+    unsigned char _pad;
+};
+static_assert(sizeof(Input) == 44);
+
+extern "C" void h3_seat_motion_step(State *state, const Definition *def, const Input *io) {
+    Runtime runtime{};
+    auto *prev_active = active;
+
+    active = &runtime;
+    runtime.header.datum = &runtime.unit;
+    runtime.header_data.data = &runtime.header;
+    // Multiplayer (game_mode == 2, local simulation == 1).
+    runtime.globals.options.game_mode = 2;
+    runtime.globals.options.game_simulation = 1;
+    runtime.clock.tick_length = 1.0f / 30.0f;
+    runtime.clock.time = io->tick;
+
+    int seat_count = def->powered_seat_count;
+    if (seat_count < 0) seat_count = 0;
+    if (seat_count > 2) seat_count = 2;
+    for (int i = 0; i < seat_count; ++i) {
+        runtime.seat_entries[i].seconds = def->powered_seats[i][0];
+        runtime.seat_entries[i].scale = def->powered_seats[i][1];
+    }
+
+    runtime.def.flags = def->unit_flags;
+    runtime.def.acceleration.forward_scale = def->acceleration[0];
+    runtime.def.acceleration.side_scale = def->acceleration[1];
+    runtime.def.acceleration.up_scale = def->acceleration[2];
+    runtime.def.acceleration.stun_threshold = def->acceleration[3];
+    runtime.def.acceleration.eject_threshold = def->acceleration[4];
+    runtime.def.seat_accelerations = {seat_count, runtime.seat_entries};
+
+    auto &actor = runtime.unit;
+    actor.object.definition_index = 0;
+    actor.object.parent_object_index = NONE;
+    actor.object.node_matrices_offset = 0;
+    actor.object.parent_node_index = NONE;
+    actor.object.object_type = 1; // _object_type_vehicle
+    actor.object.damage_flags = io->dead ? (1ul << 2) : 0ul;
+    actor.object.forward = io->forward;
+    actor.object.up = io->up;
+    actor.object.position = io->position;
+
+    actor.unit.unit_flags = state->unit_flags;
+    actor.unit.parent_seat_index = NONE;
+    actor.unit.driver_object_index = io->driver ? 1 : NONE;
+    actor.unit.gunner_object_index = io->gunner ? 2 : NONE;
+    actor.unit.stun_ticks = 0;
+    // units.cpp:4695 (unit_new) initializes seat_acceleration_mask from seat_accelerations.count.
+    actor.unit.seat_acceleration_mask =
+        seat_count > 0 ? (signed char)((1 << seat_count) - 1) : (signed char)0;
+    actor.unit.seat_acceleration_fractions[0] = state->seat_power[0];
+    actor.unit.seat_acceleration_fractions[1] = state->seat_power[1];
+    actor.unit.seat_acceleration = state->seat_acceleration;
+    for (int i = 0; i < 6; ++i)
+        actor.unit.seat_acceleration_history[i] = state->seat_acceleration_history[i];
+    actor.unit.seat_acceleration_history_index = state->seat_acceleration_history_index;
+    actor.unit.seat_acceleration_reset_time = state->seat_acceleration_reset_time;
+
+    unit_update_seats(0);
+
+    state->seat_acceleration = actor.unit.seat_acceleration;
+    for (int i = 0; i < 6; ++i)
+        state->seat_acceleration_history[i] = actor.unit.seat_acceleration_history[i];
+    state->seat_acceleration_history_index = actor.unit.seat_acceleration_history_index;
+    state->seat_acceleration_reset_time = (int)actor.unit.seat_acceleration_reset_time;
+    state->seat_power[0] = actor.unit.seat_acceleration_fractions[0];
+    state->seat_power[1] = actor.unit.seat_acceleration_fractions[1];
+    state->unit_flags = (unsigned int)actor.unit.unit_flags;
+    state->seat_acceleration_mask = actor.unit.seat_acceleration_mask;
+
+    active = prev_active;
+}
+
+#undef memcpy
+#undef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#undef FLAG_TEST
+
+} // namespace seat_motion

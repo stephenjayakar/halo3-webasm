@@ -1,0 +1,1978 @@
+// Direct source-first port of Halo 3's game director, first-person/following
+// cameras, and observer polynomial transition + collision pipeline for vehicle
+// entry, dismount, ejection, boarding takeover, and seat swap transitions:
+//   - source/objects/object_types.cpp (g_unit_entering_state_names)
+//   - source/units/motor_enums.h (e_motor_program)
+//   - source/motor/mover_inline.h (mover_get_motor_program,
+//       mover_has_variable_camera_up)
+//   - source/motor/mover.cpp (mover_is_in_entering_state)
+//   - source/game/players.cpp (unit_get_camera_info,
+//       player_build_aiming_vector_from_facing)
+//   - source/units/units.cpp (unit_adjust_first_person_camera)
+//   - source/units/bipeds.cpp (biped_get_physics_pill_from_definition)
+//   - source/camera/game_director.cpp (weapon_uses_3rd_person_camera,
+//       director_game_desired_perspective, c_game_director::update)
+//   - source/camera/director.cpp (director_update,
+//       director_get_effective_perspective, c_director::set_camera_mode,
+//       director_update_observer_set_camera, c_director::update)
+//   - source/camera/first_person_camera.cpp (first_person_camera_zoom_scaled_distance,
+//       first_person_camera_for_unit_and_vector, c_first_person_camera::update)
+//   - source/camera/following_camera.cpp (c_following_camera::set_target,
+//       camera_track_splut, compute_t_from_pitch,
+//       following_camera_update_acceleration,
+//       following_camera_vehicle_has_fixed_camera_yaw,
+//       following_camera_display_velocity, c_following_camera::update)
+//   - source/camera/observer.cpp (observer_valid_camera_command,
+//       observer_validate_camera_command, observer_result_clear, observer_clear,
+//       observer_update_command, observer_compute_motion_delta,
+//       observer_update_polynomial, observer_update_accelerations,
+//       observer_update_velocities, observer_rotation_epsilon,
+//       observer_rotate_axes, observer_update_interpolation,
+//       observer_result_compute_parameters, observer_update_result,
+//       observer_update_camera_position, observer_compute_collision_radius,
+//       observer_fix_focus_position_to_safe_position,
+//       observer_fix_point_for_collision, observer_update_collision_distance,
+//       observer_clamp_to_water_surface, observer_handle_camera_collision,
+//       observer_update_collision, observer_update)
+//   - source/math/real_math.cpp (fast_vector_intersects_sphere,
+//       euler_angles2d_from_vector3d, vector3d_from_euler_angles2d,
+//       generate_up_vector3d, normalize3d_with_default,
+//       quaternion_to_angle_and_vector)
+//   - source/math/matrix_math.cpp (matrix3x3_rotation_to_quaternion,
+//       matrix4x3_inverse, matrix3x3_transform_vector,
+//       matrix3x3_from_axis_and_angle, matrix4x3_transform_vector,
+//       matrix4x3_inverse_transform_vector, matrix4x3_rotation_from_vectors,
+//       matrix4x3_transform_point)
+//   - source/render/render_lens_flares.cpp (valid_real_normal3d,
+//       valid_real_vector3d_axes2)
+//
+// Isolated in namespace seat_camera so shared globals and types compile
+// alongside all other native templates in one translation unit.
+// All persistent state lives in caller-owned POD struct SeatCameraState.
+
+#ifndef H3_PLACEMENT_NEW_DEFINED
+#define H3_PLACEMENT_NEW_DEFINED
+inline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+#endif
+
+namespace seat_camera {
+union real_vector3d;
+static float zoom_magnification_bridge(long unit_index, short zoom_level);
+static void object_get_orientation_bridge(long index, real_vector3d *forward, real_vector3d *up);
+static bool unit_adjust_first_person_camera_bridge(long unit_index, real_vector3d *vector);
+}
+static inline float unit_get_zoom_magnification(long unit_index, short zoom_level) {
+    return seat_camera::zoom_magnification_bridge(unit_index, zoom_level);
+}
+static inline void object_get_orientation(long index, seat_camera::real_vector3d *forward, seat_camera::real_vector3d *up) {
+    seat_camera::object_get_orientation_bridge(index, forward, up);
+}
+static inline bool unit_adjust_first_person_camera(long unit_index, seat_camera::real_vector3d *vector) {
+    return seat_camera::unit_adjust_first_person_camera_bridge(unit_index, vector);
+}
+
+namespace seat_camera {
+
+#define __assume(x) ((void)0)
+#define TEST_BIT(flags, bit) (((flags) & (1u << (bit))) != 0)
+#define FLAG_TEST(flags, bit) (((flags) & (1u << (bit))) != 0)
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+extern "C" float h3_tan(float);
+extern "C" float h3_atan2(float y, float x);
+extern "C" double h3_pow(double x, double y);
+
+static inline void *memcpy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
+static inline void *memset(void *dst, int c, unsigned long n) {
+    return __builtin_memset(dst, c, n);
+}
+
+// @source source/math/real_math.h|const float k_real_half =|;
+// @source source/math/real_math.h|const float k_real_two =|;
+// @source source/math/real_math.h|const float k_degrees_to_radians =|;
+// @source source/math/real_math.cpp|float k_two_pi_global =|;
+// @source source/math/real_math.cpp|float k_pi_global =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f3f800000 =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f00000000 =|;
+// @source source/game/game_allegiance.cpp|const float k_observer_default_aspect_ratio =|;
+// @source source/rasterizer/rasterizer_globals.cpp|float global_z_near =|;
+static constexpr float k_real_zero_storage = 0.0f;
+static constexpr float rasterizer_states_mode_7_depth_bias = -0.0001f;
+static constexpr float k_valid_real_epsilon = 0.001f;
+
+enum {
+    NONE = -1,
+    _string_id_enter = 84,
+    _object_mask_unit = 0x1003,
+    _object_mask_vehicle = 0x2,
+    _unit_flag_prefer_tight_camera_track = 27,
+};
+
+// @source source/units/motor_enums.h|enum e_motor_program|enum e_motor_task
+
+enum e_camera_mode {
+    _camera_mode_following = 0,
+    _camera_mode_orbiting = 1,
+    _camera_mode_flying = 2,
+    _camera_mode_first_person = 3,
+    _camera_mode_dead = 4,
+    _camera_mode_static = 5,
+    _camera_mode_scripted = 6,
+    _camera_mode_authored = 7,
+};
+
+enum e_director_perspective {
+    _director_perspective_first_person = 0,
+    _director_perspective_third_person = 1,
+    _director_perspective_scripted = 2,
+    _director_perspective_neutral = 3,
+};
+
+enum e_seat_state {
+    _seat_state_none = 0,
+    _seat_state_entering = 1,
+    _seat_state_seated = 2,
+    _seat_state_exiting = 3,
+    _seat_state_third_person_weapon = 4,
+};
+
+enum e_director_mode {
+    _director_mode_game = 0,
+    _director_mode_saved_film = 1,
+    _director_mode_observer = 2,
+    _director_mode_debug = 3,
+    _director_mode_unused = 4,
+    _director_mode_editor = 5,
+};
+
+enum e_controller_index { _controller0 = 0 };
+enum e_collision_result_type { _collision_result_none = 0 };
+
+union real_point2d {
+    struct { float x, y; };
+    struct { float i, j; };
+    float n[2];
+};
+union real_vector2d {
+    struct { float i, j; };
+    struct { float x, y; };
+    float n[2];
+};
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    float n[3];
+    real_point2d xy;
+};
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    float n[3];
+    real_vector2d xy;
+};
+struct real_euler_angles2d {
+    float yaw, pitch;
+};
+using ptrdiff_t = __PTRDIFF_TYPE__;
+
+struct real_quaternion {
+    real_vector3d v;
+    float w;
+    real_quaternion() = default;
+    real_quaternion(const real_point3d &p) : v{{p.x, p.y, p.z}}, w(0.0f) {}
+};
+struct real_matrix3x3 {
+    union {
+        struct { real_vector3d forward, left, up; };
+        float m[3][3];
+    };
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        struct { real_vector3d forward, left, up; };
+        real_matrix3x3 rotation;
+        real_matrix3x3 matrix;
+        float m[3][3];
+    };
+    real_point3d position;
+};
+static_assert(sizeof(real_point3d) == 12);
+static_assert(sizeof(real_vector3d) == 12);
+static_assert(sizeof(real_matrix3x3) == 36);
+static_assert(sizeof(real_matrix4x3) == 52);
+
+static constexpr real_point3d k_origin3d{{0.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_zero3d{{0.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_forward3d{{1.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_left3d{{0.0f, 1.0f, 0.0f}};
+static constexpr real_vector3d k_up3d{{0.0f, 0.0f, 1.0f}};
+static constexpr real_matrix4x3 k_real_math_identity_matrix_storage{
+    1.0f, {{{{1.0f, 0.0f, 0.0f}}, {{0.0f, 1.0f, 0.0f}}, {{0.0f, 0.0f, 1.0f}}}}, {{0.0f, 0.0f, 0.0f}}
+};
+static constexpr const real_point3d *global_origin3d = &k_origin3d;
+static constexpr const real_vector3d *global_zero_vector3d = &k_zero3d;
+static constexpr const real_vector3d *global_forward3d = &k_forward3d;
+static constexpr const real_vector3d *global_up3d = &k_up3d;
+static constexpr const real_matrix4x3 *global_identity4x3 = &k_real_math_identity_matrix_storage;
+
+static inline float sine(float a) { return h3_sin(a); }
+static inline float cosine(float a) { return h3_cos(a); }
+static inline float tan(float a) { return h3_tan(a); }
+static inline double sin(double a) { return (double)h3_sin((float)a); }
+static inline double cos(double a) { return (double)h3_cos((float)a); }
+static inline double atan2(double y, double x) { return (double)h3_atan2((float)y, (float)x); }
+static inline float arctangent(float y, float x) { return h3_atan2(y, x); }
+static inline float observer_arctan(float a) { return h3_atan2(a, 1.0f); }
+static inline float observer_tangent(float a) { return h3_tan(a); }
+static inline double pow(double a, double b) { return h3_pow(a, b); }
+
+static __forceinline bool valid_real(float x) {
+    union { float value; int bits; } r;
+    r.value = x;
+    return (r.bits & 0x7f800000) != 0x7f800000;
+}
+static __forceinline bool valid_realcmp(float a, float b) {
+    float difference = a - b;
+    return valid_real(difference) && fabsf(difference) < k_valid_real_epsilon;
+}
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z; return p;
+}
+static __forceinline real_vector2d *set_real_vector2d(real_vector2d *v, float i, float j) {
+    v->i = i; v->j = j; return v;
+}
+static __forceinline real_vector3d *set_real_vector3d(real_vector3d *v, float i, float j, float k) {
+    v->i = i; v->j = j; v->k = k; return v;
+}
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+static __forceinline float magnitude3d(const real_vector3d *v) {
+    return sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+}
+static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    r->i = a->i + b->i; r->j = a->j + b->j; r->k = a->k + b->k; return r;
+}
+static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    r->i = a->i - b->i; r->j = a->j - b->j; r->k = a->k - b->k; return r;
+}
+static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real_vector3d *r) {
+    r->i = -a->i; r->j = -a->j; r->k = -a->k; return r;
+}
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *r) {
+    r->i = v->i * s; r->j = v->j * s; r->k = v->k * s; return r;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k; return r;
+}
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x; r->j = b->y - a->y; r->k = b->z - a->z; return r;
+}
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t; r->y = p->y + v->j * t; r->z = p->z + v->k * t; return r;
+}
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv; v->k *= inv;
+    return len;
+}
+static __forceinline float normalize2d(real_vector2d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv;
+    return len;
+}
+
+// @source source/render/render_lens_flares.cpp|bool valid_real_normal3d(const real_vector3d *vector)|}
+// @source source/render/render_lens_flares.cpp|bool valid_real_vector3d_axes2(const real_vector3d *vector, const real_vector3d *vector2)|}
+// @source source/math/real_math.cpp|bool fast_vector_intersects_sphere(const real_point3d *origin,|}
+// @source source/math/real_math.cpp|real_euler_angles2d *euler_angles2d_from_vector3d(real_euler_angles2d *angles, const real_vector3d *vector)|}
+// @source source/math/real_math.cpp|real_vector3d *vector3d_from_euler_angles2d(|}
+// @source source/math/real_math.cpp|real_vector3d *generate_up_vector3d(const real_vector3d *forward, real_vector3d *up)|}
+// @source source/math/real_math.cpp|float normalize3d_with_default(real_vector3d *v, const real_vector3d *fallback)|}
+// @source source/math/real_math.cpp|void quaternion_to_angle_and_vector(const real_quaternion *quaternion, float *angle, real_vector3d *vector)|}
+static inline
+// @source source/math/real_math_functions.h|    real_vector3d *rotate_vector_about_axis(real_vector3d *vector, const real_vector3d *axis, float sine, float cosine)|}
+// @source source/math/matrix_math_functions.h|static __forceinline real_vector3d *matrix4x3_transform_normal(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_quaternion *matrix3x3_rotation_to_quaternion(const real_matrix3x3 *matrix, real_quaternion *__restrict quaternion)|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_inverse_transform_vector(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_inverse(const real_matrix4x3 *matrix, real_matrix4x3 *result)|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_transform_point(const real_matrix4x3 *matrix, const real_point3d *point, real_point3d *result)|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix3x3_transform_vector(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_from_axis_and_angle(real_matrix3x3 *matrix,|}
+
+// Scalar boundary adapter for VMX128 source/math/matrix_math.cpp::matrix4x3_compute_product.
+static void matrix4x3_compute_product(const real_matrix4x3 *a, const real_matrix4x3 *b, real_matrix4x3 *result) {
+    real_matrix4x3 r;
+    r.scale = a->scale * b->scale;
+    r.forward.i = a->forward.i * b->forward.i + a->left.i * b->forward.j + a->up.i * b->forward.k;
+    r.forward.j = a->forward.j * b->forward.i + a->left.j * b->forward.j + a->up.j * b->forward.k;
+    r.forward.k = a->forward.k * b->forward.i + a->left.k * b->forward.j + a->up.k * b->forward.k;
+    r.left.i = a->forward.i * b->left.i + a->left.i * b->left.j + a->up.i * b->left.k;
+    r.left.j = a->forward.j * b->left.i + a->left.j * b->left.j + a->up.j * b->left.k;
+    r.left.k = a->forward.k * b->left.i + a->left.k * b->left.j + a->up.k * b->left.k;
+    r.up.i = a->forward.i * b->up.i + a->left.i * b->up.j + a->up.i * b->up.k;
+    r.up.j = a->forward.j * b->up.i + a->left.j * b->up.j + a->up.j * b->up.k;
+    r.up.k = a->forward.k * b->up.i + a->left.k * b->up.j + a->up.k * b->up.k;
+    r.position.x = a->position.x + a->scale * (a->forward.i * b->position.x + a->left.i * b->position.y + a->up.i * b->position.z);
+    r.position.y = a->position.y + a->scale * (a->forward.j * b->position.x + a->left.j * b->position.y + a->up.j * b->position.z);
+    r.position.z = a->position.z + a->scale * (a->forward.k * b->position.x + a->left.k * b->position.y + a->up.k * b->position.z);
+    *result = r;
+}
+
+// =========================================================================
+// Observer command & state types matching observer_command.h and
+// observer_globals_types.h (exact contiguous 16-float motion parameter layout).
+// =========================================================================
+struct s_cluster_reference {
+    signed char bsp_index;
+    unsigned char cluster_index;
+};
+struct s_location {
+    long leaf_index;
+    s_cluster_reference cluster_reference;
+};
+struct s_observer_view_offset {
+    float horizontal, vertical;
+};
+struct s_observer_depth_of_field {
+    unsigned long flags;
+    float near_focal_plane_distance;
+    float far_focal_plane_distance;
+    float focal_depth;
+    float blur_amount;
+};
+struct s_observer_command {
+    unsigned long flags;
+    real_point3d position;
+    real_point3d focus_position;
+    real_vector2d focus_offset;
+    float focus_distance;
+    float field_of_view;
+    real_vector3d forward;
+    real_vector3d up;
+    union {
+        real_vector3d velocity;
+        real_point3d velocity_as_point;
+    };
+    real_matrix4x3 focus_matrix;
+    long crosshair_type;
+    real_point3d parent_position;
+    float timer;
+    long ignore_object_indices[2];
+    long ignore_object_count;
+    real_point3d pill_base;
+    float pill_height;
+    float pill_width;
+    unsigned char parameter_flags[8];
+    float parameter_timers[6];
+    s_observer_depth_of_field depth_of_field;
+};
+static_assert(__builtin_offsetof(s_observer_command, flags) == 0);
+static_assert(__builtin_offsetof(s_observer_command, focus_position) - __builtin_offsetof(s_observer_command, position) == 12);
+static_assert(__builtin_offsetof(s_observer_command, focus_offset) - __builtin_offsetof(s_observer_command, position) == 24);
+static_assert(__builtin_offsetof(s_observer_command, focus_distance) - __builtin_offsetof(s_observer_command, position) == 32);
+static_assert(__builtin_offsetof(s_observer_command, field_of_view) - __builtin_offsetof(s_observer_command, position) == 36);
+static_assert(__builtin_offsetof(s_observer_command, forward) - __builtin_offsetof(s_observer_command, position) == 40);
+static_assert(__builtin_offsetof(s_observer_command, up) - __builtin_offsetof(s_observer_command, position) == 52);
+
+struct s_observer_result {
+    real_point3d position;
+    s_location location;
+    real_vector3d velocity, angular_velocity;
+    union {
+        real_vector3d forward;
+        real_point3d focus;
+    };
+    real_vector3d up;
+    float horizontal_field_of_view;
+    s_observer_depth_of_field depth_of_field;
+    float aspect_ratio;
+    s_observer_view_offset view_offset;
+    float direction_error, vertical_field_of_view, field_of_view_scale;
+};
+struct s_observer_result_fields {
+    real_point3d position;
+    union {
+        long location;
+        s_location bsp_location;
+    };
+    real_vector3d velocity, angular_velocity;
+    real_vector3d forward;
+    real_vector3d up;
+    float horizontal_field_of_view;
+    s_observer_depth_of_field depth_of_field;
+    float aspect_ratio;
+    s_observer_view_offset view_offset;
+    float direction_error, vertical_field_of_view, field_of_view_scale;
+};
+struct s_observer_motion_values {
+    union {
+        float all[13];
+        struct {
+            real_vector3d linear;
+            real_vector3d focus_offset;
+            float view_offset[2];
+            float focus_distance;
+            float field_of_view;
+            real_vector3d angular;
+        };
+    };
+};
+struct s_player_block {
+    long header_signature;
+    s_observer_command *command;
+    s_observer_command previous;
+    union { unsigned char flags; unsigned char updated; };
+    union { unsigned char pending; unsigned char reset; };
+    union { unsigned char using_matrix; unsigned char command_id; };
+    bool focus_offset_in_view_space;
+    float interpolation, interpolation_rate;
+    long parent_object_index, parent_unit_index;
+    bool result_valid;
+    union {
+        s_observer_result camera_result;
+        s_observer_result_fields result;
+    };
+    real_point3d focus_point;
+    real_vector3d focus_offset;
+    s_observer_view_offset view_offset;
+    float focus_distance;
+    float field_of_view;
+    union {
+        real_point3d position;
+        real_vector3d motion_forward;
+    };
+    union {
+        real_vector3d motion_up;
+        real_vector3d forward;
+    };
+    real_matrix4x3 matrix;
+    s_observer_motion_values velocities;
+    s_observer_motion_values accelerations;
+    float coefficients_a[13], coefficients_b[13], coefficients_c[13];
+    float coefficients_d[13], coefficients_e[13], coefficients_f[13];
+    s_observer_motion_values displacements;
+    long trailer_signature;
+};
+static_assert(__builtin_offsetof(s_player_block, focus_offset) - __builtin_offsetof(s_player_block, focus_point) == 12);
+static_assert(__builtin_offsetof(s_player_block, view_offset) - __builtin_offsetof(s_player_block, focus_point) == 24);
+static_assert(__builtin_offsetof(s_player_block, focus_distance) - __builtin_offsetof(s_player_block, focus_point) == 32);
+static_assert(__builtin_offsetof(s_player_block, field_of_view) - __builtin_offsetof(s_player_block, focus_point) == 36);
+static_assert(__builtin_offsetof(s_player_block, motion_forward) - __builtin_offsetof(s_player_block, focus_point) == 40);
+static_assert(__builtin_offsetof(s_player_block, motion_up) - __builtin_offsetof(s_player_block, focus_point) == 52);
+
+struct s_observer : s_player_block {};
+struct s_player_globals {
+    float phase;
+    s_player_block blocks[4];
+    bool initialized;
+    bool flag;
+    bool block_one_frame;
+};
+
+// =========================================================================
+// Unit / camera / director types for the per-call runtime table.
+// =========================================================================
+template <typename T>
+struct c_block_view {
+    const T *ptr;
+    long size;
+    long count() const { return size; }
+    const T *begin() const { return ptr; }
+    const T &operator[](long i) const { return ptr[i]; }
+};
+
+struct s_tag_reference { long index; };
+struct s_unit_camera_track { s_tag_reference track; };
+// @source source/units/unit_camera.h|struct s_unit_camera_acceleration_axis|float rate;
+    float rate;
+};
+static_assert(sizeof(s_unit_camera_acceleration) == 19 * sizeof(float));
+
+struct s_unit_camera {
+    unsigned short flags;
+    long camera_marker_name;
+    c_block_view<s_unit_camera_track> camera_tracks;
+    c_block_view<s_unit_camera_acceleration> camera_acceleration;
+};
+struct s_unit_camera_info {
+    long unit_index;
+    short seat_index;
+    const s_unit_camera *camera;
+    real_point3d position;
+    long weapon_index;
+};
+struct unit_seat {
+    unsigned long flags;
+    s_unit_camera camera;
+};
+struct unit_definition {
+    unit_seat *seats;
+    s_unit_camera camera;
+    float camera_field_of_view;
+};
+struct biped_definition {
+    float following_camera_scale;
+    struct {
+        unsigned long flags;
+        float radius;
+        float height_standing;
+        float height_crouching;
+    } physics;
+};
+struct weapon_definition {
+    unsigned long flags;
+    float field_of_view_change_time;
+};
+struct vehicle_type_alien_scout_handling {
+    unsigned char camera_flags;
+};
+struct vehicle_definition {
+    struct {
+        const void *address;
+    } alien_scout;
+};
+struct player_datum {
+    long unit_index;
+    long dead_unit_index;
+    unsigned long flags;
+};
+struct c_bitflags32 {
+    unsigned long storage;
+    void clear() { storage = 0; }
+    bool test(long bit) const { return (storage & (1u << bit)) != 0; }
+    void set(long bit, bool v) {
+        if (v) storage |= (1u << bit);
+        else storage &= ~(1u << bit);
+    }
+};
+struct c_animation_manager {
+    long state_name;
+    long get_state_name() const { return state_name; }
+};
+struct object_datum {
+    union {
+        struct {
+            union { long parent; long parent_object_index; };
+            union { long type; long object_type; };
+            union { long definition; long definition_index; };
+            real_vector3d forward;
+            real_vector3d up;
+        };
+        struct {
+            union { long parent; long parent_object_index; };
+            union { long type; long object_type; };
+            union { long definition; long definition_index; };
+            real_vector3d forward;
+            real_vector3d up;
+            c_animation_manager animation;
+        } object;
+    };
+    struct {
+        short parent_seat_index;
+        short current_weapon_index;
+        long weapon_object_indices[4];
+        long player_index;
+        long control_flags;
+        unsigned long unit_flags;
+        short zoom_level;
+        long last_active_time;
+        real_vector3d aiming_vector;
+        c_bitflags32 m_unit_flags;
+        long motor_program_offset;
+    } unit;
+    struct {
+        real_point3d following_camera_offset;
+    } biped;
+    long motor_program;
+};
+using unit_datum = object_datum;
+using biped_datum = object_datum;
+using mover_datum = object_datum;
+
+struct s_object_header {
+    long object_type;
+    object_datum *datum;
+};
+using object_header_datum = s_object_header;
+
+struct s_camera_globals {
+    float field_of_view_scale;
+    float following_camera_transition_time;
+    float orbiting_camera_switch_transition_time;
+};
+struct s_game_globals_player_control {
+    real_point2d crosshair_location;
+};
+struct s_game_globals_camera {
+    s_tag_reference default_unit_camera_track;
+};
+struct s_global_game_globals {
+    s_game_globals_player_control player_control[1];
+    c_block_view<s_game_globals_camera> camera;
+};
+struct s_player_control_state {
+    long unit_index;
+    struct { real_euler_angles2d look; } action;
+};
+struct s_player_control_globals {
+    s_player_control_state states[4];
+};
+struct s_user_globals {
+    long player_indices[4];
+    long unit_indices[4];
+};
+struct s_game_options {
+    long game_mode;
+};
+struct game_globals_storage {
+    bool game_in_progress;
+    bool initializing;
+    bool map_active;
+    s_game_options options;
+};
+struct s_game_time_globals {
+    bool initialized;
+    long time;
+    float leftover_ticks;
+};
+struct s_game_input_state {
+    real_vector2d look;
+};
+struct s_input_abstraction_globals {
+    s_game_input_state input_states[4];
+    struct {
+        struct { float horizontal_look_sensitivity, vertical_look_sensitivity; } preferences;
+    } look_settings[4];
+};
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+struct s_track_point {
+    real_point3d orientation; // pre-transformed +X axis (matching bridge.cpp.in)
+    real_point3d position;
+};
+struct camera_track_definition {
+    c_block_view<s_track_point> control_points;
+};
+struct s_collision_test_flags {
+    unsigned int collision_flags;
+    unsigned int object_flags;
+};
+struct collision_result {
+    float fraction;
+    real_point3d point;
+    struct { long m_index; } global_material;
+};
+
+// =========================================================================
+// Camera classes & c_director hierarchy matching camera_types.h,
+// first_person_camera_types.h, following_camera.h, director_vtables.h.
+// =========================================================================
+class c_camera {
+public:
+    c_camera() {
+        m_camera_flags.clear();
+        m_target = -1;
+        m_camera_state = 0;
+    }
+    virtual e_camera_mode get_type() const = 0;
+    virtual e_director_perspective get_perspective() const = 0;
+    virtual void update(long user_index, float elapsed_time, s_observer_command *command) = 0;
+    virtual long get_target() const { return m_target; }
+    virtual void set_target(long target) { m_target = target; }
+    virtual void set_forward(const real_vector3d *) {}
+    long m_target;
+    c_bitflags32 m_camera_flags;
+    long m_camera_state;
+};
+
+class c_first_person_camera : public c_camera {
+public:
+    c_first_person_camera() {}
+    c_first_person_camera(long target) {
+        m_orientation_enabled = false;
+        m_target = target;
+        m_field_of_view = 0.0f;
+        m_facing.yaw = 0.0f;
+        m_facing.pitch = 0.0f;
+    }
+    virtual e_camera_mode get_type() const { return _camera_mode_first_person; }
+    virtual e_director_perspective get_perspective() const { return _director_perspective_first_person; }
+    virtual void update(long user_index, float elapsed_time, s_observer_command *command);
+    float m_field_of_view;
+    real_euler_angles2d m_facing;
+    bool m_orientation_enabled;
+};
+
+class c_following_camera : public c_camera {
+public:
+    c_following_camera() {}
+    c_following_camera(long target) { c_following_camera::set_target(target); }
+    virtual e_camera_mode get_type() const { return _camera_mode_following; }
+    virtual e_director_perspective get_perspective() const { return _director_perspective_third_person; }
+    virtual void update(long user_index, float elapsed_time, s_observer_command *command);
+    virtual void set_target(long target);
+    float m_yaw_offset;
+    float m_pitch_offset;
+    float m_focus_scale;
+    real_vector3d m_acceleration_offset;
+    long m_last_unit_index;
+    bool m_spare_flag0;
+    bool m_crouching;
+    bool m_spare_flag1;
+    bool m_tight_camera_track;
+    unsigned short m_spare_flags;
+    short m_last_seat_index;
+};
+
+// Minimal unused mode stubs required by c_director::set_camera_mode's switch.
+class c_stub_camera : public c_camera {
+public:
+    e_camera_mode mode;
+    c_stub_camera(e_camera_mode m = _camera_mode_dead) : mode(m) {}
+    virtual e_camera_mode get_type() const { return mode; }
+    virtual e_director_perspective get_perspective() const { return _director_perspective_third_person; }
+    virtual void update(long, float, s_observer_command *) {}
+    void set_distance(float) {}
+};
+struct c_orbiting_camera : c_stub_camera { c_orbiting_camera(long = -1) : c_stub_camera(_camera_mode_orbiting) {} };
+struct c_flying_camera : c_stub_camera { c_flying_camera(long = 0) : c_stub_camera(_camera_mode_flying) {} };
+struct c_dead_camera : c_stub_camera { c_dead_camera(long = 0) : c_stub_camera(_camera_mode_dead) {} };
+struct c_static_camera : c_stub_camera { c_static_camera(long = 0) : c_stub_camera(_camera_mode_static) {} };
+struct c_scripted_camera : c_stub_camera { c_scripted_camera() : c_stub_camera(_camera_mode_scripted) {} };
+struct c_authored_camera : c_stub_camera { c_authored_camera(long = 0) : c_stub_camera(_camera_mode_authored) {} };
+
+class c_director {
+public:
+    c_director() : blend(0.0f), m_user_index(0), watched_player_index(0), scoreboard_animation_started(false) {}
+    virtual e_director_mode get_type() const { return _director_mode_game; }
+    virtual void update(float dt);
+    bool set_camera_mode(e_camera_mode camera_mode, float blend, unsigned char force);
+    const s_observer_command *get_last_observer_command() const { return &stored_command; }
+    c_camera *get_camera() const { return (c_camera *)&m_camera_storage; }
+    alignas(void *) unsigned char m_camera_storage[0x60];
+    s_observer_command stored_command;
+    float blend;
+    long m_user_index;
+    long watched_player_index;
+    bool scoreboard_animation_started;
+    static long player_get_next_player_with_a_unit(long, long, long, long, bool, bool, bool, long *out) {
+        if (out) *out = -1;
+        return -1;
+    }
+};
+static_assert(sizeof(c_first_person_camera) <= sizeof(((c_director *)0)->m_camera_storage));
+static_assert(sizeof(c_following_camera) <= sizeof(((c_director *)0)->m_camera_storage));
+static_assert(sizeof(c_stub_camera) <= sizeof(((c_director *)0)->m_camera_storage));
+
+class c_game_director : public c_director {
+public:
+    c_game_director() {}
+    virtual e_director_mode get_type() const { return _director_mode_game; }
+    virtual void update(float dt);
+};
+
+// Reinterpret m_camera alias expected by director.cpp.
+#define m_camera m_camera_storage
+
+struct s_director_slot {
+    int director_type;
+    int perspective;
+    int camera_type;
+};
+struct s_controllers {
+    c_game_director directors[4];
+    s_director_slot slots[4];
+    float dt;
+    float transition;
+    float transition_remaining;
+};
+
+// @source source/camera/following_camera.cpp|struct s_following_camera_velocity|s_following_camera_velocity g_following_camera_velocities
+
+// =========================================================================
+// Public POD structs shared with Rust (crates/h3-sim/src/seat_camera.rs).
+// =========================================================================
+struct SeatCameraState {
+    unsigned int initialized;
+    int camera_mode;
+    int slot_perspective;
+    int slot_camera_type;
+    float blend;
+    int camera_target;
+    unsigned int camera_flags;
+    int camera_state;
+    float fp_fov;
+    float fp_facing[2];
+    unsigned int fp_orientation_enabled;
+    float follow_yaw_offset;
+    float follow_pitch_offset;
+    float follow_focus_scale;
+    float follow_accel_offset[3];
+    int follow_last_unit_index;
+    int follow_last_seat_index;
+    unsigned int follow_crouching;
+    unsigned int follow_tight_track;
+    unsigned int follow_spare_flags;
+    unsigned int vel_hist_valid;
+    int vel_hist_time;
+    int vel_hist_unit_index;
+    float vel_hist_previous[3];
+    float vel_hist_current[3];
+    unsigned int previous_flags;
+    float previous_position[3];
+    float previous_focus_position[3];
+    float previous_focus_offset[2];
+    float previous_focus_distance;
+    float previous_field_of_view;
+    float previous_forward[3];
+    float previous_up[3];
+    float previous_velocity[3];
+    float previous_focus_matrix[13];
+    int previous_crosshair_type;
+    float previous_parent_position[3];
+    float previous_timer;
+    int previous_ignore_object_indices[2];
+    int previous_ignore_object_count;
+    float previous_pill_base[3];
+    float previous_pill_height;
+    float previous_pill_width;
+    unsigned char previous_parameter_flags[8];
+    float previous_parameter_timers[6];
+    unsigned char obs_updated;
+    unsigned char obs_pending;
+    unsigned char obs_using_matrix;
+    unsigned char obs_focus_offset_in_view_space;
+    float obs_interpolation;
+    float obs_interpolation_rate;
+    int obs_parent_object_index;
+    int obs_parent_unit_index;
+    unsigned int obs_result_valid;
+    float focus_point[3];
+    float focus_offset[3];
+    float view_offset[2];
+    float focus_distance;
+    float field_of_view;
+    float motion_forward[3];
+    float motion_up[3];
+    float matrix[13];
+    float velocities[13];
+    float accelerations[13];
+    float coefficients_a[13];
+    float coefficients_b[13];
+    float coefficients_c[13];
+    float coefficients_d[13];
+    float coefficients_e[13];
+    float coefficients_f[13];
+    float displacements[13];
+    float last_result_position[3];
+    float last_result_forward[3];
+    float last_result_up[3];
+    float last_result_hfov;
+    float last_result_vfov;
+    float last_result_view_offset[2];
+    float last_result_direction_error;
+};
+
+struct SeatCameraInput {
+    float dt;
+    int sim_tick;
+    float leftover_ticks;
+    unsigned int refresh_rate;
+    unsigned int frame_interpolation;
+    float enter_transition_time;
+    float exit_transition_time;
+    float fov_scale;
+    float default_fov;
+    float crosshair_y;
+    int unit_id;
+    float unit_pos[3];
+    float unit_eye[3];
+    float unit_velocity[3];
+    float unit_center_of_mass[3];
+    float look_yaw;
+    float look_pitch;
+    float unit_fov;
+    int zoom_level;
+    float zoom_magnification;
+    float weapon_fov_change_time;
+    unsigned int weapon_uses_3p_camera;
+    float biped_pill_radius;
+    float biped_standing_height;
+    float biped_crouching_height;
+    unsigned int biped_crouched;
+    int animation_state;
+    unsigned int prefer_tight_track;
+    int vehicle_id;
+    int seat_index;
+    unsigned int seat_flags;
+    float vehicle_anchor[3];
+    float vehicle_center_of_mass[3];
+    float vehicle_velocity[3];
+    float unit_forward[3];
+    float unit_up[3];
+    int unit_motor_program;
+    float vehicle_forward[3];
+    float vehicle_up[3];
+    int vehicle_motor_program;
+    int vehicle_type;
+    unsigned int scout_camera_flags;
+    unsigned int seat_marker_valid;
+    float seat_marker_pos[3];
+    float seat_marker_forward[3];
+    float seat_marker_up[3];
+};
+
+struct SeatCameraOutput {
+    float position[3];
+    float focus_position[3];
+    float forward[3];
+    float up[3];
+    float motion_forward[3];
+    float motion_up[3];
+    float velocity[3];
+    float horizontal_fov;
+    float vertical_fov;
+    float view_offset_vertical;
+    float focus_distance;
+    float direction_error;
+    float blend;
+    float parameter_timers[6];
+    int camera_mode;
+    int effective_perspective;
+    int post_step_perspective;
+    unsigned int transitioning;
+};
+
+static_assert(sizeof(SeatCameraState) == 1008);
+static_assert(sizeof(SeatCameraInput) == 296);
+static_assert(sizeof(SeatCameraOutput) == 148);
+
+// =========================================================================
+// Per-call execution frame replacing TLS globals (thread-safe natively & WASM).
+// =========================================================================
+struct s_seat_camera_context {
+    const void *world;
+    const SeatCameraInput *in;
+    unsigned long refresh_rate;
+    unsigned long frame_interpolation;
+    bool scripted;
+    s_camera_globals camera_globals;
+    s_global_game_globals global_game;
+    s_game_globals_camera global_camera_block[1];
+    s_player_control_globals player_control;
+    s_user_globals user_mapping;
+    game_globals_storage game_storage;
+    s_game_time_globals time_globals;
+    s_input_abstraction_globals input_globals;
+    s_controllers director_globals;
+    s_player_globals observer_globals;
+    s_following_camera_velocity following_velocities[4];
+    // Synthetic 3-object table: [0] = player biped, [1] = vehicle, [2] = weapon.
+    long unit_handle;
+    long vehicle_handle;
+    long weapon_handle;
+    long vehicle_type;
+    player_datum player_entry;
+    object_datum objects[3];
+    s_object_header headers[3];
+    unit_seat seat_slots[64];
+    s_unit_camera_track track_ref;
+    unit_definition biped_unit_def;
+    unit_definition vehicle_unit_def;
+    biped_definition biped_def;
+    weapon_definition weapon_def;
+    vehicle_type_alien_scout_handling scout_handling;
+    vehicle_definition vehicle_def;
+    camera_track_definition track_def;
+    s_unit_camera_acceleration accel_copy;
+    float default_fov;
+};
+
+#ifdef __wasm__
+static s_seat_camera_context *g_ctx = nullptr;
+#else
+static thread_local s_seat_camera_context *g_ctx = nullptr;
+#endif
+
+static float zoom_magnification_bridge(long, short) {
+    return g_ctx && g_ctx->in->zoom_magnification > 0.0f ? g_ctx->in->zoom_magnification : 1.0f;
+}
+
+// Globals and TLS accessors wired to g_ctx.
+#define g_camera_globals (g_ctx->camera_globals)
+#define g_director_globals (&g_ctx->director_globals)
+#define g_director_camera_scripted (&g_ctx->scripted)
+#define g_observer_globals (&g_ctx->observer_globals)
+#define global_game_globals (&g_ctx->global_game)
+#define player_control_globals (&g_ctx->player_control)
+#define game_time_globals (&g_ctx->time_globals)
+#define game_globals (&g_ctx->game_storage)
+#define input_abstraction_globals (g_ctx->input_globals)
+#define g_following_camera_velocities (g_ctx->following_velocities)
+#define g_observer_default_field_of_view (g_ctx->default_fov)
+
+static inline s_user_globals *tls_player_mapping_globals() { return &g_ctx->user_mapping; }
+static inline game_globals_storage *tls_game_globals() { return &g_ctx->game_storage; }
+static inline s_controllers *tls_director_globals() { return &g_ctx->director_globals; }
+static inline s_player_globals *observer_globals_get() { return &g_ctx->observer_globals; }
+static inline s_player_block *observer_get(long user_index) { return &g_ctx->observer_globals.blocks[user_index]; }
+
+static inline int slot_from_handle(long index) {
+    if (index == -1) return -1;
+    if (index == g_ctx->unit_handle) return 0;
+    if (index == g_ctx->vehicle_handle) return 1;
+    if (index == g_ctx->weapon_handle) return 2;
+    return -1;
+}
+static inline object_datum *object_get(long index) {
+    int s = slot_from_handle(index);
+    return s >= 0 ? &g_ctx->objects[s] : &g_ctx->objects[0];
+}
+static inline object_datum *object_get_and_verify_type(unsigned int index, long) {
+    return object_get((long)index);
+}
+static inline object_datum *object_try_and_get_and_verify_type(long index, long) {
+    int s = slot_from_handle(index);
+    return s >= 0 ? &g_ctx->objects[s] : nullptr;
+}
+static inline s_object_header *object_header_get(long index) {
+    int s = slot_from_handle(index);
+    return s >= 0 ? &g_ctx->headers[s] : &g_ctx->headers[0];
+}
+static inline unit_datum *players_camera_object_get(long index, long) {
+    return object_get(index);
+}
+static inline void *object_header_block_get(object_datum *, c_animation_manager *anim) {
+    return anim;
+}
+static inline long motor_animation_get_state(long index) {
+    return object_get(index)->object.animation.get_state_name();
+}
+static inline long datum_index_to_absolute_index(long index) {
+    int s = slot_from_handle(index);
+    return s >= 0 ? s : 0;
+}
+struct s_object_header_array_view { s_object_header *data; };
+static inline s_object_header_array_view *tls_object_header_data() {
+    #if defined(__wasm__)
+#define CAMERA_LOCAL
+#else
+#define CAMERA_LOCAL thread_local
+#endif
+    static CAMERA_LOCAL s_object_header_array_view v;
+    v.data = g_ctx->headers;
+    return &v;
+}
+struct s_player_data_view { player_datum *data; };
+static inline s_player_data_view *tls_player_data() { return nullptr; }
+static inline player_datum *player_get(long) { return &g_ctx->player_entry; }
+static inline unit_datum *unit_get(long index) { return object_get(index); }
+static inline long vehicle_get_type(long index) {
+    return index == g_ctx->vehicle_handle ? g_ctx->vehicle_type : -1;
+}
+static void *datum_try_and_get(struct s_data_array *, long) { return nullptr; }
+static void *player_data = nullptr;
+static CAMERA_LOCAL long g_director_watched_players[4] = {-1, -1, -1, -1};
+static CAMERA_LOCAL s_user_globals *player_mapping_globals = nullptr;
+
+// Tag lookup: def_index 0 = player unit_definition, 1 = vehicle unit_definition,
+// 2 = weapon_definition, 3 = camera_track_definition.
+static inline void *tag_get(unsigned long group, long index) {
+    if (group == 'trak' || index == 3) return &g_ctx->track_def;
+    if (group == 'bipd') return &g_ctx->biped_def;
+    if (group == 'weap' || index == 2) return &g_ctx->weapon_def;
+    if (group == 'vehi') return &g_ctx->vehicle_def;
+    if (index == 1) return &g_ctx->vehicle_unit_def;
+    if (group == 0 && index == 0) return &g_ctx->biped_def;
+    return &g_ctx->biped_unit_def;
+}
+#ifdef TAG_GET
+#undef TAG_GET
+#endif
+#define TAG_GET(group, type, index) ((type *)tag_get((group), (index)))
+#ifdef OBJECT_GET
+#undef OBJECT_GET
+#endif
+#define OBJECT_GET(index, type, mask) ((type *)object_get(index))
+
+static inline bool players_user_is_active(long user_index) { return user_index == 0; }
+static inline bool game_is_cooperative() { return false; }
+static inline float chud_get_cinematic_fov_scale() { return 1.0f; }
+static inline bool players_is_object_player_local(long) { return true; }
+static inline long director_get_user_unit(int user_index) {
+    return user_index == 0 ? g_ctx->user_mapping.unit_indices[0] : -1;
+}
+static inline c_director *director_get(long user_index) {
+    return &g_ctx->director_globals.directors[user_index];
+}
+static inline void director_set_watched_player(c_director *d, long p) { d->watched_player_index = p; }
+static inline void director_dispose_controller_screen(c_director *) {}
+static inline void director_update_watched_player(c_director *) {}
+static inline void director_update_scoreboard_screen(c_director *) {}
+static inline void first_person_weapon_update_visibility(long, long) {}
+static inline void game_engine_is_player_in_edit_mode(long, long, long) {}
+static inline long user_interface_controller_get_rumble_enabled(long) { return -1; }
+static inline bool camera_responding_gate(e_controller_index) { return false; }
+static inline long observer_director_get_dead_camera_mode(long, long) { return _camera_mode_dead; }
+static inline void object_get_location(long, s_location *loc) { loc->cluster_reference.bsp_index = 0; }
+static inline void scenario_location_from_point(s_location *loc, const real_point3d *) {
+    loc->leaf_index = 0;
+    loc->cluster_reference.bsp_index = 0;
+    loc->cluster_reference.cluster_index = 0;
+}
+static inline void observer_apply_camera_effect(long) {}
+static inline void observer_post_global_update_list() {}
+static inline unsigned long port_d3d_vertical_blank_rate() { return g_ctx->refresh_rate; }
+static inline unsigned long port_d3d_frame_interpolation() { return g_ctx->frame_interpolation; }
+static inline int rasterizer_get_refresh_rate() { return 60; }
+
+struct s_saved_film_timer_globals_shim { float playback_speed; };
+static constexpr s_saved_film_timer_globals_shim g_saved_film_timer_globals{1.0f};
+struct s_observer_weapon_camera_shim { struct { bool valid; } animation; float recoil_pitch; };
+static CAMERA_LOCAL s_observer_weapon_camera_shim g_observer_weapon_cameras[4];
+#undef CAMERA_LOCAL
+
+static inline void object_get_origin(unsigned int index, real_point3d *out) {
+    if ((long)index == g_ctx->vehicle_handle) {
+        out->x = g_ctx->in->vehicle_center_of_mass[0];
+        out->y = g_ctx->in->vehicle_center_of_mass[1];
+        out->z = g_ctx->in->vehicle_center_of_mass[2];
+    } else {
+        out->x = g_ctx->in->unit_pos[0];
+        out->y = g_ctx->in->unit_pos[1];
+        out->z = g_ctx->in->unit_pos[2];
+    }
+}
+static inline void object_get_center_of_mass(long index, real_point3d *out) {
+    if (index == g_ctx->vehicle_handle) {
+        out->x = g_ctx->in->vehicle_center_of_mass[0];
+        out->y = g_ctx->in->vehicle_center_of_mass[1];
+        out->z = g_ctx->in->vehicle_center_of_mass[2];
+    } else {
+        out->x = g_ctx->in->unit_center_of_mass[0];
+        out->y = g_ctx->in->unit_center_of_mass[1];
+        out->z = g_ctx->in->unit_center_of_mass[2];
+    }
+}
+static inline void object_get_velocities(long index, real_vector3d *linear, real_vector3d *angular) {
+    if (linear) {
+        if (index == g_ctx->vehicle_handle) {
+            linear->i = g_ctx->in->vehicle_velocity[0];
+            linear->j = g_ctx->in->vehicle_velocity[1];
+            linear->k = g_ctx->in->vehicle_velocity[2];
+        } else {
+            linear->i = g_ctx->in->unit_velocity[0];
+            linear->j = g_ctx->in->unit_velocity[1];
+            linear->k = g_ctx->in->unit_velocity[2];
+        }
+    }
+    if (angular) *angular = *global_zero_vector3d;
+}
+static inline void object_get_orientation(long index, real_vector3d *forward, real_vector3d *up) {
+    object_datum *o = object_get(index);
+    if (forward) *forward = o->object.forward;
+    if (up) *up = o->object.up;
+}
+static void object_get_orientation_bridge(long index, real_vector3d *forward, real_vector3d *up) {
+    object_get_orientation(index, forward, up);
+}
+static inline void unit_get_camera_position(long index, real_point3d *position) {
+    object_datum *u = object_get(index);
+    if (u->object.parent_object_index != NONE) {
+        position->x = g_ctx->in->vehicle_anchor[0];
+        position->y = g_ctx->in->vehicle_anchor[1];
+        position->z = g_ctx->in->vehicle_anchor[2];
+    } else {
+        position->x = g_ctx->in->unit_eye[0];
+        position->y = g_ctx->in->unit_eye[1];
+        position->z = g_ctx->in->unit_eye[2];
+    }
+}
+static inline long internal_object_get_markers_by_string_id(long, long marker_id, object_marker *marker, long, bool) {
+    if (marker_id == 202 && g_ctx->in->seat_marker_valid) {
+        marker->matrix.scale = 1.0f;
+        marker->matrix.position = {g_ctx->in->seat_marker_pos[0], g_ctx->in->seat_marker_pos[1], g_ctx->in->seat_marker_pos[2]};
+        marker->matrix.forward = {g_ctx->in->seat_marker_forward[0], g_ctx->in->seat_marker_forward[1], g_ctx->in->seat_marker_forward[2]};
+        marker->matrix.up = {g_ctx->in->seat_marker_up[0], g_ctx->in->seat_marker_up[1], g_ctx->in->seat_marker_up[2]};
+        cross_product3d(&marker->matrix.up, &marker->matrix.forward, &marker->matrix.left);
+        return 1;
+    }
+    return 0;
+}
+static inline void biped_compute_lean(long, real_point3d *, real_vector3d *, real_vector3d *) {}
+#define object_header_data tls_object_header_data()
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(idx) datum_index_to_absolute_index(idx)
+// @source source/motor/mover_inline.h|static __forceinline long mover_get_motor_program(long unit_index)|}
+// @source source/motor/mover_inline.h|static __forceinline bool mover_has_variable_camera_up(long unit_index)|}
+#undef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#undef object_header_data
+// @source source/units/units.cpp|bool unit_adjust_first_person_camera(long unit_index, real_vector3d *vector)|}
+static bool unit_adjust_first_person_camera_bridge(long unit_index, real_vector3d *vector) {
+    return unit_adjust_first_person_camera(unit_index, vector);
+}
+// @source source/game/players.cpp|void player_build_aiming_vector_from_facing(long player_index, const real_euler_angles2d *facing,|}
+// @source source/camera/following_camera.cpp|static __forceinline bool following_camera_vehicle_has_fixed_camera_yaw(long vehicle_index)|}
+static inline long players_camera_current_weapon(long) { return -1; }
+static inline void quaternion_transform_point(const real_quaternion *axis, const real_point3d *, real_point3d *out) {
+    out->x = axis->v.i; out->y = axis->v.j; out->z = axis->v.k;
+}
+static inline float water_physics_get_depth_at_point(const real_point3d *) {
+    return -3.4028234663852886e+38f;
+}
+
+// =========================================================================
+// Collision boundary adapters delegating to follow_obstacle's already-wired
+// BVH ray / sphere-feature callbacks when g_ctx->world != nullptr.
+// =========================================================================
+static constexpr s_collision_test_flags k_collision_test_structure{0x100001u, 0u};
+static inline s_collision_test_flags observer_get_collision_flags(int) {
+    return {0x100001u, 0x2985u};
+}
+static inline bool collision_test_point(s_collision_test_flags flags, const real_point3d *point,
+                                        long, long, e_collision_result_type *) {
+    if (!g_ctx->world) return false;
+    return follow_obstacle::h3_follow_point_solid(
+        g_ctx->world, flags.collision_flags, (const follow_obstacle::real_point3d *)point);
+}
+static inline bool collision_test_line(s_collision_test_flags flags, const real_point3d *p0,
+                                       const real_point3d *p1, long, long, collision_result *result) {
+    if (!g_ctx->world) return false;
+    return follow_obstacle::h3_follow_ray(
+        g_ctx->world, flags.collision_flags,
+        (const follow_obstacle::real_point3d *)p0,
+        (const follow_obstacle::real_point3d *)p1,
+        &result->fraction,
+        (follow_obstacle::real_point3d *)&result->point);
+}
+static inline bool collision_test_vector(s_collision_test_flags flags, bool, const real_point3d *origin,
+                                         const real_vector3d *vector, long, long, long, collision_result *result) {
+    if (!g_ctx->world) return false;
+    real_point3d end{origin->x + vector->i, origin->y + vector->j, origin->z + vector->k};
+    return collision_test_line(flags, origin, &end, -1, -1, result);
+}
+using follow_obstacle::collision_feature_list;
+static __forceinline float observer_plane_dot_product3d(const follow_obstacle::real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + (a->k * b->k + a->j * b->j);
+}
+static inline bool collision_get_features_in_sphere(
+    unsigned long long test_flags, const real_point3d *point, float radius,
+    float feature_radius, float height, long, long, follow_obstacle::collision_feature_list *features) {
+    if (!g_ctx->world) return false;
+    s_collision_test_flags flags;
+    memcpy(&flags, &test_flags, sizeof(flags));
+    radius += 0.0625f;
+    features->sphere_count = 0;
+    features->cylinder_count = 0;
+    features->prism_count = 0;
+    return follow_obstacle::h3_follow_sphere_features(
+        g_ctx->world, flags.collision_flags,
+        (const follow_obstacle::real_point3d *)point,
+        radius, feature_radius, height, features);
+}
+
+// =========================================================================
+// Direct @source imports: entering states, unit_get_camera_info, biped pill.
+// =========================================================================
+// @source source/objects/object_types.cpp|long g_unit_entering_state_names[5] =|;
+// @source source/motor/mover.cpp|bool mover_is_in_entering_state(long object_index)|}
+// @source source/game/players.cpp|void unit_get_camera_info(long index, s_unit_camera_info *out)|}
+// @source source/units/bipeds.cpp|void biped_get_physics_pill_from_definition(long _sym_p0,|}
+
+// =========================================================================
+// Direct @source imports: observer.cpp (validation, clear, command update,
+// motion delta, quintic polynomial, accelerations, velocities, rotation,
+// interpolation, result parameters, result update, collision, main update).
+// =========================================================================
+// @source source/camera/observer.cpp|float k_observer_field_of_view_minimum =|;
+// @source source/camera/observer.cpp|float k_observer_field_of_view_maximum =|;
+// @source source/camera/observer.cpp|float k_observer_command_focus_distance_max =|;
+// @source source/camera/observer.cpp|static const long k_observer_state_count =|;
+// @source source/camera/observer.cpp|static const float k_observer_maximum_parameter_time =|;
+// @source source/camera/observer.cpp|static const float k_observer_world_minimum =|;
+// @source source/camera/observer.cpp|static const float k_observer_world_maximum =|;
+// @source source/camera/observer.cpp|static const float k_observer_focus_distance_maximum =|;
+// @source source/camera/observer.cpp|static const float k_observer_interpolation_speed =|;
+// @source source/camera/observer.cpp|static const float k_observer_water_surface_offset =|;
+// @source source/camera/observer.cpp|static short k_observer_parameter_element_counts[12] =|;
+// @source source/camera/observer.cpp|static short *const k_observer_parameter_motion_counts =|;
+// @source source/camera/observer.cpp|static const float k_observer_acceleration_limits[6] =|;
+
+// @source source/camera/observer.cpp|static __forceinline bool valid_world_real(float value)|}
+// @source source/camera/observer.cpp|bool valid_world_real_point3d(real_point3d *point)|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_finite_value(float value)|}
+// @source source/camera/observer.cpp|bool valid_real_point3d(const real_point3d *point)|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_command_in_range(float value, float low, float high)|}
+
+static bool observer_valid_camera_command(s_observer_command *command) {
+// @source source/camera/observer.cpp|return command != 0 &&|;
+}
+// @source source/camera/observer.cpp|static __forceinline void observer_validate_point(real_point3d *point)|}
+// @source source/camera/observer.cpp|void observer_validate_camera_command(s_observer_command *command)|}
+// @source source/camera/observer.cpp|void observer_result_compute_parameters(s_observer_result *result)|}
+// @source source/camera/observer.cpp|void observer_result_clear(s_observer_result *observer_result)|}
+// @source source/camera/observer.cpp|void observer_clear(s_observer *observer)|}
+// @source source/camera/observer.cpp|static __forceinline float observer_update_pin_to_maximum(float value)|}
+static __forceinline real_point3d *
+// @source source/camera/observer.cpp|observer_update_matrix4x3_transform_point(const real_matrix4x3 *m,|}
+// @source source/camera/observer.cpp|void observer_update_command(long observer_index)|}
+// @source source/camera/observer.cpp|static __forceinline void observer_motion_build_matrix(const float *forward,|}
+// @source source/camera/observer.cpp|extern "C" void observer_compute_motion_delta(const float *before,|}
+// @source source/camera/observer.cpp|void observer_update_polynomial(long user_index)|}
+// @source source/camera/observer.cpp|void observer_update_accelerations(long user_index)|}
+// @source source/camera/observer.cpp|static __forceinline short observer_parameter_count(short parameter)|}
+// @source source/camera/observer.cpp|void observer_update_velocities(long user_index)|}
+// @source source/camera/observer.cpp|static __forceinline float observer_rotation_epsilon()|}
+// @source source/camera/observer.cpp|static __forceinline float normalize_rotation_axis(real_vector3d *vector, float epsilon)|}
+// @source source/camera/observer.cpp|static __forceinline void rotate_vector_about_axis_inline(float *vector,|}
+// @source source/camera/observer.cpp|static __forceinline void observer_rotate_axes(const float *rotation,|}
+// @source source/camera/observer.cpp|static __forceinline float observer_normalize_forward_vector(real_vector3d *vector)|}
+// @source source/camera/observer.cpp|static __forceinline float observer_normalize_up_vector(real_vector3d *vector)|}
+// @source source/camera/observer.cpp|extern "C" void observer_update_interpolation(long user_index)|}
+// @source source/camera/observer.cpp|static __forceinline void observer_validate_axes(real_vector3d *forward, real_vector3d *up)|}
+
+// Collision routines (static wrappers around exact @source bodies so their
+// extern "C" symbols do not collide with follow_obstacle.cpp.in).
+// @source source/camera/observer.cpp|float observer_compute_collision_radius(|}
+// @source source/camera/observer.cpp|static __forceinline float magnitude_squared3d_k_first(|}
+// @source source/camera/observer.cpp|void observer_fix_focus_position_to_safe_position(|}
+static bool observer_test_collision_line(long user_index, const real_point3d *point0, const real_point3d *point1,
+                                         long first_ignore_object_index, long second_ignore_object_index,
+                                         float *fraction, bool underwater) {
+// @source source/camera/observer.cpp|collision_result line_collision_storage;|static __forceinline float observer_arctan(
+// @source source/camera/observer.cpp|static __forceinline real_point3d *observer_point_add_vector3d(|}
+static void observer_fix_point_for_collision(real_point3d *point, const real_vector3d *direction,
+                                             const real_point3d *start, float distance, float radius) {
+    int features[12548];
+    float result[12];
+    real_point3d end;
+    real_vector3d vector;
+    union {
+        s_collision_test_flags flags;
+        unsigned long long flags_as_bits;
+    };
+// @source source/camera/observer.cpp|flags.collision_flags = 0x100001;|if (((unsigned char)::collision_features_test_vector(
+        if (follow_obstacle::collision_features_test_vector(
+                (const follow_obstacle::collision_feature_list *)features,
+                (const follow_obstacle::real_point3d *)start,
+                (const follow_obstacle::real_vector3d *)&vector,
+                (follow_obstacle::collision_plane *)result))
+        {
+// @source source/camera/observer.cpp|real_point3d hit;|static __forceinline float observer_plane_dot_product3d(
+// @source source/camera/observer.cpp|static __forceinline float observer_plane_dot_product3d(|}
+static __forceinline short observer_collision_test_planes(
+    const real_point3d *point, const real_vector3d *forward, float scale,
+    follow_obstacle::collision_plane *planes) {
+    if (!g_ctx->world) return 0;
+    follow_obstacle::s_collision_test_flags flags{0x100001u & ~2u, 0u};
+    follow_obstacle::real_point3d start{{point->x - forward->i * 0.35f, point->y - forward->j * 0.35f, point->z - forward->k * 0.35f}};
+    follow_obstacle::real_vector3d delta{{forward->i * scale, forward->j * scale, forward->k * scale}};
+    follow_obstacle::real_point3d end_point;
+    follow_obstacle::real_vector3d end_delta;
+    return follow_obstacle::collision_move_point_with_features(
+        flags, &start, &delta, 0.0f, 0.35f, -1, -1, &end_point, &end_delta, 16, planes);
+}
+static void observer_update_collision_distance(long user_index, const real_point3d *point,
+                                               const real_vector3d *direction, float radius,
+                                               float *__restrict distance, real_vector3d *vector,
+                                               real_point3d *position, float dt) {
+    using follow_obstacle::collision_plane;
+// @source source/camera/observer.cpp|s_observer *observer = (s_observer *)observer_get(user_index);|static const float k_observer_water_surface_offset =
+static void observer_clamp_to_water_surface(const real_point3d *origin, real_vector3d *direction,
+                                            real_point3d *position, float distance, float radius) {
+    real_point3d point;
+    if (direction)
+// @source source/camera/observer.cpp|        point_from_line3d(origin, direction, -distance, &point);|static __forceinline bool observer_collision_test_with_t(
+// @source source/camera/observer.cpp|static __forceinline bool observer_collision_test_with_t(|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_collision_test_offset(|}
+static void observer_handle_camera_collision(long user_index, real_point3d *point, real_vector3d *direction,
+                                             const real_vector3d *up, const real_point3d *start, float radius,
+                                             long first_ignore_object_index, long second_ignore_object_index,
+                                             float *distance, float collision_radius, float dt) {
+// @source source/camera/observer.cpp|float fraction = 1.0f;|static __forceinline float observer_pin_world(
+// @source source/camera/observer.cpp|static __forceinline float observer_pin_world(|}
+// @source source/camera/observer.cpp|extern "C" void observer_update_camera_position(long user_index,|}
+// @source source/camera/observer.cpp|extern "C" void observer_update_result(long user_index, float *effect)|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_result_valid(long user_index)|}
+// @source source/camera/observer.cpp|extern "C" void observer_update_collision(long user_index, float *effect, float elapsed)|}
+// @source source/camera/observer.cpp|void observer_update(float elapsed)|}
+
+// =========================================================================
+// Direct @source imports: first_person_camera.cpp, following_camera.cpp,
+// director.cpp, game_director.cpp.
+// =========================================================================
+// @source source/camera/first_person_camera.cpp|const float k_first_person_zoom_distance_min =|;
+// @source source/camera/first_person_camera.cpp|const float k_first_person_zoom_distance_max =|;
+// @source source/camera/first_person_camera.cpp|float first_person_camera_zoom_scaled_distance(long unit_index,|}
+// @source source/camera/first_person_camera.cpp|void first_person_camera_for_unit_and_vector(long unit_index,|}
+// @source source/camera/first_person_camera.cpp|float g_first_person_camera_fov_min =|;
+// @source source/camera/first_person_camera.cpp|float g_first_person_camera_fov_max =|;
+// @source source/camera/first_person_camera.cpp|static __forceinline long first_person_camera_player_get_unit(long user_index)|}
+// @source source/camera/first_person_camera.cpp|static __forceinline long first_person_camera_player_index(long user_index)|}
+// @source source/camera/first_person_camera.cpp|static __forceinline void first_person_camera_input_state_get(long controller_index,|}
+// @source source/camera/first_person_camera.cpp|static __forceinline void first_person_camera_look_velocity_get(long controller_index,|}
+// @source source/camera/first_person_camera.cpp|static __forceinline long first_person_camera_root_object(long object_index)|}
+// @source source/camera/first_person_camera.cpp|static __forceinline unit_datum *first_person_camera_unit_get_absolute(long object_index)|}
+// @source source/camera/first_person_camera.cpp|void c_first_person_camera::update(long user_index,|}
+
+// @source source/camera/following_camera.cpp|float k_following_camera_fov_min =|;
+// @source source/camera/following_camera.cpp|float k_following_camera_fov_max =|;
+// @source source/camera/following_camera.cpp|void c_following_camera::set_target(long target)|}
+// @source source/camera/following_camera.cpp|void camera_track_splut(const s_unit_camera *camera,|}
+// @source source/camera/following_camera.cpp|float compute_t_from_pitch(const s_unit_camera *camera, float pitch, bool tight)|}
+// @source source/camera/following_camera.cpp|void following_camera_update_acceleration(float seconds,|}
+// @source source/camera/following_camera.cpp|static __forceinline s_player_control_state *following_camera_player_state(long user_index)|}
+// @source source/camera/following_camera.cpp|static __forceinline bool following_camera_unit_desires_tight_camera_track(long unit_index)|}
+// @source source/camera/following_camera.cpp|static void following_camera_display_velocity(long user_index,|}
+// @source source/camera/following_camera.cpp|static __forceinline float following_camera_sine(float angle)|}
+// @source source/camera/following_camera.cpp|void c_following_camera::update(long user_index,|}
+
+// @source source/camera/director.cpp|void director_update(float dt)|}
+// @source source/camera/director.cpp|int director_get_effective_perspective(c_director *object)|}
+// @source source/camera/director.cpp|bool c_director::set_camera_mode(e_camera_mode camera_mode,|}
+// @source source/camera/director.cpp|static __forceinline float director_update_cooperative_scale()|}
+// @source source/camera/director.cpp|static __forceinline real_vector3d *director_update_scale_vector3d(|}
+// @source source/camera/director.cpp|static __forceinline void director_update_observer_set_camera(|}
+// @source source/camera/director.cpp|void c_director::update(float dt)|}
+
+// @source source/camera/game_director.cpp|__forceinline bool weapon_uses_3rd_person_camera(long i)|}
+// @source source/camera/game_director.cpp|enum e_director_perspective director_game_desired_perspective(long unit_index,|}
+// @source source/camera/game_director.cpp|void c_game_director::update(float dt)|}
+
+// =========================================================================
+// POD serialization helpers between SeatCameraState and live runtime frame.
+// =========================================================================
+static void pack_matrix4x3(const real_matrix4x3 &m, float out[13]) {
+    out[0] = m.scale;
+    out[1] = m.forward.i; out[2] = m.forward.j; out[3] = m.forward.k;
+    out[4] = m.left.i;    out[5] = m.left.j;    out[6] = m.left.k;
+    out[7] = m.up.i;      out[8] = m.up.j;      out[9] = m.up.k;
+    out[10] = m.position.x; out[11] = m.position.y; out[12] = m.position.z;
+}
+static void unpack_matrix4x3(const float in[13], real_matrix4x3 &m) {
+    m.scale = in[0];
+    m.forward = {in[1], in[2], in[3]};
+    m.left = {in[4], in[5], in[6]};
+    m.up = {in[7], in[8], in[9]};
+    m.position = {in[10], in[11], in[12]};
+}
+static void copy3(float dst[3], const real_vector3d &v) { dst[0] = v.i; dst[1] = v.j; dst[2] = v.k; }
+static void copy3(float dst[3], const real_point3d &p)  { dst[0] = p.x; dst[1] = p.y; dst[2] = p.z; }
+static real_vector3d vec3(const float s[3]) { return {s[0], s[1], s[2]}; }
+static real_point3d pt3(const float s[3])   { return {s[0], s[1], s[2]}; }
+
+static void restore_state(const SeatCameraState &st, s_seat_camera_context &ctx) {
+    c_game_director &dir = ctx.director_globals.directors[0];
+    new (&dir) c_game_director();
+    dir.m_user_index = 0;
+    dir.watched_player_index = 0;
+    dir.blend = st.blend;
+
+    if (st.camera_mode == _camera_mode_following) {
+        c_following_camera *cam = new (dir.m_camera_storage) c_following_camera();
+        cam->m_target = st.camera_target;
+        cam->m_camera_flags.storage = st.camera_flags;
+        cam->m_camera_state = st.camera_state;
+        cam->m_yaw_offset = st.follow_yaw_offset;
+        cam->m_pitch_offset = st.follow_pitch_offset;
+        cam->m_focus_scale = st.follow_focus_scale;
+        cam->m_acceleration_offset = vec3(st.follow_accel_offset);
+        cam->m_last_unit_index = st.follow_last_unit_index;
+        cam->m_last_seat_index = (short)st.follow_last_seat_index;
+        cam->m_crouching = st.follow_crouching != 0;
+        cam->m_tight_camera_track = st.follow_tight_track != 0;
+        cam->m_spare_flag0 = false;
+        cam->m_spare_flag1 = false;
+        cam->m_spare_flags = (unsigned short)st.follow_spare_flags;
+    } else {
+        c_first_person_camera *cam = new (dir.m_camera_storage) c_first_person_camera();
+        cam->m_target = st.camera_target;
+        cam->m_camera_flags.storage = st.camera_flags;
+        cam->m_camera_state = st.camera_state;
+        cam->m_field_of_view = st.fp_fov;
+        cam->m_facing = {st.fp_facing[0], st.fp_facing[1]};
+        cam->m_orientation_enabled = st.fp_orientation_enabled != 0;
+    }
+
+    ctx.director_globals.slots[0].director_type = _director_mode_game;
+    ctx.director_globals.slots[0].perspective = st.slot_perspective;
+    ctx.director_globals.slots[0].camera_type = st.slot_camera_type;
+
+    ctx.following_velocities[0].valid = st.vel_hist_valid != 0;
+    ctx.following_velocities[0].time = st.vel_hist_time;
+    ctx.following_velocities[0].unit_index = st.vel_hist_unit_index;
+    ctx.following_velocities[0].previous = vec3(st.vel_hist_previous);
+    ctx.following_velocities[0].current = vec3(st.vel_hist_current);
+
+    s_player_block &obs = ctx.observer_globals.blocks[0];
+    observer_clear((s_observer *)&obs);
+    obs.previous.flags = st.previous_flags;
+    obs.previous.position = pt3(st.previous_position);
+    obs.previous.focus_position = pt3(st.previous_focus_position);
+    obs.previous.focus_offset = {st.previous_focus_offset[0], st.previous_focus_offset[1]};
+    obs.previous.focus_distance = st.previous_focus_distance;
+    obs.previous.field_of_view = st.previous_field_of_view;
+    obs.previous.forward = vec3(st.previous_forward);
+    obs.previous.up = vec3(st.previous_up);
+    obs.previous.velocity = vec3(st.previous_velocity);
+    unpack_matrix4x3(st.previous_focus_matrix, obs.previous.focus_matrix);
+    obs.previous.crosshair_type = st.previous_crosshair_type;
+    obs.previous.parent_position = pt3(st.previous_parent_position);
+    obs.previous.timer = st.previous_timer;
+    obs.previous.ignore_object_indices[0] = st.previous_ignore_object_indices[0];
+    obs.previous.ignore_object_indices[1] = st.previous_ignore_object_indices[1];
+    obs.previous.ignore_object_count = st.previous_ignore_object_count;
+    obs.previous.pill_base = pt3(st.previous_pill_base);
+    obs.previous.pill_height = st.previous_pill_height;
+    obs.previous.pill_width = st.previous_pill_width;
+    memcpy(obs.previous.parameter_flags, st.previous_parameter_flags, 8);
+    memcpy(obs.previous.parameter_timers, st.previous_parameter_timers, sizeof(st.previous_parameter_timers));
+    obs.updated = st.obs_updated;
+    obs.pending = st.obs_pending;
+    obs.using_matrix = st.obs_using_matrix;
+    obs.focus_offset_in_view_space = st.obs_focus_offset_in_view_space != 0;
+    obs.interpolation = st.obs_interpolation;
+    obs.interpolation_rate = st.obs_interpolation_rate;
+    obs.parent_object_index = st.obs_parent_object_index;
+    obs.parent_unit_index = st.obs_parent_unit_index;
+    obs.result_valid = st.obs_result_valid != 0;
+    obs.focus_point = pt3(st.focus_point);
+    obs.focus_offset = vec3(st.focus_offset);
+    obs.view_offset = {st.view_offset[0], st.view_offset[1]};
+    obs.focus_distance = st.focus_distance;
+    obs.field_of_view = st.field_of_view;
+    obs.motion_forward = vec3(st.motion_forward);
+    obs.motion_up = vec3(st.motion_up);
+    unpack_matrix4x3(st.matrix, obs.matrix);
+    memcpy(obs.velocities.all, st.velocities, sizeof(st.velocities));
+    memcpy(obs.accelerations.all, st.accelerations, sizeof(st.accelerations));
+    memcpy(obs.coefficients_a, st.coefficients_a, sizeof(st.coefficients_a));
+    memcpy(obs.coefficients_b, st.coefficients_b, sizeof(st.coefficients_b));
+    memcpy(obs.coefficients_c, st.coefficients_c, sizeof(st.coefficients_c));
+    memcpy(obs.coefficients_d, st.coefficients_d, sizeof(st.coefficients_d));
+    memcpy(obs.coefficients_e, st.coefficients_e, sizeof(st.coefficients_e));
+    memcpy(obs.coefficients_f, st.coefficients_f, sizeof(st.coefficients_f));
+    memcpy(obs.displacements.all, st.displacements, sizeof(st.displacements));
+}
+
+static void save_state(const s_seat_camera_context &ctx, SeatCameraState &st) {
+    const c_game_director &dir = ctx.director_globals.directors[0];
+    const c_camera *cam = dir.get_camera();
+    st.initialized = 1;
+    st.camera_mode = (int)cam->get_type();
+    st.slot_perspective = ctx.director_globals.slots[0].perspective;
+    st.slot_camera_type = ctx.director_globals.slots[0].camera_type;
+    st.blend = dir.blend;
+    st.camera_target = (int)cam->m_target;
+    st.camera_flags = (unsigned int)cam->m_camera_flags.storage;
+    st.camera_state = (int)cam->m_camera_state;
+    if (cam->get_type() == _camera_mode_following) {
+        const c_following_camera *fc = static_cast<const c_following_camera *>(cam);
+        st.follow_yaw_offset = fc->m_yaw_offset;
+        st.follow_pitch_offset = fc->m_pitch_offset;
+        st.follow_focus_scale = fc->m_focus_scale;
+        copy3(st.follow_accel_offset, fc->m_acceleration_offset);
+        st.follow_last_unit_index = (int)fc->m_last_unit_index;
+        st.follow_last_seat_index = (int)fc->m_last_seat_index;
+        st.follow_crouching = fc->m_crouching ? 1u : 0u;
+        st.follow_tight_track = fc->m_tight_camera_track ? 1u : 0u;
+        st.follow_spare_flags = fc->m_spare_flags;
+    } else {
+        const c_first_person_camera *fp = static_cast<const c_first_person_camera *>(cam);
+        st.fp_fov = fp->m_field_of_view;
+        st.fp_facing[0] = fp->m_facing.yaw;
+        st.fp_facing[1] = fp->m_facing.pitch;
+        st.fp_orientation_enabled = fp->m_orientation_enabled ? 1u : 0u;
+    }
+
+    st.vel_hist_valid = ctx.following_velocities[0].valid ? 1u : 0u;
+    st.vel_hist_time = (int)ctx.following_velocities[0].time;
+    st.vel_hist_unit_index = (int)ctx.following_velocities[0].unit_index;
+    copy3(st.vel_hist_previous, ctx.following_velocities[0].previous);
+    copy3(st.vel_hist_current, ctx.following_velocities[0].current);
+
+    const s_player_block &obs = ctx.observer_globals.blocks[0];
+    st.previous_flags = (unsigned int)obs.previous.flags;
+    copy3(st.previous_position, obs.previous.position);
+    copy3(st.previous_focus_position, obs.previous.focus_position);
+    st.previous_focus_offset[0] = obs.previous.focus_offset.i;
+    st.previous_focus_offset[1] = obs.previous.focus_offset.j;
+    st.previous_focus_distance = obs.previous.focus_distance;
+    st.previous_field_of_view = obs.previous.field_of_view;
+    copy3(st.previous_forward, obs.previous.forward);
+    copy3(st.previous_up, obs.previous.up);
+    copy3(st.previous_velocity, obs.previous.velocity);
+    pack_matrix4x3(obs.previous.focus_matrix, st.previous_focus_matrix);
+    st.previous_crosshair_type = (int)obs.previous.crosshair_type;
+    copy3(st.previous_parent_position, obs.previous.parent_position);
+    st.previous_timer = obs.previous.timer;
+    st.previous_ignore_object_indices[0] = (int)obs.previous.ignore_object_indices[0];
+    st.previous_ignore_object_indices[1] = (int)obs.previous.ignore_object_indices[1];
+    st.previous_ignore_object_count = (int)obs.previous.ignore_object_count;
+    copy3(st.previous_pill_base, obs.previous.pill_base);
+    st.previous_pill_height = obs.previous.pill_height;
+    st.previous_pill_width = obs.previous.pill_width;
+    memcpy(st.previous_parameter_flags, obs.previous.parameter_flags, 8);
+    memcpy(st.previous_parameter_timers, obs.previous.parameter_timers, sizeof(st.previous_parameter_timers));
+    st.obs_updated = obs.updated;
+    st.obs_pending = obs.pending;
+    st.obs_using_matrix = obs.using_matrix;
+    st.obs_focus_offset_in_view_space = obs.focus_offset_in_view_space ? 1u : 0u;
+    st.obs_interpolation = obs.interpolation;
+    st.obs_interpolation_rate = obs.interpolation_rate;
+    st.obs_parent_object_index = (int)obs.parent_object_index;
+    st.obs_parent_unit_index = (int)obs.parent_unit_index;
+    st.obs_result_valid = obs.result_valid ? 1u : 0u;
+    copy3(st.focus_point, obs.focus_point);
+    copy3(st.focus_offset, obs.focus_offset);
+    st.view_offset[0] = obs.view_offset.horizontal;
+    st.view_offset[1] = obs.view_offset.vertical;
+    st.focus_distance = obs.focus_distance;
+    st.field_of_view = obs.field_of_view;
+    copy3(st.motion_forward, obs.motion_forward);
+    copy3(st.motion_up, obs.motion_up);
+    pack_matrix4x3(obs.matrix, st.matrix);
+    memcpy(st.velocities, obs.velocities.all, sizeof(st.velocities));
+    memcpy(st.accelerations, obs.accelerations.all, sizeof(st.accelerations));
+    memcpy(st.coefficients_a, obs.coefficients_a, sizeof(st.coefficients_a));
+    memcpy(st.coefficients_b, obs.coefficients_b, sizeof(st.coefficients_b));
+    memcpy(st.coefficients_c, obs.coefficients_c, sizeof(st.coefficients_c));
+    memcpy(st.coefficients_d, obs.coefficients_d, sizeof(st.coefficients_d));
+    memcpy(st.coefficients_e, obs.coefficients_e, sizeof(st.coefficients_e));
+    memcpy(st.coefficients_f, obs.coefficients_f, sizeof(st.coefficients_f));
+    memcpy(st.displacements, obs.displacements.all, sizeof(st.displacements));
+    copy3(st.last_result_position, obs.camera_result.position);
+    copy3(st.last_result_forward, obs.camera_result.forward);
+    copy3(st.last_result_up, obs.camera_result.up);
+    st.last_result_hfov = obs.camera_result.horizontal_field_of_view;
+    st.last_result_vfov = obs.camera_result.vertical_field_of_view;
+    st.last_result_view_offset[0] = obs.camera_result.view_offset.horizontal;
+    st.last_result_view_offset[1] = obs.camera_result.view_offset.vertical;
+    st.last_result_direction_error = obs.camera_result.direction_error;
+}
+
+extern "C" void h3_seat_camera_reset(SeatCameraState *state) {
+    memset(state, 0, sizeof(*state));
+}
+
+extern "C" int h3_seat_camera_desired_perspective(
+    int mounted, unsigned int seat_flags, int animation_state, int weapon_3p, int *out_seat_state)
+{
+    s_seat_camera_context ctx{};
+    s_seat_camera_context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    ctx.unit_handle = 1;
+    ctx.vehicle_handle = mounted ? 2 : -1;
+    ctx.weapon_handle = weapon_3p ? 3 : -1;
+
+    ctx.objects[0].object.parent_object_index = ctx.vehicle_handle;
+    ctx.objects[0].object.object_type = 0; // biped
+    ctx.objects[0].object.definition_index = 0;
+    ctx.objects[0].object.animation.state_name = animation_state;
+    ctx.objects[0].unit.parent_seat_index = mounted ? 0 : -1;
+    ctx.objects[0].unit.current_weapon_index = weapon_3p ? 0 : -1;
+    ctx.objects[0].unit.weapon_object_indices[0] = ctx.weapon_handle;
+
+    ctx.objects[1].object.parent_object_index = -1;
+    ctx.objects[1].object.object_type = 1; // vehicle
+    ctx.objects[1].object.definition_index = 1;
+
+    ctx.objects[2].object.parent_object_index = -1;
+    ctx.objects[2].object.object_type = 2; // weapon
+    ctx.objects[2].object.definition_index = 2;
+
+    ctx.headers[0] = {0, &ctx.objects[0]};
+    ctx.headers[1] = {1, &ctx.objects[1]};
+    ctx.headers[2] = {2, &ctx.objects[2]};
+
+    ctx.seat_slots[0].flags = seat_flags;
+    ctx.vehicle_unit_def.seats = ctx.seat_slots;
+    ctx.weapon_def.flags = weapon_3p ? (1u << 21) : 0u;
+
+    e_seat_state seat_state = _seat_state_none;
+    e_director_perspective p = director_game_desired_perspective(ctx.unit_handle, &seat_state);
+    if (out_seat_state) *out_seat_state = (int)seat_state;
+    g_ctx = prev;
+    return (int)p;
+}
+
+extern "C" void h3_seat_camera_step(
+    SeatCameraState *state,
+    const SeatCameraInput *in,
+    const s_track_point *track_points,
+    int track_count,
+    const s_unit_camera_acceleration *accel,
+    const void *world,
+    SeatCameraOutput *out)
+{
+    s_seat_camera_context ctx{};
+    s_seat_camera_context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    ctx.world = world;
+    ctx.in = in;
+    ctx.refresh_rate = in->refresh_rate > 0 ? in->refresh_rate : 60u;
+    ctx.frame_interpolation = in->frame_interpolation;
+    ctx.scripted = false;
+    ctx.default_fov = in->default_fov > 0.0f ? in->default_fov : 1.22173047f;
+
+    ctx.camera_globals.field_of_view_scale = in->fov_scale > 0.0f ? in->fov_scale : 1.0f;
+    ctx.camera_globals.following_camera_transition_time = in->enter_transition_time;
+    ctx.camera_globals.orbiting_camera_switch_transition_time = in->exit_transition_time;
+
+    ctx.global_game.player_control[0].crosshair_location = {0.0f, in->crosshair_y};
+    ctx.global_camera_block[0].default_unit_camera_track.index = 3;
+    ctx.global_game.camera = {ctx.global_camera_block, 1};
+
+    ctx.game_storage.game_in_progress = true;
+    ctx.game_storage.initializing = false;
+    ctx.game_storage.map_active = true;
+    ctx.game_storage.options.game_mode = 2; // multiplayer
+
+    ctx.time_globals.initialized = true;
+    ctx.time_globals.time = in->sim_tick;
+    ctx.time_globals.leftover_ticks = in->leftover_ticks;
+
+    // Distinct typed handles prevent player/vehicle/weapon index collisions.
+    ctx.unit_handle = in->unit_id >= 0 ? ((long)in->unit_id << 2) | 1L : -1L;
+    ctx.vehicle_handle = in->vehicle_id >= 0 ? ((long)in->vehicle_id << 2) | 2L : -1L;
+    ctx.weapon_handle = in->weapon_uses_3p_camera ? 3L : (in->weapon_fov_change_time > 0.0f ? 3L : -1L);
+    ctx.vehicle_type = in->vehicle_type;
+    ctx.player_entry.unit_index = ctx.unit_handle;
+    ctx.scout_handling.camera_flags = (unsigned char)in->scout_camera_flags;
+    ctx.vehicle_def.alien_scout.address = &ctx.scout_handling;
+
+    ctx.user_mapping.player_indices[0] = 0;
+    ctx.user_mapping.unit_indices[0] = ctx.unit_handle;
+    s_user_globals *prev_mapping = player_mapping_globals;
+    player_mapping_globals = &ctx.user_mapping;
+
+    ctx.player_control.states[0].unit_index = ctx.unit_handle;
+    ctx.player_control.states[0].action.look = {in->look_yaw, in->look_pitch};
+
+    // Populate synthetic object table: [0] biped, [1] vehicle, [2] weapon.
+    const int seat_idx = (in->vehicle_id >= 0 && in->seat_index >= 0 && in->seat_index < 64)
+        ? in->seat_index : -1;
+    const long motor_off = (long)__builtin_offsetof(object_datum, motor_program);
+
+    ctx.objects[0].object.parent_object_index = seat_idx >= 0 ? ctx.vehicle_handle : -1L;
+    ctx.objects[0].object.object_type = 0; // biped
+    ctx.objects[0].object.definition_index = 0;
+    ctx.objects[0].object.forward = vec3(in->unit_forward);
+    ctx.objects[0].object.up = vec3(in->unit_up);
+    if (!valid_real_vector3d_axes2(&ctx.objects[0].object.forward, &ctx.objects[0].object.up)) {
+        ctx.objects[0].object.forward = *global_forward3d;
+        ctx.objects[0].object.up = *global_up3d;
+    }
+    ctx.objects[0].object.animation.state_name = in->animation_state;
+    ctx.objects[0].unit.parent_seat_index = (short)seat_idx;
+    ctx.objects[0].unit.current_weapon_index = ctx.weapon_handle != -1 ? 0 : -1;
+    ctx.objects[0].unit.weapon_object_indices[0] = ctx.weapon_handle;
+    ctx.objects[0].unit.player_index = 0;
+    ctx.objects[0].unit.control_flags = in->biped_crouched ? 1 : 0;
+    ctx.objects[0].unit.unit_flags = in->biped_crouched ? (1u << 22) : 0u;
+    ctx.objects[0].unit.zoom_level = (short)in->zoom_level;
+    ctx.objects[0].unit.last_active_time = in->sim_tick;
+    ctx.objects[0].unit.m_unit_flags.storage = in->prefer_tight_track ? (1u << _unit_flag_prefer_tight_camera_track) : 0u;
+    ctx.objects[0].unit.motor_program_offset = motor_off;
+    ctx.objects[0].biped.following_camera_offset = *global_origin3d;
+    ctx.objects[0].motor_program = in->unit_motor_program;
+
+    ctx.objects[1].object.parent_object_index = -1;
+    ctx.objects[1].object.object_type = 1; // vehicle
+    ctx.objects[1].object.definition_index = 1;
+    ctx.objects[1].object.forward = vec3(in->vehicle_forward);
+    ctx.objects[1].object.up = vec3(in->vehicle_up);
+    if (!valid_real_vector3d_axes2(&ctx.objects[1].object.forward, &ctx.objects[1].object.up)) {
+        ctx.objects[1].object.forward = *global_forward3d;
+        ctx.objects[1].object.up = *global_up3d;
+    }
+    ctx.objects[1].unit.parent_seat_index = -1;
+    ctx.objects[1].unit.current_weapon_index = -1;
+    ctx.objects[1].unit.player_index = 0;
+    ctx.objects[1].unit.control_flags = 0;
+    ctx.objects[1].unit.m_unit_flags.storage = in->prefer_tight_track ? (1u << _unit_flag_prefer_tight_camera_track) : 0u;
+    ctx.objects[1].unit.motor_program_offset = motor_off;
+    ctx.objects[1].motor_program = in->vehicle_motor_program;
+
+    ctx.objects[2].object.parent_object_index = -1;
+    ctx.objects[2].object.object_type = 2; // weapon
+    ctx.objects[2].object.definition_index = 2;
+
+    ctx.headers[0] = {0, &ctx.objects[0]};
+    ctx.headers[1] = {1, &ctx.objects[1]};
+    ctx.headers[2] = {2, &ctx.objects[2]};
+
+    // Populate camera track, acceleration, and seat/unit/biped/weapon definitions.
+    ctx.track_def.control_points = {track_points, track_points ? track_count : 0};
+    ctx.track_ref.track.index = 3;
+    s_unit_camera unit_cam{};
+    unit_cam.camera_tracks = {&ctx.track_ref, (track_points && track_count >= 4) ? 1 : 0};
+    if (accel) {
+        ctx.accel_copy = *accel;
+        unit_cam.camera_acceleration = {&ctx.accel_copy, 1};
+    } else {
+        unit_cam.camera_acceleration = {nullptr, 0};
+    }
+
+    ctx.biped_unit_def.seats = nullptr;
+    ctx.biped_unit_def.camera = unit_cam;
+    ctx.biped_unit_def.camera_field_of_view = in->unit_fov > 0.0f ? in->unit_fov : ctx.default_fov;
+
+    ctx.biped_def.following_camera_scale = 0.0f;
+    ctx.biped_def.physics.flags = 0;
+    ctx.biped_def.physics.radius = in->biped_pill_radius > 0.0f ? in->biped_pill_radius : 0.25f;
+    ctx.biped_def.physics.height_standing = in->biped_standing_height > 0.0f ? in->biped_standing_height : 0.7f;
+    ctx.biped_def.physics.height_crouching = in->biped_crouching_height > 0.0f ? in->biped_crouching_height : 0.5f;
+
+    ctx.weapon_def.flags = in->weapon_uses_3p_camera ? (1u << 21) : 0u;
+    ctx.weapon_def.field_of_view_change_time = in->weapon_fov_change_time;
+
+    ctx.vehicle_unit_def.seats = ctx.seat_slots;
+    if (seat_idx >= 0) {
+        ctx.seat_slots[seat_idx].flags = in->seat_flags;
+        ctx.seat_slots[seat_idx].camera = unit_cam;
+    }
+
+    // Restore persistent director + observer state (or initialize fresh like director_initialize_for_new_map).
+    if (!state->initialized) {
+        c_game_director &dir = ctx.director_globals.directors[0];
+        new (&dir) c_game_director();
+        dir.m_user_index = 0;
+        dir.watched_player_index = 0;
+        new (dir.m_camera_storage) c_first_person_camera(-1);
+        ctx.director_globals.slots[0] = {_director_mode_game, _director_perspective_first_person, _camera_mode_first_person};
+        observer_clear((s_observer *)&ctx.observer_globals.blocks[0]);
+        ctx.observer_globals.initialized = true;
+    } else {
+        restore_state(*state, ctx);
+        ctx.observer_globals.initialized = false;
+    }
+
+    // Exact main.cpp:2801-2802 execution order:
+    //   director_update(world_seconds_elapsed);
+    //   observer_update(world_seconds_elapsed);
+    director_update(in->dt);
+    observer_update(in->dt);
+
+    save_state(ctx, *state);
+
+    // Populate output struct from authoritative observer & director state.
+    const s_player_block &obs = ctx.observer_globals.blocks[0];
+    const c_game_director &dir = ctx.director_globals.directors[0];
+    copy3(out->position, obs.camera_result.position);
+    // Focus position is camera_result.position + result.forward * focus_distance,
+    // or directly focus_point + rotated focus_offset (pre-collision).
+    real_point3d focus_out = obs.focus_point;
+    if (obs.focus_offset_in_view_space) {
+        real_vector3d left;
+        cross_product3d(&obs.motion_up, &obs.motion_forward, &left);
+        point_from_line3d(&focus_out, &obs.motion_forward, obs.focus_offset.i, &focus_out);
+        point_from_line3d(&focus_out, &left, obs.focus_offset.j, &focus_out);
+        point_from_line3d(&focus_out, &obs.motion_up, obs.focus_offset.k, &focus_out);
+    } else {
+        real_vector2d fwd2{obs.motion_forward.i, obs.motion_forward.j};
+        normalize2d(&fwd2);
+        focus_out.x += obs.focus_offset.i * fwd2.i + obs.focus_offset.j * fwd2.j;
+        focus_out.y += obs.focus_offset.i * fwd2.j - obs.focus_offset.j * fwd2.i;
+        focus_out.z += obs.focus_offset.k;
+    }
+    copy3(out->focus_position, focus_out);
+    copy3(out->forward, obs.camera_result.forward);
+    copy3(out->up, obs.camera_result.up);
+    copy3(out->motion_forward, obs.motion_forward);
+    copy3(out->motion_up, obs.motion_up);
+    copy3(out->velocity, obs.camera_result.velocity);
+    out->horizontal_fov = obs.camera_result.horizontal_field_of_view;
+    out->vertical_fov = obs.camera_result.vertical_field_of_view;
+    out->view_offset_vertical = obs.view_offset.vertical;
+    out->focus_distance = obs.focus_distance;
+    out->direction_error = obs.camera_result.direction_error;
+    out->blend = dir.blend;
+    bool active_timer = dir.blend > 0.0f;
+    for (int i = 0; i < 6; ++i) {
+        out->parameter_timers[i] = obs.previous.parameter_timers[i];
+        if (obs.previous.parameter_timers[i] > 0.0f) active_timer = true;
+    }
+    out->camera_mode = (int)dir.get_camera()->get_type();
+    out->effective_perspective = ctx.director_globals.slots[0].perspective;
+    out->post_step_perspective = director_get_effective_perspective(const_cast<c_game_director *>(&dir));
+    out->transitioning = active_timer ? 1u : 0u;
+
+    player_mapping_globals = prev_mapping;
+    g_ctx = prev;
+}
+
+extern "C" int h3_mover_has_variable_camera_up(int motor_program) {
+    s_seat_camera_context ctx{};
+    s_seat_camera_context *prev = g_ctx;
+    g_ctx = &ctx;
+    ctx.unit_handle = 1;
+    ctx.vehicle_handle = -1;
+    ctx.weapon_handle = -1;
+    ctx.objects[0].unit.motor_program_offset = (long)__builtin_offsetof(object_datum, motor_program);
+    ctx.objects[0].motor_program = motor_program;
+    ctx.headers[0] = {0, &ctx.objects[0]};
+    int result = mover_has_variable_camera_up(ctx.unit_handle) ? 1 : 0;
+    g_ctx = prev;
+    return result;
+}
+
+extern "C" unsigned int h3_vehicle_camera_policy(int type, unsigned char flags) {
+    s_seat_camera_context ctx{};
+    s_seat_camera_context *prev = g_ctx;
+    g_ctx = &ctx;
+    ctx.unit_handle = -1;
+    ctx.vehicle_handle = 2;
+    ctx.weapon_handle = -1;
+    ctx.vehicle_type = type;
+    ctx.scout_handling.camera_flags = flags;
+    ctx.vehicle_def.alien_scout.address = &ctx.scout_handling;
+    ctx.objects[1].object.object_type = 1;
+    ctx.objects[1].object.definition_index = 1;
+    ctx.objects[1].unit.motor_program_offset = (long)__builtin_offsetof(object_datum, motor_program);
+    ctx.objects[1].motor_program = _motor_program_vehicle;
+    ctx.headers[1] = {1, &ctx.objects[1]};
+    unsigned int result = (mover_has_variable_camera_up(ctx.vehicle_handle) ? 1u : 0u) |
+                          (following_camera_vehicle_has_fixed_camera_yaw(ctx.vehicle_handle) ? 2u : 0u);
+    g_ctx = prev;
+    return result;
+}
+
+#undef m_camera
+#undef g_camera_globals
+#undef g_director_globals
+#undef g_director_camera_scripted
+#undef g_observer_globals
+#undef global_game_globals
+#undef player_control_globals
+#undef game_time_globals
+#undef game_globals
+#undef input_abstraction_globals
+#undef g_following_camera_velocities
+#undef g_observer_default_field_of_view
+#undef TAG_GET
+#undef OBJECT_GET
+#undef TEST_BIT
+#undef FLAG_TEST
+#undef __assume
+
+} // namespace seat_camera

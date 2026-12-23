@@ -1,0 +1,1114 @@
+// Halo 3 Radar Jammer & Motion Sensor routines compiled directly from the
+// supplied decompilation without substituting custom gameplay formulas.
+//
+// Imported routines:
+// - source/math/random_math.h: random_seed_next
+// - source/math/periodic_functions.cpp: k_periodic_function_tables,
+//   periodic_function_evaluate
+// - source/items/equipment_definitions.h: s_equipment_orbit_definition,
+//   s_equipment_proximity_mine_definition
+// - source/items/equipment.h: s_equipment_slot
+// - source/items/equipment.cpp: equipment_find_slot,
+//   equipment_compute_orbit_point, equipment_update (cases 3 & 4)
+// - source/game/game.cpp: tick-start equipment_slots active clear
+// - source/game/game_engine.cpp: game_engine_update_waypoint_timers slot expiry
+// - source/game/game_engine_default.cpp: c_game_engine::team_is_enemy
+// - source/game/game_engine_player_traits.cpp:
+//   c_player_trait_sensors::get_motion_tracker_range
+// - source/interface/chud/chud.cpp: chud_slot_* helpers,
+//   chud_find_slot_containing_point
+// - source/interface/chud/chud_motion_sensor.h: class c_chud_motion_sensor
+// - source/interface/chud/chud_motion_sensor.cpp:
+//   chud_motion_sensor_flags_set, chud_motion_sensor_equipment_is_active_noise_maker,
+//   chud_motion_sensor_object_marker_*, object_get_blip_type, get_sensor_origin,
+//   update_user_properties, update_tracked_entities, object_should_be_tracked,
+//   update_tracked_entity, new_tracked_entity, enemies_nearby,
+//   create_custom_blip, object_velocity_exceeds_threshold, object_get_blip_size,
+//   object_is_moving, build_new_history, entity_create_blip
+// - source/interface/chud/chud_draw.cpp: history_build_geometry,
+//   blip_build_geometry, draw (10-layer history loop)
+
+namespace jammer_bridge {
+class c_chud_persistent_user_data;
+enum e_game_team : long;
+union real_vector3d;
+struct s_jammer_draw_quad;
+} // namespace jammer_bridge
+
+extern "C" void chud_persistent_user_data_initialize(
+    jammer_bridge::c_chud_persistent_user_data *data, long user_index);
+
+// Typed global-scope overloads for ::qualified calls in chud_motion_sensor.cpp.
+static bool game_team_is_enemy(jammer_bridge::e_game_team team_a, jammer_bridge::e_game_team team_b);
+static bool game_engine_team_is_enemy(jammer_bridge::e_game_team team_a, jammer_bridge::e_game_team team_b);
+static float normalize3d(jammer_bridge::real_vector3d *v);
+static void object_get_velocities(long object_index, jammer_bridge::real_vector3d *linear, void *angular);
+
+namespace jammer_bridge {
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+extern "C" double h3_pow(double, double);
+
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef fabs
+#define fabs __builtin_fabs
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef NULL
+#define NULL nullptr
+#endif
+static constexpr float k_real_epsilon = 0.0001f;
+#ifndef NUMBEROF
+#define NUMBEROF(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
+#ifndef BLAM_ASSUME
+#define BLAM_ASSUME(cond) ((void)(cond))
+#endif
+#ifndef TAG_GET
+#define TAG_GET(group, type, index) (tag_get_typed<type>(index))
+#endif
+
+static __forceinline double sin(double x) { return (double)h3_sin((float)x); }
+static __forceinline double cos(double x) { return (double)h3_cos((float)x); }
+static __forceinline double pow(double x, double y) { return h3_pow(x, y); }
+static __forceinline float ceilf(float x) { return __builtin_ceilf(x); }
+static __forceinline long long __fctidz(double x) { return (long long)x; }
+static __forceinline double __fcfid(long long x) { return (double)x; }
+static __forceinline bool bit_test(unsigned long flags, long bit) {
+    return (flags & (1ul << bit)) != 0;
+}
+
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+
+enum e_motion_tracker_range_setting : long {
+    _motion_tracker_range_setting_unchanged = 0,
+    _motion_tracker_range_10_meters = 1,
+    _motion_tracker_range_15_meters = 2,
+    _motion_tracker_range_25_meters = 3,
+    _motion_tracker_range_50_meters = 4,
+    _motion_tracker_range_75_meters = 5,
+    _motion_tracker_range_100_meters = 6,
+    _motion_tracker_range_150_meters = 7,
+};
+
+union real_point2d {
+    struct { float x, y; };
+    struct { float i, j; };
+    float n[2];
+};
+
+union real_vector2d {
+    struct { float i, j; };
+    struct { float x, y; };
+    float n[2];
+};
+
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    real_point2d xy;
+    float n[3];
+};
+
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    real_vector2d xy;
+    float n[3];
+};
+
+struct real_rectangle2d {
+    float x0, x1, y0, y1;
+};
+
+static constexpr real_vector3d k_zero_vector3d{{0.0f, 0.0f, 0.0f}};
+static constexpr const real_vector3d *global_zero_vector3d = &k_zero_vector3d;
+
+static __forceinline real_point2d *set_real_point2d(real_point2d *p, float x, float y) {
+    p->x = x; p->y = y; return p;
+}
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z; return p;
+}
+static __forceinline real_vector3d *set_real_vector3d(real_vector3d *v, float i, float j, float k) {
+    v->i = i; v->j = j; v->k = k; return v;
+}
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+    return r;
+}
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = b->x - a->x;
+    float dy = b->y - a->y;
+    float dz = b->z - a->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *r) {
+    r->i = v->i * s; r->j = v->j * s; r->k = v->k * s; return r;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k; return r;
+}
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t;
+    r->y = p->y + v->j * t;
+    r->z = p->z + v->k * t;
+    return r;
+}
+static __forceinline float normalize3d_impl(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv; v->k *= inv;
+    return len;
+}
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+
+static const
+// @source source/math/periodic_functions.cpp|unsigned char k_periodic_function_tables[12][1024] = {|;
+// @source source/math/periodic_functions.cpp|const float k_three_quarters =|;
+// @source source/math/periodic_functions.cpp|const float k_one =|;
+// @source source/math/periodic_functions.cpp|const float k_half =|;
+// @source source/math/periodic_functions.cpp|const float k_quarter =|;
+// @source source/math/periodic_functions.cpp|const float k_byte_scale =|;
+// @source source/math/periodic_functions.cpp|float periodic_function_evaluate(short function, float time)|}
+
+struct s_tag_reference {
+    unsigned long group_tag;
+    const char *name;
+    long name_length;
+    long index;
+};
+
+struct s_tag_block {
+    long count;
+    const void *address;
+    long definition;
+};
+
+// @source source/items/equipment_definitions.h|struct s_equipment_orbit_definition|}
+;
+// @source source/items/equipment_definitions.h|struct s_equipment_proximity_mine_definition|}
+;
+// @source source/items/equipment.h|struct s_equipment_slot|}
+;
+static_assert(sizeof(long) != 4 || __builtin_offsetof(s_equipment_slot, start_time) == 8,
+              "equipment_slot_start_time_offset");
+static_assert(sizeof(long) != 4 || sizeof(s_equipment_slot) == 0x28, "equipment_slot_size");
+
+struct s_game_time_globals {
+    long time;
+    long ticks_per_second;
+    float tick_length;
+};
+
+struct s_player_waypoint_timers {
+    s_equipment_slot timers[8];
+};
+
+struct chud_scripting_globals_tls {
+    s_equipment_slot equipment_slots[8];
+    long user_index;
+};
+
+struct s_chud_curvature_info {
+    real_point2d origin;
+    float blip_scale;
+    float blip_forward_scale;
+};
+
+struct chud_table_row {
+    unsigned long colors[28];
+};
+
+struct s_chud_globals_definition {
+    long row_count;
+    chud_table_row *rows;
+    float blip_radius[6];
+};
+
+struct s_chud_draw_globals {
+    const s_chud_curvature_info *curvature_info;
+    real_point2d origin;
+    long skin_index;
+};
+
+struct s_widget_geometry_vertex_fancy {
+    real_point3d position;
+    real_point2d texcoord;
+    unsigned long color;
+};
+
+struct s_widget_geometry_quad_fancy {
+    s_widget_geometry_vertex_fancy vertices[4];
+};
+
+// C-ABI mirror of a unit/vehicle/equipment entity snapshot supplied by Rust.
+struct s_sensor_entity_input {
+    int object_index;
+    int object_type;        // 0=biped, 1=vehicle, 3=equipment, 11=creature, 12=giant
+    int team;               // -1=FFA/none, 0..7=team
+    int player_index;       // -1 if non-player
+    int actor_index;        // -1 if non-AI
+    int driver_object_index;
+    int gunner_object_index;
+    int grace_ticks;
+    float origin[3];
+    float bounding_center[3];
+    float head_position[3];
+    float velocity[3];
+    unsigned int object_flags;  // bit 0 = hidden
+    unsigned int damage_flags;  // bit 2 = dead / body depleted
+    unsigned int physics_flags; // bit 9 = at rest
+    unsigned int unit_flags;    // bit 22 = crouched
+    unsigned char dual_error_ticks[2];
+    signed char action_active;  // !=0 && !=3 -> throwing/using
+    unsigned char has_orbit;
+    short blip_size;            // 0=medium, 1=small, 2=large
+    unsigned char has_proximity_mine;
+    unsigned char _pad0;
+    int activation_time;        // -1 if inactive
+    float orbit_arm_time;
+    float orbit_radius;
+    int orbit_count;
+    float orbit_flash_radius;
+    float self_destruct_time;
+};
+
+struct s_sensor_viewer_input {
+    int unit_object_index;
+    int team;
+    float look_yaw;
+    int motion_tracker_mode;       // 0=default(->3), 1=off, 2=allies, 3=normal, 4=enhanced
+    int motion_tracker_range_enum; // 1=10m, 2=15m, 3=25m, 4=50m, 5=75m, 6=100m, 7=150m
+    unsigned char multiplayer;
+    unsigned char has_teams;
+    unsigned short friendly_players;
+    float sneak_forward;
+};
+
+struct s_jammer_chud_config {
+    float blip_radius[6]; // [medium, small, large, max_age_size, size_power, alpha_power]
+    float origin[2];      // [55.0, 661.0]
+    float blip_scale;     // 58.0
+    float blip_forward_scale; // 4.0
+};
+
+struct s_jammer_draw_quad {
+    float x;
+    float y;
+    float radius;
+    unsigned char alpha;
+    unsigned char intensity;
+    unsigned char size;
+    unsigned char shape;
+    unsigned char history_layer;
+    unsigned char _pad[3];
+};
+
+struct s_jammer_slot_view {
+    unsigned char in_use;
+    unsigned char active;
+    unsigned char _pad[2];
+    int start_time;
+    int identifier;
+    float center[3];
+    float radius;
+    float speed;
+    int point_count;
+};
+
+struct s_jammer_debug_state {
+    int valid_index;
+    float sensor_range;
+    float sensor_scale;
+    float tracking_distance;
+    unsigned int tracking_flags;
+    int tracked_count;
+    int latest_contact_count;
+    int active_slot_count;
+};
+
+struct s_object_identifier {
+    long type;
+    long get_type() const { return type; }
+};
+
+struct s_player_equipment_action_state {
+    signed char active;
+};
+
+struct s_action_header_ref {
+    signed char active;
+};
+
+struct object_datum {
+    s_object_identifier object_identifier;
+    long type;
+    long definition_index;
+    unsigned long flags;
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+    real_point3d origin;
+    real_point3d bounding_center;
+    real_point3d head_position;
+    real_vector3d velocity;
+    long object_index;
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        long team;
+        long player_index;
+        long actor_index;
+        long driver_object_index;
+        long gunner_object_index;
+        unsigned long unit_flags;
+        unsigned char dual_error_ticks[2];
+        s_player_equipment_action_state action;
+    } unit;
+};
+
+struct creature_datum {
+    object_datum object;
+    struct {
+        long team;
+    } creature;
+};
+
+struct equipment_datum {
+    object_datum object;
+    long activation_time;
+};
+
+struct unit_definition {
+    short motion_sensor_blip_size;
+};
+
+struct creature_definition {
+    short motion_sensor_blip_size;
+};
+
+struct s_equipment_definition {
+    s_tag_block equipment_types[9];
+    s_equipment_proximity_mine_definition mine;
+    s_equipment_orbit_definition orbit;
+};
+
+struct c_player_trait_sensors {
+    long m_motion_tracker;
+    long m_motion_tracker_range;
+    float get_motion_tracker_range() const;
+};
+
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_sensors::get_motion_tracker_range() const|}
+
+struct player_datum {
+    long unit_index;
+    long grace_ticks;
+    struct {
+        struct {
+            long team_index;
+        } host;
+    } configuration;
+    struct {
+        c_player_trait_sensors m_sensor_traits;
+    } traits;
+};
+
+struct s_user_globals {
+    long unit_indices[4];
+};
+
+struct s_player_control_state {
+    struct {
+        struct {
+            float yaw;
+        } look;
+    } action;
+};
+
+struct s_player_control_globals {
+    s_player_control_state states[4];
+};
+
+struct s_game_engine_globals {
+    long game_engine_index;
+    unsigned long flags;
+};
+
+struct c_game_engine {
+    bool team_is_enemy(e_game_team team, e_game_team other_team) const;
+};
+
+// @source source/game/game_engine_default.cpp|bool c_game_engine::team_is_enemy(e_game_team team, e_game_team other_team) const|}
+
+struct s_player_information {
+    float sneak_forward;
+};
+
+struct s_global_game_globals {
+    s_player_information player_information[1];
+};
+
+class c_chud_navpoint_manager {
+public:
+    struct s_managed_navpoint {
+        bool valid;
+        unsigned long flags;
+        real_point3d position;
+        float alpha;
+    };
+    s_managed_navpoint navpoints[1];
+};
+
+struct s_marker_table {
+    unsigned short data[2048];
+    unsigned short &operator[](unsigned short idx) { return data[idx & 2047u]; }
+};
+
+struct s_object_marker_globals {
+    bool active;
+    unsigned short mark;
+    s_marker_table marks;
+};
+
+static constexpr int k_max_entities = 64;
+
+struct s_entity_record {
+    union {
+        object_datum base;
+        unit_datum unit;
+        creature_datum creature;
+        equipment_datum equipment;
+    };
+    unit_definition unit_def;
+    creature_definition creature_def;
+    s_equipment_definition equip_def;
+    player_datum player_slot;
+    int object_index;
+};
+
+// @source source/interface/chud/chud_motion_sensor.h|class c_chud_motion_sensor|}
+;
+static_assert(sizeof(long) != 4 || sizeof(c_chud_motion_sensor) == 0xcc4,
+              "chud_motion_sensor_size_check");
+
+class c_chud_persistent_user_data {
+public:
+    long m_user_index;
+    long m_unit_index;
+    c_chud_motion_sensor m_motion_sensor;
+    unsigned char m_tail_indices[4];
+    unsigned long m_tail_flags;
+    void reset() { m_motion_sensor.reset(); }
+};
+
+// Persistent runtime state owned by Rust (one instance per simulation).
+struct h3_jammer_state {
+    chud_scripting_globals_tls scripting_globals;
+    c_chud_persistent_user_data persistent_user;
+    s_object_marker_globals marker_globals[1];
+    s_game_time_globals game_time;
+    s_chud_globals_definition chud_globals_storage;
+    chud_table_row chud_skin_rows[1];
+    s_chud_curvature_info curvature_info;
+    s_chud_draw_globals draw_globals;
+    s_user_globals user_globals;
+    s_player_control_globals control_globals;
+    s_game_engine_globals engine_globals;
+    s_global_game_globals game_globals_storage;
+    bool is_multiplayer;
+    bool has_teams;
+    unsigned short friendly_players;
+    int viewer_player_index;
+    player_datum viewer_player;
+    int entity_count;
+    s_entity_record entities[k_max_entities];
+    // Draw output sink active only during h3_jammer_build_draw_quads.
+    s_jammer_draw_quad *draw_out;
+    int draw_out_cap;
+    int draw_out_len;
+    unsigned char current_history_layer;
+};
+
+#ifdef __wasm__
+static h3_jammer_state *g_ctx = nullptr;
+#else
+static thread_local h3_jammer_state *g_ctx = nullptr;
+#endif
+
+static constexpr long g_registered_thread_index = 1;
+static constexpr c_game_engine k_default_game_engine{};
+static const c_game_engine *const game_engines[11] = {
+    nullptr, &k_default_game_engine, &k_default_game_engine, &k_default_game_engine,
+    &k_default_game_engine, &k_default_game_engine, &k_default_game_engine, &k_default_game_engine,
+    &k_default_game_engine, &k_default_game_engine, &k_default_game_engine
+};
+
+static __forceinline s_game_time_globals *get_time_globals() { return &g_ctx->game_time; }
+static __forceinline long game_time_get() { return g_ctx->game_time.time; }
+static __forceinline long game_tick_rate() { return g_ctx->game_time.ticks_per_second; }
+static __forceinline bool game_is_multiplayer() { return g_ctx->is_multiplayer; }
+static __forceinline bool game_is_predicted() { return false; }
+
+#define game_time_globals (get_time_globals())
+// @source source/game/game_time_access.h|static __forceinline float game_ticks_to_seconds(float ticks)|}
+#define g_chud_scripting_globals (&g_ctx->scripting_globals)
+#define OBJECT_MARKER_GLOBALS (g_ctx->marker_globals)
+#define player_control_globals (&g_ctx->control_globals)
+#define global_game_globals (&g_ctx->game_globals_storage)
+#define chud_globals (&g_ctx->chud_globals_storage)
+#define g_chud_draw_globals (g_ctx->draw_globals)
+
+static __forceinline s_user_globals *tls_player_mapping_globals() { return &g_ctx->user_globals; }
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return &g_ctx->engine_globals; }
+
+static __forceinline s_entity_record *find_entity(long object_index) {
+    if (object_index == -1) return nullptr;
+    for (int i = 0; i < g_ctx->entity_count; ++i) {
+        if (g_ctx->entities[i].object_index == object_index)
+            return &g_ctx->entities[i];
+    }
+    return nullptr;
+}
+
+static __forceinline void *object_try_and_get_and_verify_type(long object_index, unsigned long type_mask) {
+    s_entity_record *rec = find_entity(object_index);
+    if (!rec) return nullptr;
+    if (((1ul << rec->base.object_identifier.type) & type_mask) == 0) return nullptr;
+    return &rec->base;
+}
+
+static __forceinline void *object_get_and_verify_type(long object_index, unsigned long type_mask) {
+    return object_try_and_get_and_verify_type(object_index, type_mask);
+}
+
+static __forceinline void object_get_origin(long object_index, real_point3d *origin) {
+    s_entity_record *rec = find_entity(object_index);
+    *origin = rec ? rec->base.origin : real_point3d{{0.0f, 0.0f, 0.0f}};
+}
+
+static __forceinline void unit_get_head_position(long unit_index, real_point3d *origin) {
+    s_entity_record *rec = find_entity(unit_index);
+    *origin = rec ? rec->base.head_position : real_point3d{{0.0f, 0.0f, 0.0f}};
+}
+
+static __forceinline long player_index_from_user_index_render(long user_index) {
+    return user_index == 0 ? g_ctx->viewer_player_index : -1;
+}
+
+static __forceinline player_datum *player_get(long player_index) {
+    if (player_index == g_ctx->viewer_player_index)
+        return &g_ctx->viewer_player;
+    for (int i = 0; i < g_ctx->entity_count; ++i) {
+        if (g_ctx->entities[i].unit.unit.player_index == player_index)
+            return &g_ctx->entities[i].player_slot;
+    }
+    return &g_ctx->viewer_player;
+}
+
+template <typename T>
+static __forceinline T *tag_get_typed(long def_index);
+
+template <>
+__forceinline unit_definition *tag_get_typed<unit_definition>(long def_index) {
+    return &g_ctx->entities[def_index].unit_def;
+}
+template <>
+__forceinline creature_definition *tag_get_typed<creature_definition>(long def_index) {
+    return &g_ctx->entities[def_index].creature_def;
+}
+template <>
+__forceinline s_equipment_definition *tag_get_typed<s_equipment_definition>(long def_index) {
+    return &g_ctx->entities[def_index].equip_def;
+}
+
+static __forceinline const s_player_equipment_action_state *object_header_block_get(
+    const object_datum *, const s_player_equipment_action_state *action) {
+    return action;
+}
+
+template <typename T>
+class c_object_iterator {
+    unsigned long mask_ = 0;
+    int idx_ = -1;
+public:
+    void begin(unsigned long type_mask, long) {
+        mask_ = type_mask;
+        idx_ = -1;
+    }
+    bool next() {
+        while (++idx_ < g_ctx->entity_count) {
+            if ((1ul << g_ctx->entities[idx_].base.object_identifier.type) & mask_)
+                return true;
+        }
+        return false;
+    }
+    long get_index() const { return g_ctx->entities[idx_].object_index; }
+};
+
+static __forceinline bool team_is_enemy_impl(e_game_team a, e_game_team b) {
+    if (g_ctx->is_multiplayer) {
+        if (!g_ctx->has_teams) {
+            // In individual scoring the team indices passed to the engine
+            // are player indices. Infection and Juggernaut supply this
+            // viewer's mask via their original team_is_enemy overrides.
+            long other = a == g_ctx->viewer_player_index ? b : a;
+            return (unsigned long)other >= 16 || !(g_ctx->friendly_players & (1u << other));
+        }
+        return k_default_game_engine.team_is_enemy(a, b);
+    }
+    return a != b;
+}
+
+// @source source/items/equipment.cpp|int equipment_find_slot(s_equipment_slot *slots, long identifier)|}
+// @source source/items/equipment.cpp|extern "C" void equipment_compute_orbit_point(s_equipment_slot *slots, long index, long sub_index, real_point3d *point)|}
+
+// @source source/interface/chud/chud.cpp|static __forceinline real_vector3d *chud_slot_vector_from_points(|}
+// @source source/interface/chud/chud.cpp|static __forceinline float chud_slot_magnitude_squared(|}
+// @source source/interface/chud/chud.cpp|static __forceinline float chud_slot_distance_squared(|}
+// @source source/interface/chud/chud.cpp|extern "C" long chud_find_slot_containing_point(|}
+
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline int invalid_game_engine_index(long index)|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline bool game_engine_has_teams()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline void chud_motion_sensor_flags_set(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline bool chud_motion_sensor_equipment_is_active_noise_maker(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline s_object_marker_globals *chud_motion_sensor_get_object_marker_globals()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline void chud_motion_sensor_object_marker_begin()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline void chud_motion_sensor_object_marker_end()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline bool chud_motion_sensor_object_mark(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline bool chud_motion_sensor_object_unmarked(|}
+
+// @source source/interface/chud/chud_motion_sensor.cpp|c_chud_motion_sensor::e_blip_type c_chud_motion_sensor::object_get_blip_type(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|__forceinline bool c_chud_motion_sensor::get_sensor_origin(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|void c_chud_motion_sensor::update_user_properties()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|void c_chud_motion_sensor::update_tracked_entities(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|bool c_chud_motion_sensor::object_should_be_tracked(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|void c_chud_motion_sensor::update_tracked_entity(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|long c_chud_motion_sensor::new_tracked_entity(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|bool c_chud_motion_sensor::enemies_nearby()|}
+// @source source/interface/chud/chud_motion_sensor.cpp|bool c_chud_motion_sensor::create_custom_blip(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|bool object_velocity_exceeds_threshold(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline object_datum *sensor_blip_object_get(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|static __forceinline float sensor_blip_magnitude_squared3d(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|__forceinline c_chud_motion_sensor::e_blip_size c_chud_motion_sensor::object_get_blip_size(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|__forceinline bool c_chud_motion_sensor::object_is_moving(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|void c_chud_motion_sensor::build_new_history(|}
+// @source source/interface/chud/chud_motion_sensor.cpp|bool c_chud_motion_sensor::entity_create_blip(|}
+
+static __forceinline void chud_draw_blip_shape_get_bounds(
+    s_chud_globals_definition *, unsigned char, real_rectangle2d *bounds) {
+    bounds->x0 = 0.0f; bounds->x1 = 1.0f; bounds->y0 = 0.0f; bounds->y1 = 1.0f;
+}
+
+static __forceinline unsigned long chud_draw_blip_skin_color(
+    s_chud_globals_definition *table, long skin_index, long color_index) {
+    unsigned long color = 0;
+    skin_index = MIN(MAX(skin_index, 0L), table->row_count - 1);
+    color_index = MIN(MAX(color_index, 0L), 27L);
+    if (table->row_count > 0)
+        color = table->rows[skin_index].colors[color_index];
+    return color;
+}
+
+// @source source/interface/chud/chud_draw.cpp|long c_chud_motion_sensor::history_build_geometry(|}
+// @source source/interface/chud/chud_draw.cpp|void c_chud_motion_sensor::blip_build_geometry(|}
+
+void c_chud_motion_sensor::draw() {
+    s_widget_geometry_quad_fancy history_quads[100];
+    const real_point2d origin = g_chud_draw_globals.origin;
+    const float inv_scale = g_chud_draw_globals.curvature_info->blip_scale > 0.0f
+        ? 1.0f / g_chud_draw_globals.curvature_info->blip_scale
+        : 0.0f;
+    for (long i = 0; i < 10; ++i) {
+        float fraction = (float)(i + 1) * 0.1f;
+        long index = (m_valid_index + i + 1) % 10;
+        long count = history_build_geometry(index, fraction, history_quads, 100);
+        const s_motion_sensor_contact *history = &m_contacts[index];
+        for (long j = 0; j < count && g_ctx->draw_out_len < g_ctx->draw_out_cap; ++j) {
+            const s_widget_geometry_quad_fancy &q = history_quads[j];
+            const s_motion_sensor_blip &b = history->blips[j];
+            s_jammer_draw_quad &dst = g_ctx->draw_out[g_ctx->draw_out_len++];
+            float cx = (q.vertices[0].position.x + q.vertices[2].position.x) * 0.5f;
+            float cy = (q.vertices[0].position.y + q.vertices[2].position.y) * 0.5f;
+            dst.x = (cx - origin.x) * inv_scale;
+            dst.y = (cy - origin.y) * inv_scale;
+            dst.radius = (q.vertices[2].position.x - q.vertices[0].position.x) * 0.5f;
+            dst.alpha = (unsigned char)((q.vertices[0].color >> 24) & 0xffu);
+            dst.intensity = b.intensity;
+            dst.size = b.size;
+            dst.shape = b.shape;
+            dst.history_layer = (unsigned char)i;
+            dst._pad[0] = dst._pad[1] = dst._pad[2] = 0;
+        }
+    }
+}
+
+static void populate_entities(h3_jammer_state *st, const s_sensor_viewer_input *viewer,
+                              const s_sensor_entity_input *entities, int count) {
+    st->is_multiplayer = viewer->multiplayer != 0;
+    st->has_teams = viewer->has_teams != 0;
+    st->engine_globals.game_engine_index = st->is_multiplayer ? 1 : 0;
+    st->engine_globals.flags = st->has_teams ? 8u : 0u;
+    st->game_globals_storage.player_information[0].sneak_forward = viewer->sneak_forward;
+    st->user_globals.unit_indices[0] = viewer->unit_object_index;
+    st->control_globals.states[0].action.look.yaw = viewer->look_yaw;
+
+    st->friendly_players = viewer->friendly_players;
+    st->viewer_player_index = viewer->unit_object_index;
+    st->viewer_player.unit_index = viewer->unit_object_index;
+    st->viewer_player.grace_ticks = 0;
+    st->viewer_player.configuration.host.team_index = viewer->team;
+    st->viewer_player.traits.m_sensor_traits.m_motion_tracker = viewer->motion_tracker_mode;
+    st->viewer_player.traits.m_sensor_traits.m_motion_tracker_range = viewer->motion_tracker_range_enum;
+
+    int n = count < k_max_entities ? count : k_max_entities;
+    st->entity_count = n;
+    for (int i = 0; i < n; ++i) {
+        const s_sensor_entity_input &src = entities[i];
+        s_entity_record &dst = st->entities[i];
+        dst.object_index = src.object_index;
+        dst.base.object_index = src.object_index;
+        dst.base.object_identifier.type = src.object_type;
+        dst.base.type = src.object_type;
+        dst.base.definition_index = i;
+        dst.base.flags = src.object_flags;
+        dst.base.damage_flags = src.damage_flags;
+        dst.base.physics_flags = src.physics_flags;
+        dst.base.origin = {{src.origin[0], src.origin[1], src.origin[2]}};
+        dst.base.bounding_center = {{src.bounding_center[0], src.bounding_center[1], src.bounding_center[2]}};
+        dst.base.head_position = {{src.head_position[0], src.head_position[1], src.head_position[2]}};
+        dst.base.velocity = {{src.velocity[0], src.velocity[1], src.velocity[2]}};
+
+        dst.unit_def.motion_sensor_blip_size = src.blip_size;
+        dst.creature_def.motion_sensor_blip_size = src.blip_size;
+
+        if ((1u << src.object_type) & 0x1003u) {
+            dst.unit.unit.team = src.team;
+            dst.unit.unit.player_index = src.player_index;
+            dst.unit.unit.actor_index = src.actor_index;
+            dst.unit.unit.driver_object_index = src.driver_object_index;
+            dst.unit.unit.gunner_object_index = src.gunner_object_index;
+            dst.unit.unit.unit_flags = src.unit_flags;
+            dst.unit.unit.dual_error_ticks[0] = src.dual_error_ticks[0];
+            dst.unit.unit.dual_error_ticks[1] = src.dual_error_ticks[1];
+            dst.unit.unit.action.active = src.action_active;
+            dst.player_slot.unit_index = src.object_index;
+            dst.player_slot.grace_ticks = src.grace_ticks;
+            dst.player_slot.configuration.host.team_index = src.team;
+            dst.player_slot.traits.m_sensor_traits.m_motion_tracker = viewer->motion_tracker_mode;
+            dst.player_slot.traits.m_sensor_traits.m_motion_tracker_range = viewer->motion_tracker_range_enum;
+        } else if ((1u << src.object_type) & 0x800u) {
+            dst.creature.creature.team = src.team;
+        } else if ((1u << src.object_type) & 8u) {
+            dst.equipment.activation_time = src.activation_time;
+            for (int t = 0; t < 9; ++t) {
+                dst.equip_def.equipment_types[t].count = 0;
+                dst.equip_def.equipment_types[t].address = nullptr;
+                dst.equip_def.equipment_types[t].definition = 0;
+            }
+            if (src.has_proximity_mine) {
+                dst.equip_def.mine.arm_time = 21.0f;
+                dst.equip_def.mine.self_destruct_time = src.self_destruct_time;
+                dst.equip_def.mine.trigger_time = 0.0f;
+                dst.equip_def.mine.trigger_velocity = 0.0f;
+                dst.equip_def.equipment_types[3].count = 1;
+                dst.equip_def.equipment_types[3].address = &dst.equip_def.mine;
+            }
+            if (src.has_orbit) {
+                dst.equip_def.orbit.arm_time = src.orbit_arm_time;
+                dst.equip_def.orbit.radius = src.orbit_radius;
+                dst.equip_def.orbit.function = src.orbit_count;
+                dst.equip_def.orbit.speed = src.orbit_flash_radius;
+                dst.equip_def.equipment_types[4].count = 1;
+                dst.equip_def.equipment_types[4].address = &dst.equip_def.orbit;
+            }
+        }
+    }
+}
+
+struct s_ctx_guard {
+    h3_jammer_state *prev;
+    explicit s_ctx_guard(h3_jammer_state *st) : prev(g_ctx) { g_ctx = st; }
+    ~s_ctx_guard() { g_ctx = prev; }
+};
+
+extern "C" unsigned long h3_jammer_state_size() {
+    return (unsigned long)sizeof(h3_jammer_state);
+}
+
+extern "C" void h3_jammer_init(h3_jammer_state *st, const s_jammer_chud_config *cfg) {
+    __builtin_memset(st, 0, sizeof(*st));
+    st->game_time.time = 0;
+    st->game_time.ticks_per_second = 30;
+    st->game_time.tick_length = 1.0f / 30.0f;
+    for (int i = 0; i < 8; ++i) {
+        st->scripting_globals.equipment_slots[i].in_use = false;
+        st->scripting_globals.equipment_slots[i].active = false;
+        st->scripting_globals.equipment_slots[i].identifier = -1;
+    }
+    st->chud_globals_storage.row_count = 1;
+    st->chud_globals_storage.rows = st->chud_skin_rows;
+    for (int i = 0; i < 6; ++i)
+        st->chud_globals_storage.blip_radius[i] = cfg->blip_radius[i];
+    // Tag skin[0] color indices 7..14 (RGB24; alpha OR'd in blip_build_geometry).
+    st->chud_skin_rows[0].colors[7] = 0xffffffu;
+    st->chud_skin_rows[0].colors[8] = 0xffbf05u;
+    st->chud_skin_rows[0].colors[9] = 0xf60606u;
+    st->chud_skin_rows[0].colors[10] = 0xffbf05u;
+    st->chud_skin_rows[0].colors[11] = 0xffbf05u;
+    st->chud_skin_rows[0].colors[12] = 0xffff00u;
+    st->chud_skin_rows[0].colors[13] = 0xffffffu;
+    st->chud_skin_rows[0].colors[14] = 0xffffffu;
+
+    st->curvature_info.origin = {{cfg->origin[0], cfg->origin[1]}};
+    st->curvature_info.blip_scale = cfg->blip_scale;
+    st->curvature_info.blip_forward_scale = cfg->blip_forward_scale;
+    st->draw_globals.curvature_info = &st->curvature_info;
+    st->draw_globals.origin = st->curvature_info.origin;
+    st->draw_globals.skin_index = 0;
+
+    s_ctx_guard guard(st);
+    ::chud_persistent_user_data_initialize(&st->persistent_user, 0);
+}
+
+extern "C" void h3_jammer_reset_sensor(h3_jammer_state *st) {
+    s_ctx_guard guard(st);
+    st->persistent_user.m_motion_sensor.reset();
+}
+
+extern "C" void h3_jammer_begin_tick(h3_jammer_state *st, int tick) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+// @source source/game/game.cpp|if (chud_globals)|block
+}
+
+extern "C" bool h3_jammer_update_equipment(
+    h3_jammer_state *st,
+    int tick,
+    int equipment_index,
+    const float *center_xyz,
+    int activation_time,
+    bool body_depleted,
+    bool has_proximity_mine,
+    float self_destruct_time,
+    bool has_orbit,
+    float orbit_arm_time,
+    float orbit_radius,
+    int orbit_count,
+    float orbit_flash_radius) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+    bool depleted_now = false;
+    if (!body_depleted) {
+        s_equipment_proximity_mine_definition mine_def{};
+        mine_def.arm_time = 21.0f;
+        mine_def.self_destruct_time = self_destruct_time;
+        s_equipment_orbit_definition orbit_def{orbit_arm_time, orbit_radius, orbit_count, orbit_flash_radius};
+        struct {
+            long activation_time;
+            struct { struct { long definition_index; } object; } item;
+        } eq_storage{activation_time, {{0}}};
+        auto *equipment = &eq_storage;
+
+        if (has_proximity_mine && equipment->activation_time != -1 && !game_is_predicted()) {
+            const s_equipment_proximity_mine_definition *mine = &mine_def;
+            bool proximity_armed = false;
+// @source source/items/equipment.cpp|float age = game_ticks_to_seconds((float)(game_time_get() - equipment->activation_time));|if (mine->self_destruct_time != 0.0f && age > mine->self_destruct_time)
+            (void)proximity_armed;
+            if (mine->self_destruct_time != 0.0f && age > mine->self_destruct_time) {
+                depleted_now = true;
+            }
+        }
+        if (has_orbit) {
+            auto equipment_get_orbit_definition = [&](long) -> const s_equipment_orbit_definition * {
+                return &orbit_def;
+            };
+            auto object_get_center_of_mass = [&](long, real_point3d *out) {
+                out->x = center_xyz[0];
+                out->y = center_xyz[1];
+                out->z = center_xyz[2];
+            };
+            auto ai_break_squad_tasks_around_object = [](long) {};
+// @source source/items/equipment.cpp|const s_equipment_orbit_definition *orbit =|break;
+        }
+    }
+    return depleted_now;
+}
+
+extern "C" void h3_jammer_end_tick_slots(h3_jammer_state *st) {
+    s_ctx_guard guard(st);
+    auto *waypoints = reinterpret_cast<s_player_waypoint_timers *>(g_chud_scripting_globals->equipment_slots);
+// @source source/game/game_engine.cpp|if (waypoints->timers[0].active == 0)|if (game_globals->options.game_mode == 1
+}
+
+extern "C" void h3_jammer_update_sensor(
+    h3_jammer_state *st,
+    int tick,
+    const s_sensor_viewer_input *viewer,
+    const s_sensor_entity_input *entities,
+    int entity_count) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+    populate_entities(st, viewer, entities, entity_count);
+    c_chud_navpoint_manager navpoints{};
+    navpoints.navpoints[0].valid = false;
+    st->persistent_user.m_motion_sensor.update(true, &navpoints);
+}
+
+extern "C" int h3_jammer_build_draw_quads(
+    h3_jammer_state *st,
+    s_jammer_draw_quad *out_quads,
+    int max_quads) {
+    s_ctx_guard guard(st);
+    st->draw_out = out_quads;
+    st->draw_out_cap = max_quads;
+    st->draw_out_len = 0;
+    st->persistent_user.m_motion_sensor.draw();
+    int written = st->draw_out_len;
+    st->draw_out = nullptr;
+    st->draw_out_cap = 0;
+    return written;
+}
+
+extern "C" void h3_jammer_slot_info(const h3_jammer_state *st, int index, s_jammer_slot_view *out) {
+    if (index < 0 || index >= 8) {
+        __builtin_memset(out, 0, sizeof(*out));
+        out->identifier = -1;
+        return;
+    }
+    const s_equipment_slot &s = st->scripting_globals.equipment_slots[index];
+    out->in_use = s.in_use ? 1 : 0;
+    out->active = s.active ? 1 : 0;
+    out->_pad[0] = out->_pad[1] = 0;
+    out->start_time = (int)s.start_time;
+    out->identifier = (int)s.identifier;
+    out->center[0] = s.center.x;
+    out->center[1] = s.center.y;
+    out->center[2] = s.center.z;
+    out->radius = s.radius;
+    out->speed = s.speed;
+    out->point_count = (int)s.point_count;
+}
+
+extern "C" int h3_jammer_containing_slot(h3_jammer_state *st, const float *point_xyz, bool use_alternate_radius) {
+    s_ctx_guard guard(st);
+    real_point3d pt{{point_xyz[0], point_xyz[1], point_xyz[2]}};
+    return (int)chud_find_slot_containing_point(st->scripting_globals.equipment_slots, &pt, use_alternate_radius);
+}
+
+extern "C" void h3_jammer_compute_orbit_point(h3_jammer_state *st, int tick, int slot_index, int sub_index, float *out_xyz) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+    real_point3d pt{{0.0f, 0.0f, 0.0f}};
+    if (slot_index >= 0 && slot_index < 8) {
+        equipment_compute_orbit_point(st->scripting_globals.equipment_slots, slot_index, sub_index, &pt);
+    }
+    out_xyz[0] = pt.x;
+    out_xyz[1] = pt.y;
+    out_xyz[2] = pt.z;
+}
+
+extern "C" bool h3_jammer_enemies_nearby(
+    h3_jammer_state *st,
+    int tick,
+    const s_sensor_viewer_input *viewer,
+    const s_sensor_entity_input *entities,
+    int entity_count) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+    populate_entities(st, viewer, entities, entity_count);
+    return st->persistent_user.m_motion_sensor.enemies_nearby();
+}
+
+extern "C" bool h3_jammer_object_velocity_exceeds_threshold(
+    h3_jammer_state *st,
+    const s_sensor_entity_input *entity,
+    float sneak_forward) {
+    s_ctx_guard guard(st);
+    s_sensor_viewer_input viewer{};
+    viewer.unit_object_index = -1;
+    viewer.team = -1;
+    viewer.motion_tracker_mode = 3;
+    viewer.motion_tracker_range_enum = 3;
+    viewer.multiplayer = 1;
+    viewer.sneak_forward = sneak_forward;
+    populate_entities(st, &viewer, entity, 1);
+    return object_velocity_exceeds_threshold(entity->object_index);
+}
+
+extern "C" bool h3_jammer_is_active_noise_maker(
+    h3_jammer_state *st,
+    int tick,
+    const s_sensor_entity_input *entity) {
+    s_ctx_guard guard(st);
+    st->game_time.time = tick;
+    s_sensor_viewer_input viewer{};
+    viewer.unit_object_index = -1;
+    viewer.team = -1;
+    viewer.multiplayer = 1;
+    populate_entities(st, &viewer, entity, 1);
+    return chud_motion_sensor_equipment_is_active_noise_maker(entity->object_index);
+}
+
+extern "C" float h3_jammer_periodic_eval(short function, float time) {
+    return periodic_function_evaluate(function, time);
+}
+
+#undef game_time_globals
+#undef g_chud_scripting_globals
+#undef OBJECT_MARKER_GLOBALS
+#undef player_control_globals
+#undef global_game_globals
+#undef chud_globals
+#undef g_chud_draw_globals
+
+} // namespace jammer_bridge
+
+extern "C" void chud_persistent_user_data_initialize(
+    jammer_bridge::c_chud_persistent_user_data *data, long user_index) {
+    using namespace jammer_bridge;
+// @source source/interface/chud/chud.cpp|data->m_user_index = user_index;|memset(data->m_tail_indices
+    data->reset();
+}
+
+static bool game_team_is_enemy(jammer_bridge::e_game_team team_a, jammer_bridge::e_game_team team_b) {
+    return jammer_bridge::team_is_enemy_impl(team_a, team_b);
+}
+
+static bool game_engine_team_is_enemy(jammer_bridge::e_game_team team_a, jammer_bridge::e_game_team team_b) {
+    return jammer_bridge::team_is_enemy_impl(team_a, team_b);
+}
+
+static float normalize3d(jammer_bridge::real_vector3d *v) {
+    return jammer_bridge::normalize3d_impl(v);
+}
+
+static void object_get_velocities(long object_index, jammer_bridge::real_vector3d *linear, void *) {
+    jammer_bridge::s_entity_record *rec = jammer_bridge::find_entity(object_index);
+    *linear = rec ? rec->base.velocity : jammer_bridge::real_vector3d{{0.0f, 0.0f, 0.0f}};
+}

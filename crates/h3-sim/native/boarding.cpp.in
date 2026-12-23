@@ -1,0 +1,209 @@
+// A single animation-channel view of the multiplayer vehicle motor task.
+// The engine has a global object table. Here each step has three indices:
+// the player at 0, the vehicle at 1 and the linked seat's rider at 2.
+// The Rust adapter commits the returned actions after this synchronous call.
+namespace boarding {
+enum Signal { Evict=1, Immediate=2, Transfer=4, Release=8, Face=16, Interrupt=32,
+              Started=64, Keyframe=128, End=256, Open=512 };
+enum e_unit_animation_key_frame_status {
+    _unit_animation_key_frame_status_none,
+    _unit_animation_key_frame_status_before,
+    _unit_animation_key_frame_status_after
+};
+enum e_unit_seat_flags {
+    _unit_seat_driver_bit=2,
+    _unit_seat_boarding_seat_bit=11,
+    _unit_seat_boarding_must_open_target_seat_bit=13
+};
+enum { NONE=-1, _motor_program_airborne=1, _action_vehicle_board=16, _biped_seat_impulse_exit=0,
+       _biped_seat_impulse_enter=1, _vehicle_type_none=-1, _motor_task_board=0,
+       _motor_result_none=0, _motor_result_success=2, _unit_weapon_config_none=0 };
+using e_action=int;
+using e_vehicle_type=int;
+using e_motor_result=int;
+struct c_motor_task {};
+struct c_motor_request { int action; bool force() const {return false;} };
+struct action_request { struct { bool flag, value; } evict; };
+struct unit_seat { unsigned flags; union {short index; unsigned short linked_seat;}; };
+struct Block {
+    unit_seat *address;
+    unit_seat &operator[](long s){ return address[s]; }
+};
+struct unit_definition { Block seats; };
+struct Identifier { int type; int get_type()const{return type;} };
+struct unit_datum {
+    struct { long parent_object_index, definition_index, first_child_object_index; int object_type;
+             Identifier object_identifier; } object;
+    struct { long actor_index,player_index,team,parent_seat_index,seat_impulse_ticks,motor_program;
+             bool seat_exit_queued; real_vector3d facing_vector; } unit;
+};
+struct s_object_header { unit_datum *datum; int object_type; };
+struct unit_passenger_iterator { long unit_index, passenger_index, seat_index, next_object_index; };
+struct player_datum {struct { struct {long team_index;} host; } configuration;};
+struct s_game_engine_event_data {long cause_player_index,effect_player_index,cause_team_index,effect_team_index;};
+struct c_model_animation {
+    int frame_count, key;
+    float get_playback_ratio_from_frame_position(float) const;
+};
+// @source source/animations/animation_definitions.cpp|float c_model_animation::get_playback_ratio_from_frame_position(float frame) const|}
+struct c_animation_channel {
+    bool m_enabled = true;
+    int m_graph_index = 0;
+    struct {int m_animation_index;} m_animation_id{0};
+    float m_frame_position = 0;
+};
+struct c_model_animation_graph {
+    c_model_animation clip;
+    template<typename T> const c_model_animation *get_animation(T)const{return &clip;}
+};
+struct c_motor_program_state {
+    unsigned signals;
+    void set_program(long,int){signals|=Release;}
+};
+struct Context {
+    unit_datum units[3]{};
+    s_object_header headers[3]{};
+    unit_seat seats[2]{};
+    unit_definition definition{{seats}};
+    c_motor_program_state motor{};
+    c_model_animation_graph graph{};
+    c_animation_channel channel{};
+    int kind=0;
+    bool target=false;
+    bool enemy=false;
+    int player_data=0;
+    player_datum players[3]{};
+    int event=-1, medal=-1;
+    s_object_header *object_header_get(long i){return &headers[i];}
+    unit_datum *unit_get(long i){return &units[i];}
+    unit_seat *tag_block_get_element_with_size(Block *b,int i,int){return &(*b)[i];}
+    template<typename T>T *datum_get_typed(int,int i){return &players[i];}
+    bool game_team_is_enemy(long,long){return enemy;}
+    long actions_unit_team_index(long i){return units[i].unit.team;}
+    bool actions_team_is_friendly(long,long){return !enemy;}
+    long vehicle_get_type(long){return kind;}
+    int part_find_value(const c_model_animation *p,int t){return t==0?p->key:-1;}
+    void *tag_get(long,long){return &definition;}
+    void *object_header_block_get(unit_datum*,long*){return &motor;}
+    void simulation_action_unit_board_vehicle(long){motor.signals|=Started;}
+    void actions_board_setup_request(c_motor_request *r,int a){r->action=a;}
+    bool action_executing(long,int){return false;}
+    bool actions_board_is_authoritative(){return true;}
+    void game_engine_initialize_event(int,long e, s_game_engine_event_data *){event=e;}
+    void game_engine_send_event(s_game_engine_event_data*){}
+    void unit_seat_try_opening(long,int,bool,bool,bool){motor.signals|=Open;}
+    void player_set_facing(long,real_vector3d*){motor.signals|=Face;}
+    void unit_update_driver_and_gunner(long){}
+    void actions_board_passenger_iterator_new(long i,unit_passenger_iterator *p){
+        *p={i,-1,-1,units[i].object.first_child_object_index};
+    }
+    void action_interrupt(long,int){motor.signals|=Interrupt;}
+    float game_ticks_to_seconds(float n){return n*(1.f/30.f);}
+    void biped_impulse_vehicle_seat(long,int){} // No engine seat-impulse API on the browser body.
+    void units_action_request_new(action_request*,int){}
+    bool action_submit(long,const action_request *r){
+        motor.signals|=r->evict.value?Immediate:Evict; return true;
+    }
+    void unit_cause_player_melee_attack(long,int,int,float){}
+    void game_engine_record_vehicle_exit(long,long){}
+    void motor_animation_exit_seat_reset_velocity(long,int,int,bool,int,int){}
+    bool motor_task_enter_seat_internal(long,long,short,bool,int,void*,bool){
+        return !target || (motor.signals&Immediate);
+    }
+    void motor_animation_unit_entry_finished(long,int){motor.signals|=Transfer;}
+    int motor_task_start_animation(long,int,int,int,int,int,int,float,bool){return graph.clip.frame_count>0;}
+    int motor_system_submit(long i,const c_motor_request *r){return biped_vehicle_board_submit(i,r);}
+
+    // The channel and the seat definition reference different tag groups.
+#define tag_get(group,index) (&graph)
+// @source source/units/unit_animation.cpp|e_unit_animation_key_frame_status unit_animation_get_key_frame_status(long unused, const c_animation_channel *model,|}
+#undef tag_get
+    e_unit_animation_key_frame_status unit_animation_get_key_frame_status(long i,bool primary){
+        return unit_animation_get_key_frame_status(i,&channel,primary);
+    }
+// @source source/motor/actions.cpp|static bool actions_seat_test_flag(const unit_seat *seat, e_unit_seat_flags bit)|}
+// @source source/motor/biped_vehicle_motor_program.cpp|e_motor_result biped_vehicle_board_submit(long object_index, const c_motor_request *motor_request)|}
+    // Declarations below map the original global object calls to the active
+    // view. No second animation is started if the original board end requests
+    // immediate transfer to the driver seat.
+    bool unit_allowed_to_launch_board(long,long,short);
+    bool unit_action_vehicle_board_submit(long,const action_request*);
+    bool unit_action_vehicle_board_update(long,e_action);
+    bool unit_evict_parent_seat_occupant(long,bool,bool);
+    void biped_vehicle_board_end(long);
+};
+#ifdef __wasm__
+static Context *active;
+#else
+static thread_local Context *active;
+#endif
+static unit_datum *next_rider(unit_passenger_iterator *i) {
+    if(i->next_object_index<0)return nullptr;
+    i->passenger_index=i->next_object_index;
+    i->next_object_index=-1;
+    i->seat_index=1;
+    return &active->units[i->passenger_index];
+}
+static long occupant(long,int){return active->target?2:NONE;}
+static void medal(long id,long,long,int,int*){active->medal=id;}
+#define unit_passenger_iterator_next boarding::next_rider
+#define unit_seat_get_occupant boarding::occupant
+#define game_engine_handle_time_messages boarding::medal
+#define unit_allowed_to_launch_board Context::unit_allowed_to_launch_board
+// @source source/motor/actions.cpp|bool unit_allowed_to_launch_board(long vehicle_index, long unit_index, short seat_index)|}
+#undef unit_allowed_to_launch_board
+#define unit_action_vehicle_board_submit Context::unit_action_vehicle_board_submit
+// @source source/motor/actions.cpp|bool unit_action_vehicle_board_submit(long unit_index, const action_request *request)|}
+#undef unit_action_vehicle_board_submit
+#define unit_action_vehicle_board_update Context::unit_action_vehicle_board_update
+// @source source/motor/actions.cpp|bool unit_action_vehicle_board_update(long unit_index, e_action action)|}
+#undef unit_action_vehicle_board_update
+#define unit_evict_parent_seat_occupant Context::unit_evict_parent_seat_occupant
+// @source source/units/units.cpp|bool unit_evict_parent_seat_occupant(long unit_index, bool force, bool immediate)|}
+#undef unit_evict_parent_seat_occupant
+#define OBJECT_GET(i,type,mask) unit_get(i)
+#define biped_vehicle_board_end Context::biped_vehicle_board_end
+// @source source/motor/biped_vehicle_motor_program.cpp|void biped_vehicle_board_end(long object_index)|}
+#undef biped_vehicle_board_end
+#undef OBJECT_GET
+#undef unit_passenger_iterator_next
+#undef unit_seat_get_occupant
+#undef game_engine_handle_time_messages
+
+extern "C" unsigned h3_seat_channel(int frame,int count,int key,int action,unsigned flags,
+                                    unsigned linked_flags,int rider,int kind) {
+    Context c;
+    Context *old=active;
+    active=&c;
+    c.kind=kind;
+    c.target=rider>=0;
+    c.enemy=rider>0;
+    c.graph.clip={count,key};
+    c.channel.m_frame_position=(float)frame;
+    c.seats[0].flags=flags;
+    c.seats[0].index=1;
+    c.seats[1].flags=linked_flags;
+    c.seats[1].index=-1;
+    for(int i=0;i<3;i++){
+        auto &u=c.units[i];
+        u.object.object_identifier.type=u.object.object_type=(i==1);
+        u.object.parent_object_index=i==1?-1:1;
+        u.object.first_child_object_index=(i==1&&c.target)?2:-1;
+        u.unit.parent_seat_index=i==2?1:0;
+        u.unit.actor_index=-1;
+        u.unit.team=u.unit.player_index=i;
+        c.headers[i]={&u,i==1};
+    }
+    c.units[0].unit.seat_impulse_ticks=frame;
+    if(c.graph.clip.get_playback_ratio_from_frame_position((float)frame)>=1.f)c.motor.signals|=End;
+    if(key>=0&&c.unit_animation_get_key_frame_status(0,true)==_unit_animation_key_frame_status_before)
+        c.motor.signals|=Keyframe;
+    if(action==184){
+        if(frame==0)c.unit_action_vehicle_board_submit(0,nullptr);
+        c.unit_action_vehicle_board_update(0,_action_vehicle_board);
+        if(c.motor.signals&(Interrupt|End))c.biped_vehicle_board_end(0);
+    }
+    active=old;
+    return c.motor.signals;
+}
+} // namespace boarding

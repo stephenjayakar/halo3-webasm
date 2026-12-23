@@ -1,0 +1,655 @@
+// Multiplayer corpse joint motor activation, relaxation pose selection,
+// velocity-gated motor power decay, keyframing, and legacy position-motor
+// solver step compiled directly from:
+//   - source/motor/biped_dead_motor_program.cpp
+//   - source/physics/havok_component.cpp
+//   - source/math/real_math.cpp
+//   - source/math/matrix_math.cpp
+//   - third_party/havok/hkconstraintsolver/hkMotorBuildJacobian.cpp
+// Isolated in namespace limb_motors so shared types compile alongside the
+// other native templates in source_port.cpp with no symbol collisions.
+namespace limb_motors {
+
+extern "C" float h3_atan2(float y, float x);
+
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_quaternion {
+    real_vector3d v;
+    float w;
+};
+struct real_matrix3x3 {
+    real_vector3d forward;
+    real_vector3d left;
+    real_vector3d up;
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct {
+            real_vector3d forward;
+            real_vector3d left;
+            real_vector3d up;
+        };
+    };
+    real_point3d position;
+};
+struct __vector4 {
+    float v[4];
+};
+struct phys_mat3 {
+    real_vector3d col[3];
+    float pad[3];
+    void set_mul(const phys_mat3 &a, const phys_mat3 &b) {
+        for (int c = 0; c < 3; ++c) {
+            col[c].i = a.col[0].i * b.col[c].i + a.col[1].i * b.col[c].j + a.col[2].i * b.col[c].k;
+            col[c].j = a.col[0].j * b.col[c].i + a.col[1].j * b.col[c].j + a.col[2].j * b.col[c].k;
+            col[c].k = a.col[0].k * b.col[c].i + a.col[1].k * b.col[c].j + a.col[2].k * b.col[c].k;
+        }
+    }
+};
+using phys_rotation = phys_mat3;
+
+static bool biped_dead_in_airborne_state_impl(long object_index);
+static bool object_get_localized_velocities_impl(long, real_vector3d *, real_vector3d *, real_vector3d *, real_vector3d *);
+static void object_get_world_matrix_impl(long, real_matrix4x3 *);
+static void phys_mat3_from_matrix3x3_impl(phys_rotation *, const real_matrix3x3 *);
+
+} // namespace limb_motors
+
+// Minimal :: overloads required by :: calls inside unmodified @source slices.
+static bool biped_dead_in_airborne_state(long object_index) {
+    return limb_motors::biped_dead_in_airborne_state_impl(object_index);
+}
+static bool object_get_localized_velocities(long object_index, limb_motors::real_vector3d *linear_velocity,
+                                            limb_motors::real_vector3d *angular_velocity,
+                                            limb_motors::real_vector3d *early_lin,
+                                            limb_motors::real_vector3d *early_ang) {
+    return limb_motors::object_get_localized_velocities_impl(object_index, linear_velocity, angular_velocity, early_lin,
+                                                             early_ang);
+}
+static void object_get_world_matrix(long object_index, limb_motors::real_matrix4x3 *matrix) {
+    limb_motors::object_get_world_matrix_impl(object_index, matrix);
+}
+static void phys_mat3_from_matrix3x3(limb_motors::phys_rotation *out, const limb_motors::real_matrix3x3 *in) {
+    limb_motors::phys_mat3_from_matrix3x3_impl(out, in);
+}
+
+namespace limb_motors {
+
+#ifndef FLT_MAX
+#define FLT_MAX __FLT_MAX__
+#endif
+#define LM_NONE (-1)
+#define NONE LM_NONE
+#define _string_id_body 0
+#define OBJECT_GET(index, type, mask) ((type *)object_get(index))
+#define TAG_GET(group, type, index) ((type *)tag_get_shim(index))
+
+using real = float;
+
+enum e_biped_relaxation_pose {
+    _biped_relaxation_pose_none = 0,
+};
+
+struct s_game_time_globals {
+    short ticks_per_second;
+    float tick_length;
+    long time;
+};
+// Native tests run multiple independent simulations. The browser has an
+// isolated memory per WebAssembly instance.
+#ifdef __wasm__
+#define H3_LIMB_MOTORS_LOCAL
+#else
+#define H3_LIMB_MOTORS_LOCAL thread_local
+#endif
+static H3_LIMB_MOTORS_LOCAL s_game_time_globals g_clock{30, 1.0f / 30.0f, 0};
+static H3_LIMB_MOTORS_LOCAL s_game_time_globals *game_time_globals = &g_clock;
+
+static __forceinline long game_time_get() { return game_time_globals->time; }
+static __forceinline float game_ticks_to_seconds(float ticks) { return ticks * game_time_globals->tick_length; }
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline double atan2(double y, double x) { return (double)h3_atan2((float)y, (float)x); }
+
+static constexpr real_matrix4x3 k_identity4x3{
+    1.0f,
+    {{{{1.0f, 0.0f, 0.0f}}, {{0.0f, 1.0f, 0.0f}}, {{0.0f, 0.0f, 1.0f}}}},
+    {{0.0f, 0.0f, 0.0f}},
+};
+static const real_matrix4x3 *global_identity4x3 = &k_identity4x3;
+
+static __forceinline void matrix4x3_inverse(const real_matrix4x3 *in, real_matrix4x3 *out) {
+    real_matrix3x3 r = in->rotation;
+    out->scale = 1.0f;
+    out->rotation.forward = {{r.forward.i, r.left.i, r.up.i}};
+    out->rotation.left = {{r.forward.j, r.left.j, r.up.j}};
+    out->rotation.up = {{r.forward.k, r.left.k, r.up.k}};
+    out->position = {{0.0f, 0.0f, 0.0f}};
+}
+
+// @source source/math/real_math.cpp|void quaternions_multiply(const real_quaternion *a, const real_quaternion *b, real_quaternion *result)|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_rotation_from_quaternion(real_matrix3x3 *matrix, const real_quaternion *__restrict quaternion)|}
+
+struct c_character_physics_mode_dead_datum {
+    long m_ragdoll_start_time;
+};
+
+struct s_biped_dead_holder {
+    signed char airborne_ticks;
+    signed char ground_ticks;
+    signed char pose;
+    signed char ticks;
+    volatile long last_motion_time;
+    volatile long last_airborne_time;
+    unsigned char state;
+    volatile long time;
+};
+
+struct s_block_ref {
+    long offset;
+};
+
+struct s_physics_model_constraint_reference {
+    short type;
+    short index;
+};
+
+struct phys_constraint_data {};
+
+struct phys_limited_hinge_data : phys_constraint_data {
+    struct {
+        struct {
+            float m_target_angle;
+        } m_ang_motor;
+    } m_data_atoms;
+};
+
+struct phys_ragdoll_data : phys_constraint_data {
+    struct {
+        struct {
+            struct {
+                phys_mat3 rot;
+                const phys_mat3 &get_rotation() const { return rot; }
+            } m_transform_b;
+        } m_transform_atom;
+        struct {
+            phys_mat3 m_target_frame_a_in_b;
+        } m_ragdoll_motors;
+    } m_data_atoms;
+    void set_ragdoll_target(const phys_mat3 &target) {
+        m_data_atoms.m_ragdoll_motors.m_target_frame_a_in_b = target;
+    }
+};
+
+struct phys_constraint_shim {
+    phys_constraint_data *data;
+    phys_constraint_data *get_chain_data() const { return data; }
+};
+
+struct c_havok_component {
+    struct c_constraint {
+        struct {
+            unsigned short flags;
+            short constraint_type;
+            short constraint_type_index;
+        } m_header;
+        phys_constraint_shim *m_contact_constraint;
+    };
+    struct c_rigid_body {
+        struct {
+            long m_size;
+            signed char *m_data;
+        } m_physics_model_rigid_body_indices;
+    };
+
+    bool active;
+    bool physics_model;
+    long constraint_count;
+    float last_scale;
+    c_constraint m_component_constraints[1];
+    c_rigid_body m_rigid_bodies[2];
+
+    bool is_physics_model_havok_component() const { return physics_model; }
+    long get_constraint_count() const { return constraint_count; }
+    void scale_constraint_motor_power(long, float scale) { last_scale = scale; }
+    void get_constraint_rigid_bodies(long, long *a, long *b) const { *a = 0; *b = 1; }
+};
+
+struct s_model_node {
+    real_quaternion default_rotation;
+};
+struct s_model_definition {
+    struct { s_model_node *address; } nodes;
+    long physics_model_index;
+};
+struct s_physics_model_rigid_body {
+    short node;
+};
+struct s_physics_model_definition {
+    s_physics_model_rigid_body rigid_bodies[2];
+    struct { const void *address; long count; } position_motors;
+    struct { const void *address; long count; } spring_motors;
+};
+struct biped_definition {
+    struct { struct { long index; } model; } unit;
+};
+
+struct alignas(32) s_node_orientation_slot {
+    real_quaternion rotation;
+    float pad[4];
+};
+static_assert(sizeof(s_node_orientation_slot) == 32, "node_orientation_stride_32");
+
+struct biped_datum {
+    struct {
+        unsigned long physics_flags;
+        long parent_object_index;
+        long havok_component_index;
+        long definition_index;
+        s_block_ref node_orientations;
+    } object;
+    struct {
+        s_block_ref motor_program;
+    } unit;
+    struct {
+        struct {
+            unsigned short m_flags;
+        } physics;
+    } biped;
+    s_biped_dead_holder holder;
+    s_node_orientation_slot node_slots[2];
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+struct s_runtime_context {
+    biped_datum biped;
+    c_havok_component component;
+    biped_definition biped_def;
+    s_model_definition model_def;
+    s_model_node model_nodes[2];
+    s_physics_model_definition physics_def;
+    signed char rb_indices[2];
+    phys_constraint_shim constraint_shim;
+    phys_limited_hinge_data hinge_data;
+    phys_ragdoll_data ragdoll_data;
+    real_vector3d linear_velocity;
+    real_vector3d angular_velocity;
+    real_matrix4x3 body_marker_matrix;
+    bool has_body_marker;
+    bool has_relaxation_poses;
+    bool pose_changed;
+    long selected_pose;
+};
+
+static H3_LIMB_MOTORS_LOCAL s_runtime_context g_ctx{};
+
+static void *object_get(long) { return &g_ctx.biped; }
+static void *object_header_block_get(void *object, const s_block_ref *ref) {
+    return (char *)object + ref->offset;
+}
+static c_havok_component *havok_component_get(long) { return &g_ctx.component; }
+static bool havok_component_has_active_entity(const c_havok_component *c) { return c->active; }
+static void *tag_get_shim(long index) {
+    if (index == 0) return &g_ctx.biped_def;
+    if (index == 1) return &g_ctx.model_def;
+    return &g_ctx.physics_def;
+}
+static void physics_model_try_and_get_constraint(s_physics_model_definition *, s_physics_model_constraint_reference *) {}
+static long internal_object_get_markers_by_string_id(long, long, object_marker *marker, long, bool) {
+    if (!g_ctx.has_body_marker) return 0;
+    marker->matrix = g_ctx.body_marker_matrix;
+    return 1;
+}
+
+static void biped_relaxation_pose_set(long, e_biped_relaxation_pose pose) {
+    g_ctx.biped.holder.pose = (signed char)pose;
+    g_ctx.biped.holder.ticks = 0;
+    g_ctx.selected_pose = (long)pose;
+    g_ctx.pose_changed = true;
+}
+
+static bool object_get_localized_velocities_impl(long, real_vector3d *linear_velocity, real_vector3d *angular_velocity,
+                                                 real_vector3d *, real_vector3d *) {
+    if (linear_velocity) *linear_velocity = g_ctx.linear_velocity;
+    if (angular_velocity) *angular_velocity = g_ctx.angular_velocity;
+    return false;
+}
+static void object_get_world_matrix_impl(long, real_matrix4x3 *matrix) { *matrix = g_ctx.body_marker_matrix; }
+static void phys_mat3_from_matrix3x3_impl(phys_rotation *out, const real_matrix3x3 *in) {
+    out->col[0] = in->forward;
+    out->col[1] = in->left;
+    out->col[2] = in->up;
+}
+
+// @source source/motor/biped_dead_motor_program.cpp|static __forceinline long biped_dead_seconds_to_ticks_round(float seconds)|}
+// @source source/motor/biped_dead_motor_program.cpp|static __forceinline float biped_dead_ragdoll_transition_fraction(c_character_physics_mode_dead_datum *physics)|}
+// @source source/motor/biped_dead_motor_program.cpp|const real biped_dead_relaxation_scale_maximum = 1.0f;|;
+// @source source/motor/biped_dead_motor_program.cpp|float g_biped_relaxation_angular_velocity_threshold = 4.712389f;|;
+// @source source/motor/biped_dead_motor_program.cpp|bool biped_dead_in_airborne_state(long object_index)|}
+
+static bool biped_dead_in_airborne_state_impl(long object_index) {
+    return biped_dead_in_airborne_state(object_index);
+}
+
+// @source source/motor/biped_dead_motor_program.cpp|void biped_relaxation_pose_update_scale(long biped_index)|}
+// @source source/motor/biped_dead_motor_program.cpp|static const float biped_relaxation_worst_dot = -FLT_MAX;|e_biped_relaxation_pose biped_relaxation_calculate_best_relaxation_pose
+// @source source/motor/biped_dead_motor_program.cpp|e_biped_relaxation_pose biped_relaxation_calculate_best_relaxation_pose(long biped_index)|}
+// @source source/motor/biped_dead_motor_program.cpp|void biped_keyframe_ragdoll_motors_to_nodes(long biped_index)|}
+// @source source/motor/biped_dead_motor_program.cpp|void biped_relaxation_pose_update(long biped_index)|}
+
+// ---- scale_constraint_motor from source/physics/havok_component.cpp ----
+struct s_physics_model_motor_reference {
+    short motor_type;
+    short motor_index;
+};
+struct hc_spring_definition {
+    long name;
+    float max_force;
+    float minimum_force;
+    float spring, damper, power;
+};
+struct hc_position_definition {
+    long name;
+    float max_force;
+    float minimum_force;
+    float tau, damping, proportional, constant, power;
+};
+template <typename T, typename Block>
+static const T *tag_block_get_element(const Block *block, long index) {
+    return &static_cast<const T *>(block->address)[index];
+}
+struct phys_motor {
+    enum motor_kind {
+        motor_kind_invalid = 0,
+        motor_kind_position = 1,
+        motor_kind_velocity = 2,
+        motor_kind_spring_damper = 3,
+        motor_kind_callback = 4,
+    };
+    signed char m_motor_kind;
+    motor_kind get_type_id() const { return (motor_kind)m_motor_kind; }
+};
+struct phys_limited_force_motor : phys_motor {
+    float m_motor_min_force;
+    float m_motor_max_force;
+};
+struct phys_position_motor : phys_limited_force_motor {
+    float m_tau_scale;
+    float m_motor_damping;
+    float m_proportional_recovery_vel;
+    float m_const_recovery_vel;
+};
+struct phys_spring_damper_motor : phys_limited_force_motor {
+    float m_spring_stiffness;
+    float m_spring_damp;
+};
+struct phys_velocity_motor : phys_limited_force_motor {
+    float m_query_tau;
+    float m_vel_target;
+    bool m_use_constraint_vel_target;
+};
+struct phys_constraint_query_in {
+    float m_frame_dt;
+    float m_frame_inv_dt;
+    float m_substep_dt;
+};
+struct phys_solver_results {
+    float m_applied_impulse;
+    float m_internal_solver_data;
+};
+struct phys_motor_input {
+    const phys_constraint_query_in *m_step_info;
+    phys_solver_results m_last_results;
+    float m_delta_target;
+    float m_pos_error;
+    float m_virtual_mass;
+};
+struct phys_motor_output {
+    float m_target_vel;
+    float m_target_pos;
+    float m_max_force;
+    float m_min_force;
+    float m_query_tau;
+    float m_solver_damping;
+};
+struct phys_callback_motor : phys_limited_force_motor {
+    typedef void (*motor_data_callback_fn)(const phys_callback_motor *, const phys_motor_input *, phys_motor_output *);
+    motor_data_callback_fn m_callback_fn;
+};
+
+// @source source/physics/havok_component.cpp|extern "C" void scale_constraint_motor(const s_physics_model_definition *physics_model,|}
+// @source third_party/havok/hkconstraintsolver/hkMotorBuildJacobian.cpp|static __forceinline float phys_motor_clamp(float x, float mi, float ma)|}
+// @source third_party/havok/hkconstraintsolver/hkMotorBuildJacobian.cpp|extern "C" void phys_compute_motor_data(const phys_motor *generic_motor, const phys_motor_input *input,|}
+
+struct LimbMotorStateC {
+    signed char pose;
+    signed char ticks;
+    signed char airborne_ticks;
+    signed char ground_ticks;
+    int last_motion_time;
+    int ragdoll_start_time;
+    unsigned char relaxation_state;
+    unsigned char _pad[3];
+};
+
+static void setup_ctx_common(long current_tick) {
+    g_clock.ticks_per_second = 30;
+    g_clock.tick_length = 1.0f / 30.0f;
+    g_clock.time = current_tick;
+    g_ctx.biped.object.physics_flags = 0;
+    g_ctx.biped.object.parent_object_index = -1;
+    g_ctx.biped.object.havok_component_index = 0;
+    g_ctx.biped.object.definition_index = 0;
+    g_ctx.biped.unit.motor_program.offset = (long)((char *)&g_ctx.biped.holder - (char *)&g_ctx.biped);
+    g_ctx.biped.object.node_orientations.offset = (long)((char *)&g_ctx.biped.node_slots[0] - (char *)&g_ctx.biped);
+    g_ctx.component.active = true;
+    g_ctx.component.physics_model = true;
+    g_ctx.component.constraint_count = 1;
+    g_ctx.component.last_scale = 0.0f;
+}
+
+extern "C" float h3_limb_motor_force(float max_force, float min_force, float scale) {
+    hc_position_definition def{0, max_force, min_force, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    s_physics_model_definition pm{};
+    pm.position_motors.address = &def;
+    pm.position_motors.count = 1;
+    s_physics_model_motor_reference ref{2, 0};
+    phys_limited_force_motor motor{};
+    scale_constraint_motor(&pm, ref, &motor, scale);
+    return motor.m_motor_max_force;
+}
+
+extern "C" float h3_limb_motor_ragdoll_transition_fraction(int ragdoll_start_time, int current_tick) {
+    g_clock.ticks_per_second = 30;
+    g_clock.tick_length = 1.0f / 30.0f;
+    g_clock.time = current_tick;
+    c_character_physics_mode_dead_datum dead{ragdoll_start_time};
+    return biped_dead_ragdoll_transition_fraction(&dead);
+}
+
+extern "C" int h3_limb_motor_best_pose(const float *forward, const float *left, const float *up, bool airborne) {
+    setup_ctx_common(0);
+    g_ctx.biped.holder.airborne_ticks = airborne ? 6 : 0;
+    g_ctx.biped.holder.ground_ticks = airborne ? 0 : 127;
+    g_ctx.has_body_marker = true;
+    g_ctx.body_marker_matrix.scale = 1.0f;
+    g_ctx.body_marker_matrix.rotation.forward = {{forward[0], forward[1], forward[2]}};
+    g_ctx.body_marker_matrix.rotation.left = {{left[0], left[1], left[2]}};
+    g_ctx.body_marker_matrix.rotation.up = {{up[0], up[1], up[2]}};
+    g_ctx.body_marker_matrix.position = {{0.0f, 0.0f, 0.0f}};
+    return (int)biped_relaxation_calculate_best_relaxation_pose(0);
+}
+
+extern "C" void h3_limb_motor_step(LimbMotorStateC *state, int current_tick, const float *linear_vel,
+                                   const float *angular_vel, const float *forward, const float *left, const float *up,
+                                   bool airborne_contact, bool active, float *out_scale, int *out_pose,
+                                   bool *out_pose_changed) {
+    setup_ctx_common(current_tick);
+    g_ctx.component.active = active;
+    g_ctx.has_body_marker = true;
+    g_ctx.pose_changed = false;
+    g_ctx.linear_velocity = {{linear_vel[0], linear_vel[1], linear_vel[2]}};
+    g_ctx.angular_velocity = {{angular_vel[0], angular_vel[1], angular_vel[2]}};
+    g_ctx.body_marker_matrix.scale = 1.0f;
+    g_ctx.body_marker_matrix.rotation.forward = {{forward[0], forward[1], forward[2]}};
+    g_ctx.body_marker_matrix.rotation.left = {{left[0], left[1], left[2]}};
+    g_ctx.body_marker_matrix.rotation.up = {{up[0], up[1], up[2]}};
+    g_ctx.body_marker_matrix.position = {{0.0f, 0.0f, 0.0f}};
+
+    g_ctx.biped.holder.pose = state->pose;
+    g_ctx.biped.holder.ticks = state->ticks;
+    g_ctx.biped.holder.airborne_ticks = state->airborne_ticks;
+    g_ctx.biped.holder.ground_ticks = state->ground_ticks;
+    g_ctx.biped.holder.last_motion_time = state->last_motion_time;
+    g_ctx.biped.holder.state = state->relaxation_state;
+    g_ctx.biped.biped.physics.m_flags = airborne_contact ? 2 : 0;
+
+    if (g_ctx.biped.holder.pose == -1) {
+        g_ctx.biped.holder.last_motion_time = current_tick;
+        biped_relaxation_pose_set(0, biped_relaxation_calculate_best_relaxation_pose(0));
+        biped_relaxation_pose_update_scale(0);
+    } else {
+        biped_relaxation_pose_update(0);
+    }
+
+    // Update airborne/ground tick counters verbatim from biped_dead_update.
+    biped_datum *biped = &g_ctx.biped;
+    s_biped_dead_holder *holder = &g_ctx.biped.holder;
+    bool result = false;
+    (void)result;
+// @source source/motor/biped_dead_motor_program.cpp|if ((biped->biped.physics.m_flags & 2) != 0)|if (biped->object.havok_component_index != NONE)
+
+    state->pose = g_ctx.biped.holder.pose;
+    state->ticks = g_ctx.biped.holder.ticks;
+    state->airborne_ticks = g_ctx.biped.holder.airborne_ticks;
+    state->ground_ticks = g_ctx.biped.holder.ground_ticks;
+    state->last_motion_time = (int)g_ctx.biped.holder.last_motion_time;
+
+    if (out_scale) *out_scale = g_ctx.component.last_scale;
+    if (out_pose) *out_pose = (int)state->pose;
+    if (out_pose_changed) *out_pose_changed = g_ctx.pose_changed;
+}
+
+extern "C" float h3_limb_motor_keyframe_hinge(const float *default_rot, const float *node_rot) {
+    setup_ctx_common(0);
+    g_ctx.biped_def.unit.model.index = 1;
+    g_ctx.model_def.nodes.address = g_ctx.model_nodes;
+    g_ctx.model_def.physics_model_index = 2;
+    g_ctx.model_nodes[1].default_rotation = {{{default_rot[0], default_rot[1], default_rot[2]}}, default_rot[3]};
+    g_ctx.biped.node_slots[1].rotation = {{{node_rot[0], node_rot[1], node_rot[2]}}, node_rot[3]};
+    g_ctx.physics_def.rigid_bodies[0].node = 0;
+    g_ctx.physics_def.rigid_bodies[1].node = 1;
+    g_ctx.rb_indices[0] = 0;
+    g_ctx.rb_indices[1] = 1;
+    g_ctx.component.m_rigid_bodies[0].m_physics_model_rigid_body_indices = {1, &g_ctx.rb_indices[0]};
+    g_ctx.component.m_rigid_bodies[1].m_physics_model_rigid_body_indices = {1, &g_ctx.rb_indices[1]};
+    g_ctx.component.m_component_constraints[0].m_header = {1, 1, 0};
+    g_ctx.constraint_shim.data = &g_ctx.hinge_data;
+    g_ctx.component.m_component_constraints[0].m_contact_constraint = &g_ctx.constraint_shim;
+    g_ctx.hinge_data.m_data_atoms.m_ang_motor.m_target_angle = 0.0f;
+    biped_keyframe_ragdoll_motors_to_nodes(0);
+    return g_ctx.hinge_data.m_data_atoms.m_ang_motor.m_target_angle;
+}
+
+extern "C" void h3_limb_motor_keyframe_ragdoll(const float *default_rot, const float *node_rot,
+                                               const float *tb_fwd, const float *tb_left, float *out_rel_mat3) {
+    setup_ctx_common(0);
+    g_ctx.biped_def.unit.model.index = 1;
+    g_ctx.model_def.nodes.address = g_ctx.model_nodes;
+    g_ctx.model_def.physics_model_index = 2;
+    g_ctx.model_nodes[1].default_rotation = {{{default_rot[0], default_rot[1], default_rot[2]}}, default_rot[3]};
+    g_ctx.biped.node_slots[1].rotation = {{{node_rot[0], node_rot[1], node_rot[2]}}, node_rot[3]};
+    g_ctx.physics_def.rigid_bodies[0].node = 0;
+    g_ctx.physics_def.rigid_bodies[1].node = 1;
+    g_ctx.rb_indices[0] = 0;
+    g_ctx.rb_indices[1] = 1;
+    g_ctx.component.m_rigid_bodies[0].m_physics_model_rigid_body_indices = {1, &g_ctx.rb_indices[0]};
+    g_ctx.component.m_rigid_bodies[1].m_physics_model_rigid_body_indices = {1, &g_ctx.rb_indices[1]};
+    g_ctx.component.m_component_constraints[0].m_header = {1, 2, 0};
+    g_ctx.constraint_shim.data = &g_ctx.ragdoll_data;
+    g_ctx.component.m_component_constraints[0].m_contact_constraint = &g_ctx.constraint_shim;
+
+    // Build orthonormal transform_b basis (col0=twist/fwd, col1=plane/left, col2=fwd x left).
+    real_vector3d f{{tb_fwd[0], tb_fwd[1], tb_fwd[2]}};
+    float fn = sqrtf(f.i * f.i + f.j * f.j + f.k * f.k);
+    if (fn > k_real_epsilon) { f.i /= fn; f.j /= fn; f.k /= fn; }
+    real_vector3d l0{{tb_left[0], tb_left[1], tb_left[2]}};
+    real_vector3d u{{f.j * l0.k - f.k * l0.j, f.k * l0.i - f.i * l0.k, f.i * l0.j - f.j * l0.i}};
+    float un = sqrtf(u.i * u.i + u.j * u.j + u.k * u.k);
+    if (un > k_real_epsilon) { u.i /= un; u.j /= un; u.k /= un; }
+    real_vector3d l{{u.j * f.k - u.k * f.j, u.k * f.i - u.i * f.k, u.i * f.j - u.j * f.i}};
+    phys_mat3 tb{};
+    tb.col[0] = f;
+    tb.col[1] = l;
+    tb.col[2] = u;
+    g_ctx.ragdoll_data.m_data_atoms.m_transform_atom.m_transform_b.rot = tb;
+
+    biped_keyframe_ragdoll_motors_to_nodes(0);
+    // m_target_frame_a_in_b = basis^T * Tb.
+    // Relative child-in-parent anchor rotation at target:
+    //   R_rel = (m_target_frame_a_in_b)^T * Tb = Tb^T * basis * Tb.
+    const phys_mat3 &tgt = g_ctx.ragdoll_data.m_data_atoms.m_ragdoll_motors.m_target_frame_a_in_b;
+    phys_mat3 tgt_t{};
+    for (int r = 0; r < 3; ++r) {
+        tgt_t.col[0].n[r] = tgt.col[r].i;
+        tgt_t.col[1].n[r] = tgt.col[r].j;
+        tgt_t.col[2].n[r] = tgt.col[r].k;
+    }
+    phys_mat3 rel{};
+    rel.set_mul(tgt_t, tb);
+    // Store row-major 3x3 for Euler XYZ extraction.
+    for (int r = 0; r < 3; ++r) {
+        out_rel_mat3[r * 3 + 0] = rel.col[0].n[r];
+        out_rel_mat3[r * 3 + 1] = rel.col[1].n[r];
+        out_rel_mat3[r * 3 + 2] = rel.col[2].n[r];
+    }
+}
+
+extern "C" void h3_limb_motor_position_step(float delta_target, float pos_error, float prev_solver_data,
+                                            float proportional_vel, float const_vel, float frame_dt, float max_force,
+                                            float tau, float damping, float *out_target_vel, float *out_max_force,
+                                            float *out_tau, float *out_damping) {
+    phys_position_motor motor{};
+    motor.m_motor_kind = phys_motor::motor_kind_position;
+    motor.m_motor_min_force = -max_force;
+    motor.m_motor_max_force = max_force;
+    motor.m_tau_scale = tau;
+    motor.m_motor_damping = damping;
+    motor.m_proportional_recovery_vel = proportional_vel;
+    motor.m_const_recovery_vel = const_vel;
+    phys_constraint_query_in step{frame_dt, 1.0f / frame_dt, frame_dt};
+    phys_motor_input input{&step, {0.0f, prev_solver_data}, delta_target, pos_error, 1.0f};
+    phys_motor_output output{};
+    phys_compute_motor_data(&motor, &input, &output);
+    if (out_target_vel) *out_target_vel = output.m_target_vel;
+    if (out_max_force) *out_max_force = output.m_max_force;
+    if (out_tau) *out_tau = output.m_query_tau;
+    if (out_damping) *out_damping = output.m_solver_damping;
+}
+
+#undef LM_NONE
+#undef NONE
+#undef _string_id_body
+#undef OBJECT_GET
+#undef TAG_GET
+
+} // namespace limb_motors
+
+#undef H3_LIMB_MOTORS_LOCAL

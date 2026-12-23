@@ -1,0 +1,72 @@
+// The browser represents all chassis shapes as one compound rigid body.
+// Its center of mass is the assembly center, so displacement is identically
+// zero in the component loop in vehicle_update_flipping.
+namespace flip_adapter {
+struct real_bounds { float lower, upper; };
+using real_point3d = mp_adapter::bot_point;
+using real_vector3d = mp_adapter::real_vector3d;
+using namespace mp_adapter;
+constexpr int _vehicle_type_human_boat=2, _vehicle_type_mantis=6, _vehicle_type_guardian=9;
+static int vehicle_get_type(long kind) { return (int)kind; }
+struct c_vehicle_type_component {
+    bool vector_is_upsides_down(long,const real_vector3d*);
+};
+// @source source/motor/vehicle_motor_program.cpp|static __forceinline real_vector3d *vehicle_flip_vector_from_points(|static __forceinline void vehicle_flip_set_flag
+// @source source/motor/vehicle_motor_program.cpp|static __forceinline float vehicle_motor_program_flip_speed(|}
+// @source source/motor/vehicle_motor_program.cpp|static __forceinline real_vector3d *vehicle_motor_program_flip_cross(|bool vehicle_update_flipping(
+// @source source/motor/vehicle_motor_program.cpp|static __forceinline bool vehicle_type_vector_is_upsides_down(|}
+// @source source/motor/vehicle_motor_program.cpp|__forceinline bool c_vehicle_type_component::vector_is_upsides_down(|}
+extern "C" bool h3_vehicle_inverted(int kind,const real_vector3d *up) {
+    c_vehicle_type_component type;
+    return type.vector_is_upsides_down(kind,up);
+}
+extern "C" int h3_vehicle_flip_direction(const real_point3d *owner,const real_point3d *position,
+                                          const real_vector3d *forward) {
+    // motor/vehicle_motor_program.cpp::vehicle_flip_submit.
+    if (fabsf(forward->k)>.70710677f) return 3+(forward->k<vehicle_flip_zero);
+    real_vector3d direction;
+    const real_vector3d up{0,0,1};
+    vehicle_flip_vector_from_points(owner,position,&direction);
+    vehicle_flip_cross_product3d(&up,&direction,&direction);
+    return 1+(vehicle_motor_program_flip_dot(&direction,forward)>vehicle_flip_zero);
+}
+
+extern "C" void h3_vehicle_flip_velocities(int dir,const real_vector3d *f,const real_vector3d *u,
+        float lower,float upper,float dt,bool tank,real_vector3d *linear,real_vector3d *angular) {
+    struct Chassis {
+        struct {int flip_direction;} vehicle;
+        struct {real_vector3d forward,up;} object;
+    } chassis{{dir},{*f,*u}};
+    struct Definition {struct {real_bounds flipping_angular_velocity;} havok_vehicle_physics;} def{{{lower,upper}}};
+    struct Clock {float tick_length;} clock{dt};
+    auto *vehicle=&chassis;
+    auto *definition=&def;
+    auto *game_time_globals=&clock;
+    float up_height=u->k;
+    const real_point3d origin{};
+    const auto *global_origin3d=&origin;
+// @source source/motor/vehicle_motor_program.cpp|float direction =|for (long body_index = 0; body_index < component->m_rigid_bodies.getSize(); body_index++)
+    *angular={axis.i*angular_speed,axis.j*angular_speed,axis.k*angular_speed};
+    if(tank) {
+        float projection=vehicle_motor_program_flip_dot(linear,f);
+        *linear={f->i*projection,f->j*projection,f->k*projection};
+    }
+}
+}
+
+// c_havok_contact_point::update_contact_point_properties. Our API binds
+// contact materials to shapes, so the host swaps between two shared hulls
+// on driver changes. Material friction 0 yields the required combined 0.
+extern "C" bool h3_vehicle_contact_override(unsigned flags,int kind,bool driver,unsigned unit_flags) {
+    struct { unsigned flags; } data{flags};
+    struct {struct {int driver_object_index;unsigned unit_flags;} unit;} actor{{driver?0:-1,unit_flags}};
+    auto *definition=&data;
+    auto *vehicle=&actor;
+    bool override_friction=false;
+    float friction;
+    int object_index=0;
+    auto vehicle_get_type=[kind](int){return kind;};
+// @source source/physics/havok_component.cpp|if ((bool)(definition->flags & 1))|block
+    if(kind==6) return false;
+    return override_friction && friction==0.f;
+}

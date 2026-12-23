@@ -1,0 +1,951 @@
+// Direct source port of Halo 3 vehicle seat exit & turret detach decisions,
+// motor task priority/interruption, animation state selection (1190 vs 85),
+// completion timing, inventory transfer, detachment damage, and in-seat prompt:
+//   source/game/players.cpp::players_submit_seat_flag, player_submit_actions (exit & detach blocks)
+//   source/motor/action_system.cpp::g_action_usage_definitions
+//   source/motor/mover.cpp::mover_is_in_entering_state
+//   source/motor/motor_animation.cpp::motor_animation_base_channel_time,
+//     motor_animation_action_allow_interruption, motor_task_allow,
+//     motor_animation_try_and_exit_seat
+//   source/motor/actions.cpp::unit_action_vehicle_exit_and_detach_submit,
+//     unit_action_vehicle_exit_submit
+//   source/motor/motor_tasks_common.cpp::motor_tasks_common_motor_task_exit_seat,
+//     unit_exit_submit, unit_exit_finished
+//   source/animations/animation_definitions.cpp::c_model_animation::get_playback_ratio_from_frame_position
+//   source/units/units.cpp::unit_perform_detach_and_damage,
+//     units_inventory_get_free_index, unit_weapon_next_index,
+//     unit_add_weapon_to_inventory (silent addition branch)
+//   source/interface/chud/chud_messaging.cpp::chud_post_action_response (in-seat prompt block)
+
+static void object_set_hidden(long object_index, bool hidden);
+
+namespace seat_detach {
+
+#pragma push_macro("NULL")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("FLAG_TEST")
+#pragma push_macro("OBJECT_GET")
+#pragma push_macro("_rotl")
+#undef NULL
+#undef MIN
+#undef MAX
+#undef FLAG
+#undef TEST_BIT
+#undef FLAG_TEST
+#undef OBJECT_GET
+#undef _rotl
+
+#define NULL nullptr
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define FLAG(bit) (1u << (bit))
+#define TEST_BIT(field, bit) (((field) & FLAG(bit)) != 0)
+#define FLAG_TEST(field, bit) (((field) & FLAG(bit)) != 0)
+#define OBJECT_GET(idx, type, mask) ((type *)object_get(idx))
+
+static inline unsigned long rotl32(unsigned long v, int shift) {
+    unsigned int u = (unsigned int)v;
+    int s = shift & 31;
+    return (unsigned long)((u << s) | (u >> ((32 - s) & 31)));
+}
+#define _rotl(v, s) rotl32((unsigned long)(v), (s))
+
+using ptrdiff_t = __PTRDIFF_TYPE__;
+
+static constexpr long NONE = -1;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr long _object_type_biped = 0;
+static constexpr long _object_type_vehicle = 1;
+static constexpr unsigned long _object_mask_unit = 0x3;
+
+enum e_action : int {
+    _action_none = -1,
+    _action_vehicle_exit = 13,
+    _action_vehicle_exit_and_detach = 14,
+    _action_vehicle_ejection = 15,
+    _action_vehicle_board = 16,
+    _action_vehicle_enter = 17,
+    _action_vehicle_exit_immediate = 20,
+    _action_primary_weapon_switch = 54,
+    k_action_count = 84,
+};
+
+enum e_motor_task {
+    _motor_task_none = -1,
+    _motor_task_exit = 32,
+};
+
+enum e_motor_resource {
+    _motor_resource_base = 0,
+};
+
+enum e_motor_result {
+    _motor_result_failed = 0,
+    _motor_result_pending = 1,
+    _motor_result_success = 2,
+};
+
+enum e_motor_program {
+    _motor_program_none = -1,
+    _motor_program_ground = 0,
+    _motor_program_airborne = 1,
+};
+
+enum e_weapon_addition_method : int {
+    _weapon_addition_method_normal = 0,
+    _weapon_addition_method_silent = 1,
+};
+
+enum e_action_interruption_context {
+    _action_interruption_primary_event_bit = 0,
+    _action_interruption_keyframe_event_bit = 1,
+};
+
+struct s_action_usage {
+    const char *name;
+    long priority;
+    unsigned long flags;
+};
+
+// @source source/motor/action_system.cpp|s_action_usage g_action_usage_definitions[k_action_count] = {|;
+
+static long g_unit_entering_state_names[5] = {84, 660, 661, 662, 663};
+
+struct c_action_interruption_flags {
+    unsigned short bits = 0;
+    void clear() { bits = 0; }
+    bool test(int bit) const { return ((bits >> bit) & 1u) != 0; }
+    void set(int bit, bool v) {
+        if (v) bits |= (unsigned short)(1u << bit);
+        else bits &= (unsigned short)~(1u << bit);
+    }
+};
+
+struct c_motor_task {
+    e_motor_task task_type = _motor_task_none;
+    e_action action = _action_none;
+    short resource_mask = 0;
+    bool is_valid = false;
+    bool valid() const { return is_valid; }
+    bool conflicts(short mask) const { return (resource_mask & mask) != 0; }
+};
+
+struct s_motor_task_block {
+    c_motor_task tasks[4];
+};
+
+struct c_motor_request {
+    e_action action = _action_none;
+    e_motor_task m_task = _motor_task_none;
+    bool m_valid = false;
+    bool m_force = false;
+    union {
+        struct {
+            unsigned char a;
+            unsigned char b;
+            unsigned char c;
+            unsigned char d;
+        } bytes;
+        struct {
+            bool exit_to_default;
+            bool immediate;
+            bool animate;
+            bool seat_exit_flag_1;
+        } m_exit;
+    };
+    bool force() const { return m_force; }
+};
+
+struct action_request {
+    int action = 0;
+    int type = 0;
+    struct {
+        unsigned char a;
+        unsigned char b;
+        unsigned char c;
+        unsigned char d;
+    } bytes{};
+    bool immediate = false;
+    bool force = false;
+};
+
+struct c_motor_program_state {
+    e_motor_program program = _motor_program_none;
+    void set_program(long, e_motor_program p);
+};
+
+struct c_animation_channel {
+    bool m_enabled = false;
+    long m_graph_index = NONE;
+    struct {
+        long m_animation_index = NONE;
+    } m_animation_id;
+    float m_frame_position = 0.0f;
+    float m_authored_duration = 0.0f;
+    long m_state_name = NONE;
+    long get_state_name() const { return m_state_name; }
+};
+
+struct c_channel_base : c_animation_channel {
+    float get_authored_duration() const { return m_authored_duration; }
+};
+
+using c_animation_manager = c_animation_channel;
+
+struct c_model_animation {
+    int frame_count = 0;
+    float get_playback_ratio_from_frame_position(float frame) const;
+};
+
+// @source source/animations/animation_definitions.cpp|float c_model_animation::get_playback_ratio_from_frame_position(float frame) const|}
+
+struct unit_seat {
+    unsigned long flags = 0;
+    long label = 0;
+    long boarding_grenade_marker = 0;
+    long boarding_grenade_string = 0;
+    long boarding_melee_string = 0;
+    long detach_weapon_string = 0;
+    short index = -1;
+};
+
+struct unit_seat_block {
+    unit_seat *address = nullptr;
+    unit_seat &operator[](long s) { return address[s]; }
+};
+
+struct s_tag_ref {
+    long index = NONE;
+};
+
+struct unit_definition {
+    unit_seat_block seats;
+    s_tag_ref detachment_damage;
+    s_tag_ref detached_weapon;
+};
+
+struct s_block_ref {
+    long offset = 0;
+};
+
+struct unit_datum {
+    struct {
+        long parent_object_index = NONE;
+        long first_child_object_index = NONE;
+        long definition_index = NONE;
+        long object_type = _object_type_biped;
+        s_block_ref animation;
+    } object;
+    struct {
+        long actor_index = NONE;
+        long player_index = NONE;
+        short parent_seat_index = -1;
+        unsigned long unit_flags = 0;
+        bool seat_exit_queued = false;
+        s_block_ref motor_program;
+        s_block_ref action;
+        long weapon_object_indices[4] = {NONE, NONE, NONE, NONE};
+        long weapon_ages[4] = {0, 0, 0, 0};
+        signed char current_weapon_index = -1;
+        signed char desired_weapon_index = -1;
+        signed char desired_weapon_indices[2] = {-1, -1};
+    } unit;
+};
+
+using mover_datum = unit_datum;
+
+struct s_object_header {
+    unit_datum *datum = nullptr;
+    long object_type = _object_type_biped;
+};
+
+struct unit_passenger_iterator {
+    long unit_index = NONE;
+    long passenger_index = NONE;
+    long seat_index = NONE;
+    long next_object_index = NONE;
+};
+
+struct player_datum {
+    long unit_index = NONE;
+};
+
+struct player_action {
+    unsigned long flags = 0;
+    unsigned short action_flags = 0;
+};
+
+struct s_game_globals {
+    struct {
+        long game_simulation = 0;
+    } options;
+};
+
+struct s_damage_owner {
+    long unit_index = NONE;
+};
+
+struct s_damage_data {
+    long definition_index = NONE;
+    s_damage_owner owner;
+};
+
+struct object_placement_data {
+    long definition_index = NONE;
+    long owner_index = NONE;
+    long variant = 0;
+};
+
+struct s_chud_action_scratch {
+    long markers[1] = {0};
+};
+
+// Public FFI ABI structs shared with crates/h3-sim/src/seat_detach.rs and WASM.
+struct SubmitInput {
+    unsigned long action_flags_u32;   // player_action::flags (bit 5 = melee/use detach)
+    unsigned short button_flags_u16;  // player_action::action_flags (bits 1/2 = exit)
+    unsigned short _pad0;
+    unsigned long seat_flags;         // active seat flags (bit 11=boarding, bit 22=detach, bit 24=ground)
+    unsigned long vehicle_unit_flags; // parent vehicle unit_flags
+    int has_parent_seat;              // 1 if attached to a vehicle seat, 0 otherwise
+    int active_task_action;           // e_action currently on base motor resource (-1 if idle)
+    int current_state_id;             // animation state id (84/660..663 entering, 12 idle, 85 exit, 1190 detach)
+    float channel_frame_position;     // base channel frame position at 30 Hz (used by base_channel_time)
+    int has_exit_clip;                // 1 if target state (85 or 1190) exists in graph
+    int has_boarding_occupant;        // 1 if another unit occupies a boarding seat linked to this seat
+    int is_predicted;                 // 1 if game_simulation == 4 (client predicted), 0 authoritative
+    int force;                        // 1 to force submit past motor_task_allow
+};
+
+struct SubmitOutput {
+    int submitted;                    // 1 if an exit action was submitted & accepted
+    int action;                       // 13 (_action_vehicle_exit), 14 (_action_vehicle_exit_and_detach), or -1
+    int animation_state;              // 85 (exit), 1190 (exit_and_detach), or -1
+    unsigned char exit_to_default;    // seat_flags bit 0 (1 = ground motor program)
+    unsigned char detach;             // seat_flags bit 1 (1 = perform detach & damage on completion)
+    unsigned char blocked_by_entering_gate;
+    unsigned char blocked_by_boarder;
+    unsigned char blocked_by_priority;
+    unsigned char recorded_exit;
+    unsigned char unhid_unit;
+    unsigned char suppressed_action;
+    unsigned char predicted_request;
+    unsigned char predicted_detach;
+    unsigned char _pad[2];
+};
+
+struct StepInput {
+    int frame;                        // current integer frame (0..frame_count-1)
+    int frame_count;                  // total frames in clip (14 for exit_and_detach, 20 for exit)
+    unsigned char exit_to_default;    // seat_flags bit 0 from SubmitOutput
+    unsigned char detach;             // seat_flags bit 1 from SubmitOutput
+    unsigned char _pad0[2];
+    int detached_weapon_def;          // parent unit_definition::detached_weapon.index (-1 if none)
+    int detachment_damage_def;        // parent unit_definition::detachment_damage.index (-1 if none)
+    int inventory_weapons[4];         // existing weapon object ids (-1 if slot empty)
+    int inventory_ages[4];            // weapon_ages[4] (larger = more recently used)
+    unsigned char inventory_support[4]; // 1 if weapon in slot i is support / must-be-readied
+    int current_weapon_slot;          // unit.current_weapon_index (-1 if none)
+    int desired_weapon_slot;          // unit.desired_weapon_index (-1 if none)
+};
+
+struct StepOutput {
+    float playback_ratio;
+    unsigned char finished;
+    unsigned char exit_seat_called;
+    unsigned char exit_reset_velocity;
+    unsigned char detached_weapon_spawned;
+    unsigned char immediate_equip;
+    unsigned char stowed_instead;
+    unsigned char detachment_damage_applied;
+    unsigned char _pad0;
+    int exit_fast;
+    int exit_immediate_weapon_ready;
+    int motor_program;                // 0 = _motor_program_ground, 1 = _motor_program_airborne, -1 = none
+    int detached_weapon_def;
+    int inventory_slot_added;         // 0..3 or -1
+    int equipped_slot;                // unit.desired_weapon_indices[0] after unit_weapon_next_index
+    int detachment_damage_def;
+    int damage_target_vehicle;        // 1 if vehicle object_index (1) damaged, -1 otherwise
+};
+
+struct PromptInput {
+    int has_parent_seat;
+    unsigned long seat_flags;
+    int grenade_count;
+    int has_grenade_marker;
+    int boarding_grenade_marker;
+    int boarding_grenade_string;
+    int boarding_melee_string;
+    int detach_weapon_string;
+};
+
+struct PromptOutput {
+    int posted;
+    int string_id;
+    int can_respond;
+};
+
+static_assert(sizeof(SubmitInput) == 48);
+static_assert(sizeof(SubmitOutput) == 24);
+static_assert(sizeof(StepInput) == 64);
+static_assert(sizeof(StepOutput) == 44);
+static_assert(sizeof(PromptInput) == 32);
+static_assert(sizeof(PromptOutput) == 12);
+
+struct UnitSlot {
+    unit_datum datum{};
+    c_animation_channel anim{};
+    c_motor_program_state motor{};
+    unsigned long seat_exit_flags = 0;
+};
+
+struct Context {
+    // Object slots: 0 = actor unit, 1 = parent vehicle, 2 = optional boarder
+    UnitSlot slots[3]{};
+    s_object_header headers[3]{};
+    unit_seat seats[2]{}; // seat 0 = rider's seat, seat 1 = optional linked boarding seat
+    unit_definition vehicle_def{};
+    s_motor_task_block task_block{};
+    s_game_globals globals{};
+    player_datum player{};
+
+    // Extra weapon metadata for slots 0..3 + spawned detached weapon (object index 100)
+    unsigned char weapon_is_support[104]{};
+    int weapon_def_by_obj[104]{};
+    int next_spawned_obj = 100;
+
+    // Captured side-effects during submit/step/prompt
+    const SubmitInput *submit_in = nullptr;
+    SubmitOutput *submit_out = nullptr;
+    const StepInput *step_in = nullptr;
+    StepOutput *step_out = nullptr;
+    const PromptInput *prompt_in = nullptr;
+    PromptOutput *prompt_out = nullptr;
+
+    bool has_boarder = false;
+    bool exited_immediately = false;
+    bool task_created = false;
+    int started_state = NONE;
+    int last_submitted_action = NONE;
+};
+
+#ifdef __wasm__
+static Context *g_ctx = nullptr;
+#else
+static thread_local Context *g_ctx = nullptr;
+#endif
+
+static inline s_object_header *object_header_get(long index) { return &g_ctx->headers[index]; }
+static inline void *object_get(long index) { return g_ctx->headers[index].datum; }
+static inline unit_datum *unit_get(long index) { return g_ctx->headers[index].datum; }
+static inline unit_datum *actions_exit_unit_get(long index) { return g_ctx->headers[index].datum; }
+static inline void *tag_get(long, long) { return &g_ctx->vehicle_def; }
+
+static inline void *object_header_block_get(void *obj, const s_block_ref *ref) {
+    return (char *)obj + ref->offset;
+}
+
+static inline c_animation_channel *motor_animation_manager_get(unit_datum *u) {
+    return (c_animation_channel *)((char *)u + u->object.animation.offset);
+}
+
+static inline bool motor_animation_channel_view_valid(const c_animation_channel *channel) {
+    return channel->m_enabled && channel->m_graph_index != NONE &&
+           channel->m_animation_id.m_animation_index >= 0;
+}
+
+static inline s_motor_task_block *motor_animation_tasks_get(unit_datum *) {
+    return &g_ctx->task_block;
+}
+
+static inline void motor_interrupability(long, bool *current_empty, bool *weapons_valid) {
+    *current_empty = false;
+    *weapons_valid = true;
+}
+
+static inline bool motor_animation_task_busy(long, c_motor_task *task, e_motor_resource, bool, bool) {
+    return task->valid();
+}
+
+static inline void motor_animation_get_interruption_context(long, e_motor_resource, e_action,
+                                                            c_action_interruption_flags *context) {
+    context->clear();
+}
+
+static inline void actor_attach_to_vehicle(long, long, bool) {}
+static inline void motor_tasks_common_actor_handle_seat_exit_start(long) {}
+static inline void motor_tasks_common_ai_player_handle_seat_exit_start(long) {}
+static inline void motor_task_interrupt(long, long, long) {}
+static inline void simulation_action_unit_exit_vehicle(long) {}
+static inline void unit_seat_try_opening(long, short, bool, bool, bool) {}
+static inline void player_suppress_action(long, long) {
+    if (g_ctx->submit_out) g_ctx->submit_out->suppressed_action = 1;
+}
+
+static inline void game_engine_record_vehicle_exit(long, long) {
+    if (g_ctx->submit_out) g_ctx->submit_out->recorded_exit = 1;
+}
+
+static inline void simulation_request_unit_exit_vehicle(long, bool detach) {
+    if (g_ctx->submit_out) {
+        g_ctx->submit_out->predicted_request = 1;
+        g_ctx->submit_out->predicted_detach = detach ? 1 : 0;
+    }
+}
+
+static inline void actions_exit_passenger_iterator_new(long vehicle_index, unit_passenger_iterator *it) {
+    it->unit_index = vehicle_index;
+    it->passenger_index = NONE;
+    it->seat_index = NONE;
+    it->next_object_index = g_ctx->has_boarder ? 2 : NONE;
+}
+
+static inline unit_datum *unit_passenger_iterator_next(unit_passenger_iterator *it) {
+    if (it->next_object_index == NONE) return nullptr;
+    it->passenger_index = it->next_object_index;
+    it->next_object_index = NONE;
+    it->seat_index = 1; // linked boarding seat
+    return &g_ctx->slots[it->passenger_index].datum;
+}
+
+static inline c_motor_task *motor_task_new(long, e_motor_resource resource, long, long mask,
+                                           e_motor_task type, e_action action) {
+    c_motor_task &t = g_ctx->task_block.tasks[resource];
+    t.task_type = type;
+    t.action = action;
+    t.resource_mask = (short)mask;
+    t.is_valid = true;
+    g_ctx->task_created = true;
+    return &t;
+}
+
+static inline bool motor_animation_set_mode_weapons_and_state(long, long, long, long, long state,
+                                                              float, long, long, bool) {
+    if (g_ctx->submit_in && !g_ctx->submit_in->has_exit_clip) return false;
+    g_ctx->started_state = (int)state;
+    g_ctx->slots[0].anim.m_state_name = state;
+    return true;
+}
+
+static inline void motor_animation_exit_seat_reset_velocity(long, long fast, long, bool reset_vel,
+                                                            long immediate_weapon_ready, long *program_out) {
+    if (program_out) *program_out = -1;
+    if (g_ctx->step_out) {
+        g_ctx->step_out->exit_seat_called = 1;
+        g_ctx->step_out->exit_fast = (int)fast;
+        g_ctx->step_out->exit_reset_velocity = reset_vel ? 1 : 0;
+        g_ctx->step_out->exit_immediate_weapon_ready = (int)immediate_weapon_ready;
+    }
+    g_ctx->exited_immediately = true;
+}
+
+inline void c_motor_program_state::set_program(long, e_motor_program p) {
+    program = p;
+    if (g_ctx->step_out) g_ctx->step_out->motor_program = (int)p;
+}
+
+static inline void *memset(void *p, int v, __SIZE_TYPE__ n) { return __builtin_memset(p, v, n); }
+
+static inline void units_action_request_new(action_request *r, int type) {
+    r->type = type;
+    r->action = type;
+}
+
+static inline bool unit_can_use_weapon_in_seat(long, long, long) { return true; }
+static inline bool units_weapon_must_be_readied(long weapon_index) {
+    return weapon_index >= 0 && weapon_index < 104 && g_ctx->weapon_is_support[weapon_index] != 0;
+}
+static inline bool weapon_is_support_weapon(long weapon_index) {
+    return weapon_index >= 0 && weapon_index < 104 && g_ctx->weapon_is_support[weapon_index] != 0;
+}
+
+static inline void item_show_inventory_unattached(long, long) {}
+static inline void weapon_stow(long, long) {
+    if (g_ctx->step_out) g_ctx->step_out->stowed_instead = 1;
+}
+
+static inline void object_placement_data_new(object_placement_data *p, long def_index, long owner, long variant) {
+    p->definition_index = def_index;
+    p->owner_index = owner;
+    p->variant = variant;
+}
+
+static inline long object_new(const object_placement_data *p) {
+    long obj = g_ctx->next_spawned_obj++;
+    if (obj >= 0 && obj < 104) {
+        g_ctx->weapon_def_by_obj[obj] = (int)p->definition_index;
+        // Detached turret weapons in Halo 3 (machinegun_turret, plasma_cannon, missile_pod)
+        // all carry the support-weapon flag (weapon_definitions flag bit 3).
+        g_ctx->weapon_is_support[obj] = 1;
+    }
+    if (g_ctx->step_out) {
+        g_ctx->step_out->detached_weapon_spawned = 1;
+        g_ctx->step_out->detached_weapon_def = (int)p->definition_index;
+    }
+    return obj;
+}
+
+static inline void damage_data_new(s_damage_data *d, long def_index) {
+    d->definition_index = def_index;
+    d->owner.unit_index = NONE;
+}
+
+static inline void damage_compute_damage_owner_from_object_index(long unit_index, s_damage_owner *owner) {
+    owner->unit_index = unit_index;
+}
+
+static inline void object_cause_damage_simple(s_damage_data *d, long object_index) {
+    if (g_ctx->step_out) {
+        g_ctx->step_out->detachment_damage_applied = 1;
+        g_ctx->step_out->detachment_damage_def = (int)d->definition_index;
+        g_ctx->step_out->damage_target_vehicle = (int)object_index;
+    }
+}
+
+// Forward declarations for mutually called imported routines.
+static bool action_submit(long unit_index, const action_request *request);
+static bool action_submit_event(long unit_index, long type);
+static e_motor_result motor_system_submit(long object_index, const c_motor_request *request);
+static bool unit_add_weapon_to_inventory(long unit_index, long object_index, e_weapon_addition_method method);
+
+// ---- Imported verbatim Halo 3 routines ----
+
+// @source source/motor/mover.cpp|bool mover_is_in_entering_state(long object_index)|}
+// @source source/motor/motor_animation.cpp|float motor_animation_base_channel_time(long object_index, float *authored_duration)|}
+// @source source/motor/motor_animation.cpp|static __forceinline bool motor_animation_action_allow_interruption(e_action action, e_action task_action,|}
+// @source source/motor/motor_animation.cpp|bool motor_task_allow(long object_index, e_action action, short resource_mask)|}
+// @source source/motor/motor_animation.cpp|extern "C" bool motor_animation_try_and_exit_seat(long unit_index, long state, bool *exited)|}
+// @source source/motor/motor_tasks_common.cpp|static __forceinline c_motor_task *motor_tasks_common_motor_task_exit_seat(long unit_index, e_motor_task type,|}
+// @source source/motor/motor_tasks_common.cpp|e_motor_result unit_exit_submit(long object_index, const c_motor_request *request)|}
+// @source source/units/units.cpp|static __forceinline short units_inventory_get_free_index(long unit_index)|}
+// @source source/units/units.cpp|short unit_weapon_next_index(long unit_index, long seat_label, short current_index, short direction)|}
+// @source source/units/units.cpp|void unit_perform_detach_and_damage(long unit_index, long object_index)|}
+// @source source/motor/motor_tasks_common.cpp|bool unit_exit_finished(long object_index, c_motor_task *motor_task)|}
+// @source source/motor/actions.cpp|bool unit_action_vehicle_exit_and_detach_submit(long unit_index, const action_request *request)|}
+// @source source/motor/actions.cpp|bool unit_action_vehicle_exit_submit(long unit_index, const action_request *request)|}
+// @source source/game/players.cpp|static __forceinline bool players_submit_seat_flag(long vehicle_index, short seat_index, long bit)|}
+
+// Bridges inside namespace seat_detach connecting the imported action/motor/inventory routines.
+static bool unit_add_weapon_to_inventory(long unit_index, long object_index, e_weapon_addition_method addition_method) {
+    unit_datum *unit = unit_get(unit_index);
+    short inventory_index = units_inventory_get_free_index(unit_index);
+    if (inventory_index == NONE) return false;
+    // source/units/units.cpp::unit_inventory_set_weapon_index zeroes the slot age.
+    unit->unit.weapon_object_indices[inventory_index] = object_index;
+    unit->unit.weapon_ages[inventory_index] = 0;
+    if (g_ctx->step_out) g_ctx->step_out->inventory_slot_added = (int)inventory_index;
+    action_request primary_request;
+// @source source/units/units.cpp|switch (addition_method)|            case 2:
+    default:
+        break;
+    }
+    if (g_ctx->step_out) g_ctx->step_out->equipped_slot = (int)unit->unit.desired_weapon_indices[0];
+    return true;
+}
+
+static e_motor_result motor_system_submit(long object_index, const c_motor_request *request) {
+    if (request->m_task == _motor_task_exit) {
+        c_motor_request copy = *request;
+        if (g_ctx->submit_in && g_ctx->submit_in->force) copy.m_force = true;
+        return unit_exit_submit(object_index, &copy);
+    }
+    return _motor_result_failed;
+}
+
+static bool action_submit(long unit_index, const action_request *request) {
+    if (request->type == _action_primary_weapon_switch) {
+        if (g_ctx->step_out) {
+            g_ctx->step_out->immediate_equip = request->immediate ? 1 : 0;
+        }
+        return true;
+    }
+    if (request->type == _action_vehicle_exit || request->type == _action_vehicle_exit_immediate) {
+        g_ctx->last_submitted_action = request->type;
+        return unit_action_vehicle_exit_submit(unit_index, request);
+    }
+    if (request->type == _action_vehicle_exit_and_detach) {
+        g_ctx->last_submitted_action = request->type;
+        return unit_action_vehicle_exit_and_detach_submit(unit_index, request);
+    }
+    return false;
+}
+
+static bool action_submit_event(long unit_index, long type) {
+    action_request req{};
+    req.type = (int)type;
+    req.action = (int)type;
+    return action_submit(unit_index, &req);
+}
+
+// Re-route global ::object_set_hidden called by motor_animation_try_and_exit_seat.
+static void handle_object_set_hidden(long, bool hidden) {
+    if (!hidden && g_ctx && g_ctx->submit_out) g_ctx->submit_out->unhid_unit = 1;
+}
+
+// ---- Entrypoint 1: players.cpp exit & detach input decision -> motor_task_exit_seat ----
+extern "C" void h3_seat_detach_submit(const SubmitInput *in, SubmitOutput *out) {
+    if (!in || !out) return;
+    __builtin_memset(out, 0, sizeof(*out));
+    out->action = -1;
+    out->animation_state = -1;
+
+    Context ctx{};
+    ctx.submit_in = in;
+    ctx.submit_out = out;
+    ctx.globals.options.game_simulation = in->is_predicted ? 4 : 0;
+    ctx.has_boarder = in->has_boarding_occupant != 0;
+
+    // Actor unit at 0, parent vehicle at 1, optional boarder at 2.
+    const long off_anim = (long)__builtin_offsetof(UnitSlot, anim);
+    const long off_motor = (long)__builtin_offsetof(UnitSlot, motor);
+    const long off_action = (long)__builtin_offsetof(UnitSlot, seat_exit_flags);
+
+    ctx.slots[0].datum.object.object_type = _object_type_biped;
+    ctx.slots[0].datum.object.parent_object_index = in->has_parent_seat ? 1 : NONE;
+    ctx.slots[0].datum.object.animation.offset = off_anim;
+    ctx.slots[0].datum.unit.parent_seat_index = in->has_parent_seat ? 0 : -1;
+    ctx.slots[0].datum.unit.player_index = 0;
+    ctx.slots[0].datum.unit.actor_index = NONE;
+    ctx.slots[0].datum.unit.motor_program.offset = off_motor;
+    ctx.slots[0].datum.unit.action.offset = off_action;
+    ctx.headers[0] = {&ctx.slots[0].datum, _object_type_biped};
+
+    ctx.slots[1].datum.object.object_type = _object_type_vehicle;
+    ctx.slots[1].datum.object.definition_index = 0;
+    ctx.slots[1].datum.unit.unit_flags = in->vehicle_unit_flags;
+    ctx.headers[1] = {&ctx.slots[1].datum, _object_type_vehicle};
+
+    ctx.slots[2].datum.object.object_type = _object_type_biped;
+    ctx.slots[2].datum.object.parent_object_index = 1;
+    ctx.slots[2].datum.unit.parent_seat_index = 1;
+    ctx.headers[2] = {&ctx.slots[2].datum, _object_type_biped};
+
+    ctx.seats[0].flags = in->seat_flags;
+    ctx.seats[0].index = -1;
+    ctx.seats[1].flags = (1u << 11); // boarding seat linked to seat 0
+    ctx.seats[1].index = 0;
+    ctx.vehicle_def.seats.address = ctx.seats;
+
+    ctx.slots[0].anim.m_enabled = true;
+    ctx.slots[0].anim.m_graph_index = 0;
+    ctx.slots[0].anim.m_animation_id.m_animation_index = 0;
+    ctx.slots[0].anim.m_frame_position = in->channel_frame_position;
+    ctx.slots[0].anim.m_state_name = in->current_state_id;
+
+    if (in->active_task_action >= 0 && in->active_task_action < k_action_count) {
+        ctx.task_block.tasks[0].is_valid = true;
+        ctx.task_block.tasks[0].action = (e_action)in->active_task_action;
+        ctx.task_block.tasks[0].resource_mask = 15;
+    }
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    long player_index = 0;
+    long unit_index = 0;
+    unit_datum *unit = &ctx.slots[0].datum;
+    s_game_globals *game_globals = &ctx.globals;
+    player_action act{};
+    act.flags = in->action_flags_u32;
+    act.action_flags = in->button_flags_u16;
+    player_action *action = &act;
+
+    // 1) Normal exit decision block from source/game/players.cpp::player_submit_actions (lines 5023-5064).
+    if (unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE) {
+        const bool wanted_exit = TEST_BIT(action->action_flags, 2) || TEST_BIT(action->action_flags, 1);
+        const bool entering_blocked =
+            wanted_exit && mover_is_in_entering_state(unit_index) && motor_animation_base_channel_time(unit_index, NULL) < 1.0f;
+        if (entering_blocked) out->blocked_by_entering_gate = 1;
+    }
+// @source source/game/players.cpp|if (unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE)|block
+
+    // 2) Exit-and-detach decision block from source/game/players.cpp::player_submit_actions (lines 5163-5175).
+    if (!ctx.task_created) {
+        // Notice players.cpp runs the melee/detach block after the exit block in player_submit_actions.
+        // Guard against firing detach on the same tick that normal exit already succeeded.
+// @source source/game/players.cpp|if (TEST_BIT(action->flags, 5) && unit->object.parent_object_index != NONE &&|block
+    }
+
+    // Diagnostics for why a requested action did not create a motor task.
+    if (!ctx.task_created && ctx.last_submitted_action != NONE) {
+        if (ctx.last_submitted_action == _action_vehicle_exit && in->has_boarding_occupant) {
+            out->blocked_by_boarder = 1;
+        } else if (!in->force && !motor_task_allow(unit_index, (e_action)ctx.last_submitted_action, 15)) {
+            out->blocked_by_priority = 1;
+        }
+    }
+
+    if (ctx.task_created) {
+        out->submitted = 1;
+        out->action = ctx.last_submitted_action;
+        out->animation_state = ctx.started_state;
+        out->exit_to_default = (unsigned char)(ctx.slots[0].seat_exit_flags & 1u);
+        out->detach = (unsigned char)((ctx.slots[0].seat_exit_flags >> 1) & 1u);
+    }
+
+    g_ctx = prev;
+}
+
+// ---- Entrypoint 2: animation completion ratio + unit_exit_finished + unit_perform_detach_and_damage ----
+extern "C" void h3_seat_detach_step(const StepInput *in, StepOutput *out) {
+    if (!in || !out) return;
+    __builtin_memset(out, 0, sizeof(*out));
+    out->motor_program = -1;
+    out->detached_weapon_def = -1;
+    out->inventory_slot_added = -1;
+    out->equipped_slot = -1;
+    out->detachment_damage_def = -1;
+    out->damage_target_vehicle = -1;
+
+    c_model_animation anim{in->frame_count};
+    const float ratio = anim.get_playback_ratio_from_frame_position((float)in->frame);
+    out->playback_ratio = ratio;
+    if (ratio < 1.0f) return;
+
+    out->finished = 1;
+
+    Context ctx{};
+    ctx.step_in = in;
+    ctx.step_out = out;
+    const long off_anim = (long)__builtin_offsetof(UnitSlot, anim);
+    const long off_motor = (long)__builtin_offsetof(UnitSlot, motor);
+    const long off_action = (long)__builtin_offsetof(UnitSlot, seat_exit_flags);
+    ctx.slots[0].seat_exit_flags = ((unsigned long)(in->exit_to_default != 0)) |
+                                   (((unsigned long)(in->detach != 0)) << 1);
+
+    ctx.slots[0].datum.object.object_type = _object_type_biped;
+    ctx.slots[0].datum.object.parent_object_index = 1;
+    ctx.slots[0].datum.object.animation.offset = off_anim;
+    ctx.slots[0].datum.unit.parent_seat_index = 0;
+    ctx.slots[0].datum.unit.player_index = 0;
+    ctx.slots[0].datum.unit.motor_program.offset = off_motor;
+    ctx.slots[0].datum.unit.action.offset = off_action;
+    ctx.slots[0].datum.unit.current_weapon_index = (signed char)in->current_weapon_slot;
+    ctx.slots[0].datum.unit.desired_weapon_index = (signed char)in->desired_weapon_slot;
+    for (int i = 0; i < 4; i++) {
+        ctx.slots[0].datum.unit.weapon_object_indices[i] = in->inventory_weapons[i];
+        ctx.slots[0].datum.unit.weapon_ages[i] = in->inventory_ages[i];
+        int obj = in->inventory_weapons[i];
+        if (obj >= 0 && obj < 100) {
+            ctx.weapon_is_support[obj] = in->inventory_support[i];
+        }
+    }
+    ctx.headers[0] = {&ctx.slots[0].datum, _object_type_biped};
+
+    ctx.slots[1].datum.object.object_type = _object_type_vehicle;
+    ctx.slots[1].datum.object.definition_index = 0;
+    ctx.headers[1] = {&ctx.slots[1].datum, _object_type_vehicle};
+
+    ctx.vehicle_def.seats.address = ctx.seats;
+    ctx.vehicle_def.detached_weapon.index = in->detached_weapon_def;
+    ctx.vehicle_def.detachment_damage.index = in->detachment_damage_def;
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    c_motor_task task{};
+    unit_exit_finished(0, &task);
+
+    g_ctx = prev;
+}
+
+// ---- Entrypoint 3: chud_messaging.cpp in-seat prompt priority ----
+template <typename T>
+static inline T *chud_post_definition(long) {
+    return &g_ctx->vehicle_def;
+}
+static inline bool chud_seat_test(const unit_seat *seat, long bit) {
+    return ((seat->flags >> bit) & 1u) != 0;
+}
+static inline long chud_unit_get_current_grenade_type(long) { return 0; }
+static inline long chud_unit_get_grenade_count(long, long) {
+    return g_ctx->prompt_in ? g_ctx->prompt_in->grenade_count : 0;
+}
+static inline long internal_object_get_markers_by_string_id(long, long, long *, short, bool) {
+    return (g_ctx->prompt_in && g_ctx->prompt_in->has_grenade_marker) ? 1 : 0;
+}
+static inline void chud_messaging_set_text_from_string(long, long string_id, long, long) {
+    if (g_ctx->prompt_out) {
+        g_ctx->prompt_out->posted = 1;
+        g_ctx->prompt_out->string_id = (int)string_id;
+    }
+}
+
+extern "C" void h3_seat_detach_prompt(const PromptInput *in, PromptOutput *out) {
+    if (!in || !out) return;
+    __builtin_memset(out, 0, sizeof(*out));
+
+    Context ctx{};
+    ctx.prompt_in = in;
+    ctx.prompt_out = out;
+
+    ctx.slots[0].datum.object.parent_object_index = in->has_parent_seat ? 1 : -1;
+    ctx.slots[0].datum.unit.parent_seat_index = in->has_parent_seat ? 0 : -1;
+    ctx.headers[0] = {&ctx.slots[0].datum, _object_type_biped};
+    ctx.player.unit_index = 0;
+
+    ctx.seats[0].flags = in->seat_flags;
+    ctx.seats[0].boarding_grenade_marker = in->boarding_grenade_marker;
+    ctx.seats[0].boarding_grenade_string = in->boarding_grenade_string;
+    ctx.seats[0].boarding_melee_string = in->boarding_melee_string;
+    ctx.seats[0].detach_weapon_string = in->detach_weapon_string;
+    ctx.vehicle_def.seats.address = ctx.seats;
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    long user_index = 0;
+    player_datum *player = &ctx.player;
+    unit_datum *unit = &ctx.slots[0].datum;
+    s_chud_action_scratch scratch{};
+    bool can_respond = true;
+    bool primary_posted = false;
+    long seat_string = 0;
+    long marker_string = 0;
+    long enter_string = 0;
+
+// @source source/interface/chud/chud_messaging.cpp|if (unit->object.parent_object_index != -1 && unit->unit.parent_seat_index != -1)|block
+// @source source/interface/chud/chud_messaging.cpp|if (marker_string != 0)|        else if (primary_weapon != -1 && can_respond)
+
+    (void)primary_posted;
+    out->can_respond = can_respond ? 1 : 0;
+
+    g_ctx = prev;
+}
+
+// Static scratch area for zero-allocation WASM interop.
+struct Scratch {
+    SubmitInput submit_in;
+    SubmitOutput submit_out;
+    StepInput step_in;
+    StepOutput step_out;
+    PromptInput prompt_in;
+    PromptOutput prompt_out;
+};
+
+static Scratch g_scratch{};
+
+extern "C" void *h3_seat_detach_scratch_ptr() { return &g_scratch; }
+extern "C" void h3_seat_detach_submit_scratch() { h3_seat_detach_submit(&g_scratch.submit_in, &g_scratch.submit_out); }
+extern "C" void h3_seat_detach_step_scratch() { h3_seat_detach_step(&g_scratch.step_in, &g_scratch.step_out); }
+extern "C" void h3_seat_detach_prompt_scratch() { h3_seat_detach_prompt(&g_scratch.prompt_in, &g_scratch.prompt_out); }
+
+#pragma pop_macro("_rotl")
+#pragma pop_macro("OBJECT_GET")
+#pragma pop_macro("FLAG_TEST")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NULL")
+
+} // namespace seat_detach
+
+static void object_set_hidden(long object_index, bool hidden) {
+    seat_detach::handle_object_set_hidden(object_index, hidden);
+}

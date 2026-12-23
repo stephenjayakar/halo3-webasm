@@ -1,0 +1,316 @@
+// The .rmeg files supply both per-tick programs. See tools/reclaimer_modes.py.
+// The bridge exposes player registers and the game's FFA Slayer stat table.
+// Map, object and simulation messaging belong to the existing WASM host.
+namespace scripted_slayer {
+enum { mod_none=0, mod_melee=1, mod_assassination=2 };
+
+struct Player {
+    int number[3], object[1];
+    int biped, kills, deaths, damage_mod, killer, score, ammo, weapon, lethal_damage;
+    int lives, rounds_won, prior_score, prior_kills, prior_deaths, prior_assists;
+    int assists, eliminated, rank;
+    bool is_not_respawning() const {return biped!=-1;}
+};
+static_assert(sizeof(Player)==22*4);
+
+extern "C" int h3_reclaimer_tick(Player *players, int count, unsigned mode, unsigned fingerprint, int reset) {
+    // A zero-player call validates pack revision and weapon table size.
+    if (count<0 || count>16 || (count && !players)) return 0;
+    Player none{};
+    auto resolve_player = [&](int index) -> Player& {
+        return index>=0 && index<count ? players[index] : none;
+    };
+    for (int i=0;i<count;++i) {
+        if (players[i].killer < -1 || players[i].killer >= count) return 0;
+    }
+    struct {int number[2]; int player[1];} temporaries{};
+    switch(mode) {
+// @reclaimer-modes
+    default: return 0;
+    }
+}
+
+// Keep the same time, eligibility, score, life accounting and round transitions
+// as game_engine.cpp. These two variants have no teams, split screen or join in
+// progress. Each connected FFA player has a distinct team_index in the engine.
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("MAX")
+#undef TEST_BIT
+#undef MAX
+#define TEST_BIT(n,b) (((n)>>(b))&1)
+#define MAX(x,y) ((x)>(y)?(x):(y))
+using dword=unsigned int;
+using e_game_team=long;
+enum { k_maximum_teams=8, _game_team_none=-1, _game_results_statistic_rounds_completed=0,
+       _statborg_entry_rounds_won=7 };
+// @source source/game/game_engine_end_condition.h|enum e_game_engine_end_condition|};
+};
+struct Variant {
+    int lives_per_round,round_limit,early_victory_win_count,round_time_limit_minutes,score;
+    static constexpr int engine_type=2,team_lives_per_round=0;
+    struct {struct {int m_shield_multiplier;} m_shield_vitality_traits;} base_player_traits;
+    Variant* get_active_variant(){return this;}
+    long get_score_to_win_round() const {return score;}
+};
+struct Round {
+    int game_engine_state, desired_game_engine_state, round_index, state_change_timer;
+    int round_start_time, winner, finished, flags;
+    static constexpr int game_engine_index=2, active_teams=0;
+    struct Monitor { void dispose_from_old_round() const {} };
+    static constexpr Monitor candy_monitor_manager{};
+};
+static_assert(sizeof(Round)==32);
+struct player_datum {
+    dword flags;
+    int unit_index;
+    union { int count; int lives; };
+    struct {struct {int team_index,team;} host;} configuration;
+    struct {struct {void set_shield_multiplier_setting(int,bool){}} m_shield_vitality_traits;} traits;
+};
+struct c_game_statborg {
+    short m_player_stats[16][8];
+    bool m_stats_started,m_finalized;
+    void adjust_player_stat(long i,long k,long v,long,bool) {m_player_stats[i][k]+=v;}
+    long get_player_stat(long i,long k){return m_player_stats[i][k];}
+    long get_team_stat(long,long){return 0;}
+    void adjust_team_stat(long,long,long,long){}
+};
+struct game_options { static constexpr int game_mode=2,game_simulation=0; };
+struct game_globals_storage { game_options options; bool game_finished_state; };
+// @source source/game/game_engine_score_types.h|struct s_game_engine_score_list|struct s_game_engine_score_cache
+struct s_game_engine_score_cache {
+    long time=-1;
+    s_game_engine_score_list score_list{};
+};
+struct Context {
+    static constexpr int flags=0, ever_active_teams=0;
+    Round *round;
+    int n, time, ticks_per_second;
+    Variant *variant;
+    player_datum slots[16];
+    c_game_statborg statborg;
+    game_globals_storage game;
+    struct {bool active,finished;} results;
+    s_game_engine_score_cache cache[2];
+};
+#ifdef __wasm__
+static Context* active;
+#else
+static thread_local Context* active;
+#endif
+#define game_engine_globals (active->round)
+#define game_time_globals active
+#define game_globals (&active->game)
+#define player_data (active->slots)
+#define g_game_results_globals (active->results)
+#define g_game_engine_score_cache (active->cache)
+template<typename T> struct c_data_iterator {
+    struct {long index;} m_iterator;
+    T *m_datum;
+    void begin(player_datum *){m_iterator.index=-1;}
+    long get_index(){return m_iterator.index;}
+    bool next(){
+        if (++m_iterator.index>=active->n)return false;
+        m_datum=&player_data[get_index()];return true;
+    }
+};
+static bool c_data_iterator_advance(c_data_iterator<void> *it) {
+    if (++it->m_iterator.index>=active->n)return false;
+    it->m_datum=&player_data[it->m_iterator.index];return true;
+}
+struct c_player_in_game_iterator {
+    c_data_iterator<player_datum> m_iterator;
+    void begin(){m_iterator.begin(player_data);}
+    long get_index(){return m_iterator.m_iterator.index;}
+    bool next(){
+        if (++m_iterator.m_iterator.index>=active->n)return false;
+        m_iterator.m_datum=&player_data[get_index()];return true;
+    }
+};
+struct c_game_engine {
+    long get_type() const{return 2;}
+    long compare_players(long i,long j) const;
+    void prepare_for_new_state(long) const;
+    bool should_end_round(long*) const;
+    long get_time_left_in_ticks(long,bool,bool) const;
+    void player_hump(long) const {}
+};
+// @source source/game/game_engine_default.cpp|bool c_game_engine::should_end_round(long *reason) const|}
+// @source source/game/game_engine_default.cpp|long c_game_engine::get_time_left_in_ticks(long user_index, bool a, bool b) const|}
+// @source source/game/game_engine_default.cpp|void c_game_engine::prepare_for_new_state(long state) const {}|
+static c_game_engine engine;
+static c_game_engine* current_game_engine(){return &engine;}
+static c_game_engine* current_game_engine_entry(){return &engine;}
+static c_game_engine* get_current_entry(){return &engine;}
+static c_game_engine* game_engine_time_current_engine(long){return &engine;}
+static Variant *current_game_variant(){return active->variant;}
+static Variant *game_engine_get_current_variant(){return active->variant;}
+static Variant *game_engine_spawning_get_variant(game_options *){return active->variant;}
+static game_globals_storage *tls_game_globals(){return game_globals;}
+static bool game_engine_has_teams(){return false;}
+static bool team_is_ever_active(long){return false;}
+static long game_engine_next_active_team(long){return -1;}
+static long game_engine_get_team_rounds_won(long){return 0;}
+static long game_engine_compare_teams(long,long,bool){return 0;}
+static long game_engine_get_winning_status(long){return 0;}
+static bool game_engine_is_team_active(long){return false;}
+static bool notifications_kill_use_shared_life(long){return false;}
+static bool notifications_game_is_predicted(){return false;}
+static bool thread_state_test(){return false;}
+static bool game_is_finished(){return active->round->finished;}
+static bool game_engine_running(){return !game_is_finished();}
+static bool game_engine_in_round(){return active->round->game_engine_state==1;}
+static long game_tick_rate(){return active->ticks_per_second;}
+static long game_time_get(){return active->time;}
+static player_datum *player_get(long i){return &active->slots[i];}
+static player_datum *datum_try_and_get(player_datum*,long i){return i>=0 && i<active->n?player_get(i):nullptr;}
+static long datum_index_to_absolute_index(long i){return i&0xffff;}
+static c_game_statborg *game_engine_get_statborg(){return &active->statborg;}
+static c_game_statborg *game_engine_statborg_in_range(){return &active->statborg;}
+static c_game_statborg *game_engine_statborg_if_current(){return &active->statborg;}
+struct s_game_engine_event_data {
+    int type,data,event,identifier,flags,cause_player_index,cause_team_index,effect_player_index,effect_team_index,data_word;
+};
+static void game_engine_initialize_event(long,long,s_game_engine_event_data*){}
+static void game_engine_send_event(s_game_engine_event_data*){}
+static void game_engine_initialize_for_new_round(){}
+static void game_statborg_start_stats(c_game_statborg*){}
+static void game_results_statistic_increment(long,long,long,long){}
+static void simulation_action_game_engine_globals_update(long){}
+static void notify_player(long,long){}
+static void time_message(long,short,long,long,int*){}
+static void game_engine_end_game(e_game_engine_end_condition){active->round->finished=1;}
+#pragma push_macro("simulation_action_game_engine_player_update")
+#pragma push_macro("game_engine_handle_time_messages")
+#undef simulation_action_game_engine_player_update
+#undef game_engine_handle_time_messages
+#define simulation_action_game_engine_player_update scripted_slayer::notify_player
+#define game_engine_handle_time_messages scripted_slayer::time_message
+// @source source/game/game_engine_spawning.cpp|bool game_engine_limited_lives_active(void)|}
+// @source source/game/game_engine.cpp|bool game_engine_player_is_out_of_lives(long player_index)|}
+// @source source/game/game_engine.cpp|bool game_engine_player_is_playing(long player_index)|}
+// @source source/game/game_engine.cpp|void get_living_or_connecting_team_count(long *player_index, long *playing_team_count, long *living_team_count)|}
+// @source source/game/game_engine.cpp|short get_ever_active_team_or_player_count(void)|}
+// @source source/game/game_engine.cpp|bool game_engine_should_end_round(long *winner, bool *all_dead, long *condition)|}
+// @source source/game/game_engine.cpp|long game_engine_compare_players(long player_index, long other_player_index, bool compare_statistics)|}
+// @source source/game/game_engine.cpp|long game_engine_get_player_kills(long player_index)|}
+// @source source/game/game_engine.cpp|long game_engine_get_time_left_in_ticks(bool update_event)|}
+// @source source/game/game_engine.cpp|void game_engine_end_round_internal(bool skip_event)|}
+// @source source/game/game_engine.cpp|static __forceinline bool game_engine_end_round_has_teams_running(void)|}
+// @source source/game/game_engine.cpp|void game_engine_server_respond_to_new_state(void)|}
+// @source source/game/game_engine.cpp|static __forceinline void game_engine_set_desired_state(long state)|}
+// Once finished, presentation and the return to lobby are browser-owned.
+// @source source/game/game_engine.cpp|void game_engine_update_after_game(void)|    if (game_engine_globals->game_finished)
+}
+
+static void lose_life(long victim_absolute_index) {
+    auto *victim_player=player_get(victim_absolute_index);
+// @source source/game/game_engine_notifications.cpp|if (tls_game_globals()->options.game_mode == 2 && !notifications_game_is_predicted() && game_engine_in_round() &&|block
+}
+
+// Both variants are free-for-all. Port the score list used by
+// game_engine_choose_winner_index and gui_screen_scoreboard. Its low bit
+// distinguishes a tie from an outright win, even with different K/D.
+#pragma push_macro("NONE")
+#undef NONE
+#define NONE (-1)
+long c_game_engine::compare_players(long i,long j) const {return game_engine_compare_players(i,j,true);}
+static Context *tls_game_time_globals(){return active;}
+static Context *tls_game_engine_globals(){return active;}
+static player_datum *tls_player_data(){return player_data;}
+static c_game_engine *game_engine_get(){return &engine;}
+template<class T> static T* datum_get_typed(T* rows,long i){return rows+i;}
+// No active teams in either installed script. These paths are unreachable
+// except compare_teams_by_key, which returns zero without teams.
+static long game_engine_scoring_compare_teams_by_key(e_game_team,e_game_team,char,bool){return 0;}
+static bool game_engine_scoring_sort_teams_compare(long,long,const void*){return false;}
+static long game_engine_scoring_compute_team_compound_rank(long,const s_game_engine_score_list*,unsigned long){return 0;}
+// @source source/cseries/long_sort.h|template <class T> class templated_sort|template <>
+template <class T>
+// @source source/cseries/sort.cpp|static __forceinline void shortsort(T *lo, T *hi, bool (*compare)(T, T, const void *), const void *context)|}
+template <>
+// @source source/cseries/sort.cpp|void templated_sort<long>::qsort(long *base, unsigned long count, bool (*compare)(long, long, const void *),|}
+// @source source/game/game_engine_scoring.h|enum e_game_engine_score_comparison_key|struct s_game_engine_score_list;
+// @source source/game/game_engine_scoring.cpp|struct s_team_comparison|static __forceinline c_game_statborg *game_engine_get_statborg()
+// @source source/game/game_engine_scoring.cpp|const char k_game_engine_scoring_keys_default[]|void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list,
+// @source source/game/game_engine_scoring.cpp|long game_engine_scoring_compare_players_by_key(long first, long second, char key, bool deep)|}
+// @source source/game/game_engine_scoring.cpp|static __forceinline long game_engine_scoring_compare_players_by_key_set(long player_a, long player_b, const char *keys,|}
+// @source source/game/game_engine_scoring.cpp|bool game_engine_scoring_sort_players_compare_function(long player_a, long player_b, const void *context_data)|}
+// @source source/game/game_engine_scoring.cpp|extern "C" long game_engine_scoring_compute_player_compound_rank(long player,|}
+#pragma push_macro("memset")
+#undef memset
+#define memset __builtin_memset
+// @source source/game/game_engine_scoring.cpp|void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list, long mode, bool include_inactive)|}
+#pragma pop_macro("memset")
+// @source source/game/game_engine_scoring.cpp|long game_engine_scoring_get_player_compound_rank(long player_index, long team)|}
+// @source source/game/game_engine.cpp|static __forceinline bool game_engine_use_final_scores(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_winning_player(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_player_place(long player_index)|}
+#pragma pop_macro("NONE")
+// @source source/game/game_engine.cpp|long game_engine_choose_winner_index(void)|}
+// @source source/game/game_engine.cpp|void game_engine_end_round_with_winner(long winner, bool end_game, e_game_engine_end_condition end_condition)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_check_round_time_limit_seconds(void)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_check_first_active_team(void)|}
+// Capture the round winner before the game's timer changes state.
+static void end_round_notify(long winner,bool end_game,e_game_engine_end_condition why) {
+    active->round->winner=winner;
+    game_engine_end_round_with_winner(winner,end_game,why);
+}
+#define game_engine_end_round_with_winner end_round_notify
+// @source source/game/game_engine.cpp|void game_engine_check_for_round_winner(void)|}
+#undef game_engine_end_round_with_winner
+
+extern "C" void h3_reclaimer_round(Round* round, Variant *variant, Player *players, int count,
+                                     int tick, int tick_rate, unsigned deaths) {
+    if(count<1 || count>16) return;
+    Context ctx{};
+    active=&ctx;
+    ctx.time=tick;
+    ctx.ticks_per_second=tick_rate;
+    ctx.n=count;
+    ctx.round=round;
+    ctx.variant=variant;
+    for (int i=0;i<count;++i) {
+        const Player &p=players[i];
+        auto &datum=ctx.slots[i];
+        datum.flags=1;
+        datum.unit_index=p.biped;
+        datum.count=p.lives;
+        datum.configuration.host.team_index=i;
+        auto *stats=ctx.statborg.m_player_stats[i];
+        stats[0]=p.score;
+        stats[1]=p.prior_score+p.score;
+        stats[2]=p.prior_kills+p.kills;
+        stats[3]=p.prior_deaths+p.deaths;
+        stats[6]=p.prior_assists+p.assists;
+        stats[7]=p.rounds_won;
+        if(deaths & (1u<<i))lose_life(i);
+    }
+    if (game_engine_in_round())game_engine_check_for_round_winner();
+    game_engine_update_after_game();
+    // game_engine_update_after_game finalizes statborg after the last
+    // round scores have been added to the cumulative score (slot 1).
+    ctx.statborg.m_finalized = round->finished != 0;
+    if (ctx.statborg.m_finalized)
+        round->winner=game_engine_get_winning_player();
+    for(int i=0;i<count;++i) {
+        auto &p=players[i];
+        p.lives=ctx.slots[i].count;
+        p.rounds_won=ctx.statborg.m_player_stats[i][7];
+        p.eliminated=game_engine_player_is_out_of_lives(i);
+        p.rank=game_engine_scoring_get_player_compound_rank(i,game_engine_use_final_scores());
+    }
+    active=nullptr;
+}
+
+#pragma pop_macro("simulation_action_game_engine_player_update")
+#pragma pop_macro("game_engine_handle_time_messages")
+#undef game_engine_globals
+#undef game_time_globals
+#undef game_globals
+#undef player_data
+#undef g_game_results_globals
+#undef g_game_engine_score_cache
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("MAX")
+}

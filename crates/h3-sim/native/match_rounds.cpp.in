@@ -1,0 +1,1263 @@
+// Halo 3 common round lifecycle, scoring, overtime/sudden death, and team
+// rotation compiled directly from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/game/game_engine_end_condition.h: e_game_engine_end_condition
+// - source/game/statborg_entry_types.h: e_statborg_entry
+// - source/game/team_scoring_method_types.h: e_team_scoring_method
+// - source/game/game_engine_score_types.h: s_game_engine_score_list
+// - source/game/game_engine_scoring.h: e_game_engine_score_comparison_key
+// - source/math/random_math.h: random_seed_next, random_seed_high_half
+// - source/cseries/long_sort.h, source/cseries/sort.cpp:
+//   templated_sort<long>::qsort, shortsort
+// - source/game/game_statborg.cpp:
+//   c_game_statborg::{stats_reset_for_round_switch, adjust_player_stat,
+//   adjust_team_stat}
+// - source/game/game_engine_team.cpp:
+//   game_engine_has_teams, game_engine_is_team_active,
+//   game_engine_is_team_ever_active, game_engine_next_team,
+//   game_engine_next_active_team, game_engine_next_inactive_team,
+//   game_engine_team_is_out_of_lives, game_engine_team_index_to_team_designator,
+//   game_engine_build_valid_team_mapping, game_engine_recompute_active_teams
+// - source/game/game_engine_spawning.cpp:
+//   game_engine_limited_lives_active
+// - source/game/game_engine_default.cpp:
+//   c_game_engine::{get_score_to_win_round, recompute_team_score,
+//   get_defending_team_index, validate_team_designator_for_new_map,
+//   compare_players, compare_teams, prepare_for_new_state}
+// - source/game/game_engine_notifications.cpp:
+//   notifications_kill_use_shared_life, life decrement block
+// - source/game/game_engine_scoring.cpp:
+//   k_game_engine_scoring_keys_{default,mode0,mode1},
+//   game_engine_scoring_{get_keys,has_teams,team_out_of_range,
+//   is_team_ever_active,build_score_list,compare_players_by_key,
+//   compare_teams_by_key,compare_teams_by_key_set,compare_players_by_key_set,
+//   sort_players_compare_function,sort_teams_compare,
+//   compute_player_compound_rank,compute_team_compound_rank,
+//   get_player_compound_rank,get_team_compound_rank}
+// - source/game/game_engine.cpp:
+//   game_engine_in_round, game_engine_get_round, game_engine_round_time_get,
+//   game_engine_get_score_to_win_round, game_engine_get_player_score,
+//   game_engine_get_player_kills, game_engine_get_team_rounds_won,
+//   game_engine_get_winning_status, game_engine_player_is_out_of_lives,
+//   game_engine_player_is_playing, get_living_or_connecting_team_count,
+//   get_ever_active_team_or_player_count, game_engine_should_end_round,
+//   game_engine_use_final_scores, game_engine_get_winning_team,
+//   game_engine_get_winning_player, game_engine_get_player_place,
+//   game_engine_are_players_tied_place, game_engine_find_team_place,
+//   game_engine_get_team_place_inline, game_engine_are_teams_tied,
+//   game_engine_are_players_tied, game_engine_choose_winner_index,
+//   game_engine_adjust_team_score, game_engine_adjust_player_score,
+//   game_engine_reset_stats_for_round_switch, game_engine_compare_players,
+//   game_engine_compare_teams, game_engine_get_time_left_in_ticks,
+//   game_engine_check_round_time_limit_seconds,
+//   game_engine_check_first_active_team, game_engine_check_for_round_winner,
+//   game_engine_end_round_internal, game_engine_end_round_has_teams_running,
+//   game_engine_end_round_with_winner, game_engine_server_respond_to_new_state,
+//   game_engine_set_desired_state, game_engine_update_after_game
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-parameter"
+
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("SET_BIT")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("NONE")
+#pragma push_macro("memset")
+#pragma push_macro("memcpy")
+#undef TEST_BIT
+#undef SET_BIT
+#undef MIN
+#undef MAX
+#undef NONE
+#undef memset
+#undef memcpy
+
+namespace match_rounds {
+
+#define TEST_BIT(flags, bit) ((((flags) >> (bit)) & 1) != 0)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define NONE (-1)
+#define memset __builtin_memset
+#define memcpy __builtin_memcpy
+
+using dword = unsigned int;
+using byte = unsigned char;
+using word = unsigned short;
+
+enum e_game_team : long {
+    _game_team_none = -1,
+    _game_team_default = 0,
+};
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_defender = 0,
+    _multiplayer_team_designator_none = 8,
+};
+enum e_game_results_statistic : long {
+    _game_results_statistic_games_played = 0,
+    _game_results_statistic_rounds_completed = 1,
+    _game_results_statistic_in_game_total_score = 2,
+};
+enum {
+    k_maximum_teams = 8,
+    k_maximum_players = 16,
+};
+
+// @source source/game/game_engine_end_condition.h|enum e_game_engine_end_condition|};
+};
+// @source source/game/statborg_entry_types.h|enum e_statborg_entry|};
+};
+// @source source/game/team_scoring_method_types.h|enum e_team_scoring_method|};
+};
+// @source source/game/game_engine_score_types.h|struct s_game_engine_score_list|struct s_game_engine_score_cache
+// @source source/game/game_engine_scoring.h|enum e_game_engine_score_comparison_key|struct s_game_engine_score_list;
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math.h|static inline unsigned short random_seed_high_half(const unsigned long *seed)|}
+
+static __forceinline short random_range(unsigned long *seed, short lower, short upper) {
+    random_seed_next(seed);
+    unsigned short r = random_seed_high_half(seed);
+    short result = (short)(((unsigned int)(upper - lower) * r) >> 16);
+    return (short)(lower + result);
+}
+
+// POD ABI structs shared with Rust (crates/h3-sim/src/match_rounds.rs).
+struct MatchRoundsConfig {
+    int engine_type;
+    int teams_enabled;
+    int round_reset_players;
+    int round_reset_map;
+    int round_time_limit_minutes;
+    int round_limit;
+    int early_victory_win_count;
+    int team_scoring_method;
+    int lives_per_round;
+    int team_lives_per_round;
+    int score_to_win;
+    int sudden_death_seconds;
+    int symmetric;
+    int player_count;
+    int tick_rate;
+    unsigned int seed;
+};
+
+struct MatchRoundsState {
+    int initialized;
+    int game_engine_state;
+    int desired_game_engine_state;
+    int round_index;
+    int state_change_timer;
+    int round_start_time;
+    int finished;
+    int game_finished_handled;
+    unsigned int flags;
+    unsigned int active_teams;
+    unsigned int ever_active_teams;
+    unsigned int valid_team_mask;
+    unsigned int designator_mask;
+    int defending_team;
+    int team_mapping[9];
+    int team_lives[8];
+    int player_lives[16];
+    int sudden_death_timer;
+    int sudden_death_started;
+    int last_round_winner;
+    int last_end_condition;
+    unsigned int seed;
+    int stats_started;
+    int stats_finalized;
+    int player_round_score[16];
+    int player_total_score[16];
+    int player_kills[16];
+    int player_deaths[16];
+    int player_assists[16];
+    int player_rounds_won[16];
+    int player_round_locked[16];
+    int team_round_score[8];
+    int team_total_score[8];
+    int team_kills[8];
+    int team_deaths[8];
+    int team_assists[8];
+    int team_rounds_won[8];
+    int team_round_locked[8];
+};
+
+struct PlayerInput {
+    int team;
+    int active;
+    int alive;
+    int died;
+    int lives;
+    int score;
+    int kills;
+    int deaths;
+    int assists;
+};
+
+struct RoundInput {
+    int round;
+    int tick;
+    int custom_team_score;
+    int team_score[2];
+    int round_over;
+    int overtime;
+    int winning_team;
+    PlayerInput players[16];
+};
+
+struct RoundOutput {
+    int phase;
+    int engine_state;
+    int round_index;
+    int start_next_round;
+    int round_ended_this_tick;
+    int match_finished;
+    int locked;
+    int in_overtime;
+    int reset_players;
+    int reset_map;
+    int defending_team;
+    int team_mapping[9];
+    int round_winner;
+    int match_winner;
+    int match_tied;
+    int end_condition;
+    int elapsed_ticks;
+    int remaining_ticks;
+    int state_timer_ticks;
+    int player_score[16];
+    int player_total_score[16];
+    int player_rounds_won[16];
+    int player_lives[16];
+    int player_eliminated[16];
+    int player_rank[16];
+    int team_score[8];
+    int team_total_score[8];
+    int team_rounds_won[8];
+    int team_lives[8];
+    int team_rank[8];
+};
+
+static_assert(sizeof(MatchRoundsConfig) == 16 * 4);
+static_assert(sizeof(MatchRoundsState) == 222 * 4);
+static_assert(sizeof(PlayerInput) == 9 * 4);
+static_assert(sizeof(RoundInput) == (8 + 16 * 9) * 4);
+static_assert(sizeof(RoundOutput) == 163 * 4);
+
+// Internal Halo 3 runtime adapters wired to the imported original routines.
+struct s_game_engine_score_cache {
+    long time;
+    s_game_engine_score_list score_list;
+};
+
+struct s_statborg_player {
+    short pending;
+    short total;
+    short stats[9];
+    short round_kills;
+    short round_deaths;
+    long round_time;
+    long round_score;
+    short round_assists;
+    short round_betrayals;
+    short round_suicides;
+    short round_sprees;
+    short last_kill;
+    signed char round_locked;
+    long round_damage;
+};
+struct s_statborg_team {
+    short pending;
+    short total;
+    short stats[9];
+    signed char round_locked;
+};
+
+static __forceinline long datum_index_to_absolute_index(long i) { return i & 0xffff; }
+
+class c_game_statborg {
+public:
+    union {
+        short m_player_stats[16][26];
+        s_statborg_player players[16];
+    };
+    union {
+        short m_team_stats[8][12];
+        s_statborg_team teams[8];
+    };
+    bool m_stats_started;
+    bool m_finalized;
+
+    short get_player_stat(long player_index, long statistic) const {
+        return m_player_stats[datum_index_to_absolute_index(player_index)][statistic];
+    }
+    short get_team_stat(long team_index, long statistic) const {
+        return m_team_stats[team_index][statistic];
+    }
+    void stats_reset_for_round_switch();
+    void adjust_player_stat(long player_index, e_statborg_entry statistic, short adjustment,
+                            long game_results_statistic, bool adjust_team);
+    void adjust_team_stat(e_game_team team_index, e_statborg_entry statistic, short adjustment,
+                          long game_results_statistic);
+};
+
+struct c_game_variant {
+    int engine_type;
+    int round_time_limit_minutes;
+    int round_limit;
+    int early_victory_win_count;
+    int team_scoring_method;
+    int lives_per_round;
+    int team_lives_per_round;
+    int score_to_win;
+    struct {
+        struct {
+            int m_shield_multiplier;
+        } m_shield_vitality_traits;
+    } base_player_traits;
+
+    const c_game_variant *get_active_variant() const { return this; }
+    long get_score_to_win_round() const { return score_to_win; }
+    void custom_team_score_stats(e_game_team, long, long) const {}
+};
+
+struct player_datum {
+    dword flags;
+    int unit_index;
+    union {
+        int count;
+        int lives;
+    };
+    struct {
+        struct {
+            int team_index;
+            int team;
+        } host;
+    } configuration;
+    struct {
+        struct {
+            void set_shield_multiplier_setting(int, bool) {}
+        } m_shield_vitality_traits;
+    } traits;
+};
+
+struct s_game_engine_globals {
+    long game_engine_index;
+    long game_engine_state;
+    long desired_game_engine_state;
+    long round_index;
+    long state_change_timer;
+    long round_start_time;
+    long game_finished;
+    unsigned long flags;
+    unsigned short active_teams;
+    unsigned short ever_active_teams;
+    unsigned short valid_team_mask;
+    unsigned short designator_mask;
+    short team_mapping[9];
+    char shared_team_lives[8];
+    c_game_statborg statborg;
+    struct Monitor {
+        void dispose_from_old_round() const {}
+    } candy_monitor_manager;
+};
+
+struct game_options {
+    int game_mode;
+    int game_simulation;
+};
+struct game_globals_storage {
+    game_options options;
+    int game_finished;
+    int game_finished_state;
+};
+
+struct s_game_engine_event_data {
+    int type, data, event, identifier, flags;
+    int cause_player_index, cause_team_index, effect_player_index, effect_team_index, data_word;
+};
+
+struct Context {
+    const MatchRoundsConfig *config;
+    MatchRoundsState *state;
+    const RoundInput *input;
+    s_game_engine_globals globals;
+    c_game_variant variant;
+    game_globals_storage game;
+    player_datum slots[16];
+    int n;
+    int time;
+    int ticks_per_second;
+    unsigned long rng_seed;
+    int started_round;
+    int ended_round;
+    struct {
+        bool active, finished;
+    } results;
+    s_game_engine_score_cache cache[2];
+};
+
+#ifdef __wasm__
+static Context *active;
+#else
+static thread_local Context *active;
+#endif
+
+#define game_engine_globals (&active->globals)
+#define game_time_globals active
+#define game_globals (&active->game)
+#define player_data (active->slots)
+#define g_game_results_globals (active->results)
+#define g_game_engine_score_cache (active->cache)
+
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return &active->globals; }
+static __forceinline Context *tls_game_time_globals() { return active; }
+static __forceinline game_globals_storage *tls_game_globals() { return &active->game; }
+static __forceinline player_datum *tls_player_data() { return active->slots; }
+static __forceinline unsigned long *tls_random_seed() { return &active->rng_seed; }
+
+template <typename T>
+struct c_data_iterator {
+    struct {
+        long index;
+        long absolute_index;
+        player_datum *data;
+    } m_iterator;
+    T *m_datum;
+    void begin(player_datum *d) {
+        m_iterator.index = -1;
+        m_iterator.absolute_index = -1;
+        m_iterator.data = d;
+    }
+    long get_index() const { return m_iterator.index; }
+    T *get_datum() const { return m_datum; }
+    bool next() {
+        if (++m_iterator.index >= active->n) return false;
+        m_iterator.absolute_index = m_iterator.index;
+        m_datum = (T *)&active->slots[m_iterator.index];
+        return true;
+    }
+};
+
+static bool c_data_iterator_advance(c_data_iterator<void> *it) {
+    if (++it->m_iterator.index >= active->n) return false;
+    it->m_iterator.absolute_index = it->m_iterator.index;
+    it->m_datum = &active->slots[it->m_iterator.index];
+    return true;
+}
+
+struct c_player_in_game_iterator {
+    c_data_iterator<player_datum> m_iterator;
+    void begin() { m_iterator.begin(player_data); }
+    long get_index() const { return m_iterator.m_iterator.index; }
+    player_datum *get_datum() const { return m_iterator.m_datum; }
+    bool next() {
+        if (++m_iterator.m_iterator.index >= active->n) return false;
+        m_iterator.m_iterator.absolute_index = m_iterator.m_iterator.index;
+        m_iterator.m_datum = &player_data[m_iterator.m_iterator.index];
+        return true;
+    }
+};
+
+static __forceinline void default_player_iterator_begin(c_player_in_game_iterator *it) { it->begin(); }
+static __forceinline e_game_team default_team_increment(e_game_team &team) {
+    team = (e_game_team)(team + 1);
+    return team;
+}
+static __forceinline e_game_team game_engine_team_designator_to_team_index(e_multiplayer_team_designator designator) {
+    if (designator >= 0 && designator < 9)
+        return (e_game_team)tls_game_engine_globals()->team_mapping[designator];
+    return _game_team_none;
+}
+static __forceinline e_game_team default_team_index_from_designator(e_multiplayer_team_designator designator) {
+    return game_engine_team_designator_to_team_index(designator);
+}
+
+static __forceinline player_datum *player_get(long i) { return &active->slots[i]; }
+static __forceinline player_datum *datum_try_and_get(player_datum *, long i) {
+    return (i >= 0 && i < active->n) ? &active->slots[i] : nullptr;
+}
+static __forceinline void *datum_try_and_get_absolute(player_datum *, long i) {
+    return (i >= 0 && i < active->n) ? &active->slots[i] : nullptr;
+}
+template <class T>
+static __forceinline T *datum_get_typed(T *rows, long i) {
+    return rows + i;
+}
+
+static __forceinline bool thread_state_test() { return false; }
+static __forceinline bool notifications_game_is_predicted() { return false; }
+static __forceinline bool game_is_finished() { return active->game.game_finished != 0; }
+static bool game_engine_running(void);
+static __forceinline long game_tick_rate() { return active->ticks_per_second; }
+static __forceinline long game_time_get() { return active->time; }
+static __forceinline const c_game_variant *current_game_variant() { return &active->variant; }
+static __forceinline const c_game_variant *game_engine_get_current_variant() { return &active->variant; }
+static __forceinline const c_game_variant *game_engine_spawning_get_variant(game_options *) { return &active->variant; }
+static __forceinline c_game_statborg *game_engine_get_statborg() { return &active->globals.statborg; }
+static __forceinline c_game_statborg *game_engine_statborg_in_range() { return &active->globals.statborg; }
+static __forceinline c_game_statborg *game_engine_statborg_if_current() { return &active->globals.statborg; }
+static __forceinline c_game_statborg *default_game_engine_get_statborg() { return &active->globals.statborg; }
+
+static __forceinline void simulation_action_game_statborg_update(unsigned long) {}
+static __forceinline void simulation_action_game_engine_globals_update(long) {}
+static __forceinline void notify_player(long, long) {}
+static __forceinline void time_message(long, short, long, long, int *) {}
+static __forceinline void game_results_statistic_set(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_results_statistic_increment(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_results_notify_active_teams_changed() {}
+static __forceinline void game_engine_initialize_event(long, long, s_game_engine_event_data *) {}
+static __forceinline void game_engine_send_event(s_game_engine_event_data *) {}
+static __forceinline void game_engine_handle_new_team_mapping() {}
+static __forceinline void game_statborg_start_stats(c_game_statborg *s) { s->m_stats_started = true; }
+
+static __forceinline bool game_engine_in_round();
+static __forceinline bool game_engine_has_teams_fn();
+static bool game_engine_is_team_active(enum e_game_team team);
+static bool game_engine_is_team_ever_active(unsigned int index);
+static e_game_team game_engine_next_active_team(e_game_team team);
+static e_game_team game_engine_next_inactive_team(e_game_team team);
+static bool game_engine_team_is_out_of_lives(e_game_team team);
+static long game_engine_choose_winner_index(void);
+static void game_engine_initialize_for_new_round(void);
+static void game_engine_end_game(e_game_engine_end_condition cond);
+
+class c_game_engine {
+public:
+    long get_type() const { return active->config->engine_type; }
+    long get_score_to_win_round() const;
+    void recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const;
+    e_game_team get_defending_team_index() const;
+    e_game_team get_defending_team_index_default() const;
+    bool validate_team_designator_for_new_map(e_multiplayer_team_designator designator) const;
+    long compare_players(long player_index, long other_player_index) const;
+    long compare_teams(e_game_team team, e_game_team other_team) const;
+    long get_time_left_in_ticks(long time_left, bool advance, bool sudden_death) const;
+    bool should_end_round(long *winner) const;
+    void prepare_for_new_state(long state) const;
+    void stats_reset_for_round_switch() const {}
+    void player_hump(long) const {}
+};
+
+static c_game_engine g_engine;
+static __forceinline c_game_engine *current_game_engine() { return &g_engine; }
+static __forceinline c_game_engine *current_game_engine_entry() { return &g_engine; }
+static __forceinline c_game_engine *get_current_entry() { return &g_engine; }
+static __forceinline c_game_engine *game_engine_get() { return &g_engine; }
+static __forceinline const c_game_engine *default_current_game_engine() { return &g_engine; }
+static __forceinline const c_game_engine *game_engine_team_inline_current_engine() { return &g_engine; }
+static __forceinline c_game_engine *game_engine_time_current_engine(long) { return &g_engine; }
+
+// ---- Imported team & statborg & spawning routines --------------------------
+// @source source/game/game_engine.cpp|bool game_engine_running(void)|}
+static bool game_engine_has_teams(void);
+// @source source/game/game_engine_team.cpp|bool game_engine_has_teams(void)|}
+// @source source/game/game_engine_team.cpp|bool game_engine_is_team_active(enum e_game_team _sym_p0)|}
+static bool game_engine_is_team_ever_active(unsigned int index) {
+    return game_engine_has_teams() && index <= 7 && (tls_game_engine_globals()->ever_active_teams & (1 << index)) != 0;
+}
+static __forceinline bool team_is_ever_active(long team) {
+    return game_engine_is_team_ever_active((unsigned int)team);
+}
+// @source source/game/game_engine_team.cpp|static __forceinline bool game_engine_is_team_designator_valid(e_multiplayer_team_designator designator)|}
+// @source source/game/game_engine_team.cpp|static __forceinline e_game_team game_engine_next_team(e_game_team team, bool active)|}
+// @source source/game/game_engine_team.cpp|e_multiplayer_team_designator game_engine_team_index_to_team_designator(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_active_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_inactive_team(e_game_team team)|}
+// @source source/game/game_engine_spawning.cpp|bool game_engine_limited_lives_active(void)|}
+
+static bool game_engine_team_is_out_of_lives(e_game_team team) {
+    bool out_of_lives = false;
+    if (game_engine_has_teams() && game_engine_limited_lives_active()) {
+        long lives = 0;
+        c_player_in_game_iterator iterator;
+        iterator.begin();
+        while (iterator.next()) {
+            if (iterator.get_datum()->configuration.host.team_index == team)
+                lives += iterator.get_datum()->lives;
+        }
+        out_of_lives = lives <= 0;
+    }
+    return out_of_lives;
+}
+
+// @source source/game/game_statborg.cpp|void c_game_statborg::stats_reset_for_round_switch()|}
+// @source source/game/game_statborg.cpp|void c_game_statborg::adjust_player_stat(long player_index, e_statborg_entry statistic, short adjustment,|}
+// @source source/game/game_statborg.cpp|void c_game_statborg::adjust_team_stat(e_game_team team_index, e_statborg_entry statistic, short adjustment,|}
+
+struct s_datum {
+    int maximum_teams[16];
+};
+struct s_level_globals_stub {
+    int multiplayer_levels;
+};
+struct s_scenario_stub {
+    int map_id;
+};
+static s_level_globals_stub g_level_globals{};
+static s_scenario_stub g_scenario{};
+static s_scenario_stub *global_scenario = &g_scenario;
+static __forceinline bool levels_try_and_get_datum(int, int, s_datum *) { return false; }
+
+// @source source/game/game_engine_default.cpp|long c_game_engine::get_score_to_win_round() const|}
+// @source source/game/game_engine_default.cpp|void c_game_engine::recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const|}
+// @source source/game/game_engine_default.cpp|bool c_game_engine::validate_team_designator_for_new_map(e_multiplayer_team_designator designator) const|}
+// @source source/game/game_engine_default.cpp|void c_game_engine::prepare_for_new_state(long state) const {}|
+
+// Asymmetric modes (One Flag, One Bomb, One-Sided Territories, One-Sided VIP/Escort)
+// rotate the defending team deterministically across active teams each round
+// (matching game_engine_ctf.cpp:1103, game_engine_territories.cpp:1034, game_engine_vip.cpp:260).
+// Symmetric modes use c_game_engine::get_defending_team_index() from game_engine_default.cpp:404.
+e_game_team c_game_engine::get_defending_team_index_default() const {
+// @source source/game/game_engine_default.cpp|long team_count = 0;|return defending_team;
+    return defending_team;
+}
+
+e_game_team c_game_engine::get_defending_team_index() const {
+    if (active->config->symmetric) {
+        return get_defending_team_index_default();
+    }
+    e_game_team cur = (e_game_team)active->state->defending_team;
+    e_game_team next = game_engine_next_active_team(cur);
+    if (next == _game_team_none)
+        next = game_engine_next_active_team(_game_team_none);
+    return next;
+}
+
+// @source source/game/game_engine_team.cpp|void game_engine_build_valid_team_mapping(void)|}
+// @source source/game/game_engine_team.cpp|void game_engine_recompute_active_teams(void)|}
+
+// ---- Imported sorting & scoring routines -----------------------------------
+// @source source/cseries/long_sort.h|template <class T> class templated_sort|template <>
+template <class T>
+// @source source/cseries/sort.cpp|static __forceinline void shortsort(T *lo, T *hi, bool (*compare)(T, T, const void *), const void *context)|}
+template <>
+// @source source/cseries/sort.cpp|void templated_sort<long>::qsort(long *base, unsigned long count, bool (*compare)(long, long, const void *),|}
+
+#pragma push_macro("simulation_action_game_engine_player_update")
+#pragma push_macro("game_engine_handle_time_messages")
+#pragma push_macro("game_engine_is_team_active")
+#undef simulation_action_game_engine_player_update
+#undef game_engine_handle_time_messages
+#undef game_engine_is_team_active
+#define simulation_action_game_engine_player_update match_rounds::notify_player
+#define game_engine_handle_time_messages match_rounds::time_message
+#define game_engine_is_team_active match_rounds::game_engine_is_team_active
+
+// Forward declarations for mutual recursion between game_engine.cpp & game_engine_scoring.cpp.
+static long game_engine_compare_players(long player_index, long other_player_index, bool compare_statistics);
+static long game_engine_compare_teams(long first_team, long second_team, bool compare_statistics);
+static long game_engine_scoring_compare_teams_by_key(e_game_team a, e_game_team b, char key, bool deep);
+static long game_engine_scoring_compute_player_compound_rank(long player, const s_game_engine_score_list *score_list, unsigned long mode);
+static long game_engine_scoring_compute_team_compound_rank(e_game_team team, const s_game_engine_score_list *teams, unsigned long mode);
+static void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list, long mode, bool include_inactive);
+static bool game_engine_scoring_sort_teams_compare(e_game_team team_a, e_game_team team_b, const struct s_team_comparison *context);
+
+// @source source/game/game_engine.cpp|bool game_engine_player_is_out_of_lives(long player_index)|}
+// @source source/game/game_engine.cpp|bool game_engine_player_is_playing(long player_index)|}
+// @source source/game/game_engine.cpp|void get_living_or_connecting_team_count(long *player_index, long *playing_team_count, long *living_team_count)|}
+// @source source/game/game_engine.cpp|short get_ever_active_team_or_player_count(void)|}
+// @source source/game/game_engine.cpp|bool game_engine_should_end_round(long *winner, bool *all_dead, long *condition)|}
+// @source source/game/game_engine.cpp|long game_engine_get_player_score(long team_index, bool combined)|}
+// @source source/game/game_engine.cpp|long game_engine_get_player_kills(long player_index)|}
+// @source source/game/game_engine.cpp|long game_engine_get_team_rounds_won(e_game_team team)|}
+// @source source/game/game_engine.cpp|long game_engine_get_score_to_win_round(void)|}
+// @source source/game/game_engine.cpp|long game_engine_round_time_get(void)|}
+// @source source/game/game_engine.cpp|long game_engine_compare_players(long player_index, long other_player_index, bool compare_statistics)|}
+// @source source/game/game_engine.cpp|long game_engine_compare_teams(long first_team, long second_team, bool compare_statistics)|}
+// @source source/game/game_engine.cpp|bool game_engine_in_round(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_round(void)|}
+
+// @source source/game/game_engine_default.cpp|long c_game_engine::compare_players(long player_index, long other_player_index) const|}
+// @source source/game/game_engine_default.cpp|long c_game_engine::compare_teams(e_game_team team, e_game_team other_team) const|}
+
+// @source source/game/game_engine_scoring.cpp|struct s_team_comparison|static __forceinline c_game_statborg *game_engine_get_statborg()
+// @source source/game/game_engine_scoring.cpp|const char k_game_engine_scoring_keys_default[]|void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list,
+// @source source/game/game_engine_scoring.cpp|long game_engine_scoring_compare_players_by_key(long first, long second, char key, bool deep)|}
+// @source source/game/game_engine_scoring.cpp|long game_engine_scoring_compare_teams_by_key(e_game_team a, e_game_team b, char key, bool deep)|}
+// @source source/game/game_engine_scoring.cpp|static __forceinline long game_engine_scoring_compare_teams_by_key_set(e_game_team team_a, e_game_team team_b,|}
+// @source source/game/game_engine_scoring.cpp|static __forceinline long game_engine_scoring_compare_players_by_key_set(long player_a, long player_b, const char *keys,|}
+// @source source/game/game_engine_scoring.cpp|bool game_engine_scoring_sort_players_compare_function(long player_a, long player_b, const void *context_data)|}
+
+static bool game_engine_scoring_sort_teams_compare(e_game_team team_a, e_game_team team_b, const s_team_comparison *context) {
+    return game_engine_scoring_compare_teams_by_key_set(team_a, team_b, context->keys, context->descending) > 0;
+}
+static long game_engine_scoring_compute_player_compound_rank(long player, const s_game_engine_score_list *score_list, unsigned long mode) {
+    long better = 0;
+    long tied = 0;
+    const char *keys = game_engine_scoring_get_keys(mode);
+    for (long index = 0; index < score_list->player_count; index++) {
+// @source source/game/game_engine_scoring.cpp|long other = score_list->player_indices[index];|    return (better << 1) + (tied > 0 ? 1 : 0);
+    return (better << 1) + (tied > 0 ? 1 : 0);
+}
+static long game_engine_scoring_compute_team_compound_rank(e_game_team team, const s_game_engine_score_list *teams, unsigned long mode) {
+    long better = 0;
+    long tied = 0;
+    const char *keys = game_engine_scoring_get_keys(mode);
+// @source source/game/game_engine_scoring.cpp|for (long index = 0; index < (teams->team_count > 8 ? 8 : teams->team_count); index++)|    return (better << 1) + (tied > 0 ? 1 : 0);
+    return (better << 1) + (tied > 0 ? 1 : 0);
+}
+
+// @source source/game/game_engine_scoring.cpp|void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list, long mode, bool include_inactive)|}
+// @source source/game/game_engine_scoring.cpp|long game_engine_scoring_get_player_compound_rank(long player_index, long team)|}
+
+static long game_engine_scoring_get_team_compound_rank(long team, long mode) {
+    s_game_engine_score_list score_list;
+    game_engine_scoring_build_score_list(&score_list, mode, false);
+    long rank = NONE;
+    for (long index = 0; index < score_list.team_count; index++) {
+        if (team == score_list.team_indices[index]) {
+            rank = score_list.team_ranks[index];
+            break;
+        }
+    }
+    return rank;
+}
+
+// @source source/game/game_engine.cpp|static __forceinline bool game_engine_use_final_scores(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_winning_team(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_winning_player(void)|}
+// @source source/game/game_engine.cpp|long game_engine_get_player_place(long player_index)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_are_players_tied_place(long player_index)|}
+// @source source/game/game_engine.cpp|long game_engine_find_team_place(long team)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_get_team_place_inline(long team)|}
+// @source source/game/game_engine.cpp|bool game_engine_are_teams_tied(void)|}
+// @source source/game/game_engine.cpp|bool game_engine_are_players_tied(void)|}
+// @source source/game/game_engine.cpp|long game_engine_choose_winner_index(void)|}
+
+static long game_engine_get_winning_status(e_game_team team) {
+    long result = 0;
+    if (game_engine_statborg_if_current() && game_engine_has_teams() &&
+        game_engine_is_team_ever_active((unsigned int)team))
+        result = game_engine_get_statborg()->get_team_stat(team, _statborg_entry_rounds_won);
+    return result;
+}
+
+static void game_engine_adjust_team_score(long value, int flag) {
+    c_game_engine *engine = get_current_entry();
+    if (engine)
+        engine->recompute_team_score((e_game_team)value, flag,
+                                     (e_team_scoring_method)current_game_variant()->team_scoring_method);
+}
+
+// @source source/game/game_engine.cpp|bool game_engine_adjust_player_score(long player_index, long adjustment)|}
+// @source source/game/game_engine.cpp|void game_engine_reset_stats_for_round_switch(void)|}
+
+// Engine-supplied sudden death & round-over hooks into game_engine_get_time_left_in_ticks
+// and game_engine_should_end_round.
+long c_game_engine::get_time_left_in_ticks(long time_left, bool advance, bool sudden_death) const {
+    if (!sudden_death || active->config->sudden_death_seconds == 0 ||
+        current_game_variant()->round_time_limit_minutes <= 0)
+        return time_left;
+    bool requested = active->input && active->input->overtime != 0;
+    if (active->config->sudden_death_seconds < 0) {
+        // Infinite sudden death while objective is contested (time_left == 0 && overtime).
+        if (time_left <= 0 && requested)
+            return 1;
+        return time_left;
+    }
+    // Timed sudden death (> 0 seconds).
+    if (active->state->sudden_death_started) {
+        if (!requested || active->state->sudden_death_timer <= 0) {
+            active->state->sudden_death_timer = 0;
+            return 0;
+        }
+        if (advance && active->state->sudden_death_timer > 0)
+            active->state->sudden_death_timer--;
+        return active->state->sudden_death_timer;
+    }
+    if (time_left <= 0 && requested) {
+        active->state->sudden_death_started = 1;
+        active->state->sudden_death_timer = active->config->sudden_death_seconds * active->ticks_per_second;
+        return active->state->sudden_death_timer;
+    }
+    return time_left;
+}
+
+bool c_game_engine::should_end_round(long *winner) const {
+    if (active->input && active->input->round_over != 0) {
+        if (active->input->winning_team != -2)
+            *winner = active->input->winning_team;
+        else
+            *winner = game_engine_choose_winner_index();
+        return true;
+    }
+    return false;
+}
+
+// @source source/game/game_engine.cpp|long game_engine_get_time_left_in_ticks(bool update_event)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_check_round_time_limit_seconds(void)|}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_check_first_active_team(void)|}
+
+// @source source/game/game_engine.cpp|void game_engine_end_round_internal(bool skip_event)|}
+// @source source/game/game_engine.cpp|static __forceinline bool game_engine_end_round_has_teams_running(void)|}
+
+static void game_engine_end_game(e_game_engine_end_condition cond) {
+    if (!game_is_finished()) {
+        active->game.game_finished = 1;
+        active->game.game_finished_state = 1;
+        active->state->last_end_condition = (int)cond;
+    }
+}
+
+static void game_engine_end_round_with_winner_imported(long winner, bool end_game,
+                                                       e_game_engine_end_condition end_condition);
+static void game_engine_end_round_with_winner(long winner, bool end_game, e_game_engine_end_condition end_condition) {
+    active->state->last_round_winner = (int)winner;
+    active->state->last_end_condition = (int)end_condition;
+    active->ended_round = 1;
+    game_engine_end_round_with_winner_imported(winner, end_game, end_condition);
+}
+
+static void game_engine_end_round_with_winner_imported(long winner, bool end_game,
+                                                       e_game_engine_end_condition end_condition) {
+// @source source/game/game_engine.cpp|long winner_score = 0;|    for (long i = 0; i < 2; i++)
+    for (long i = 0; i < 2; i++)
+        g_game_engine_score_cache[i].time = -1;
+    game_engine_globals->flags |= 1;
+}
+
+// @source source/game/game_engine.cpp|void game_engine_check_for_round_winner(void)|}
+
+static void game_engine_initialize_for_new_round(void) {
+    game_engine_reset_stats_for_round_switch();
+    char team_lives = (char)current_game_variant()->team_lives_per_round;
+    for (long i = 0; i < 8; i++)
+        game_engine_globals->shared_team_lives[i] = team_lives;
+    active->state->sudden_death_timer = 0;
+    active->state->sudden_death_started = 0;
+    game_engine_globals->flags &= ~2u;
+    if (game_engine_has_teams()) {
+        game_engine_build_valid_team_mapping();
+        active->state->defending_team = game_engine_globals->team_mapping[0];
+    } else {
+        active->state->defending_team = -1;
+        for (long i = 0; i < 9; i++)
+            game_engine_globals->team_mapping[i] = -1;
+    }
+    active->started_round = 1;
+}
+
+static void game_engine_server_respond_to_new_state(void) {
+// @source source/game/game_engine.cpp|long desired_state = game_engine_globals->desired_game_engine_state;|    simulation_action_game_engine_globals_update(4);
+    simulation_action_game_engine_globals_update(4);
+}
+
+// @source source/game/game_engine.cpp|static __forceinline void game_engine_set_desired_state(long state)|}
+
+static void game_engine_update_after_game_local(void) {
+    if (!get_current_entry() || thread_state_test())
+        return;
+    if (!game_is_finished()) {
+        switch ((short)game_engine_globals->game_engine_state) {
+        case 2:
+            if (--game_engine_globals->state_change_timer <= 0) {
+                if (game_engine_globals->round_index < 31) {
+                    game_engine_set_desired_state(3);
+                    game_engine_globals->candy_monitor_manager.dispose_from_old_round();
+                } else {
+                    game_engine_end_game(game_engine_end_condition_game_end_exceeded_maximum_rounds);
+                }
+            }
+            break;
+        case 3:
+            if (--game_engine_globals->state_change_timer <= 0)
+                game_engine_set_desired_state(1);
+            break;
+        }
+        game_engine_server_respond_to_new_state();
+        return;
+    }
+    if (game_engine_globals->game_finished)
+        return;
+    game_engine_globals->game_finished = 1;
+    simulation_action_game_engine_globals_update(8);
+    if ((short)game_engine_globals->game_engine_state == 1) {
+        if (game_engine_globals->desired_game_engine_state == 1) {
+            game_engine_end_round_with_winner(game_engine_choose_winner_index(), false,
+                                              game_engine_end_condition_game_end_external);
+        }
+        if (game_engine_globals->desired_game_engine_state != 1)
+            game_engine_server_respond_to_new_state();
+    }
+    game_engine_reset_stats_for_round_switch();
+    c_game_statborg *statborg = game_engine_get_statborg();
+    if (statborg) {
+        statborg->m_stats_started = false;
+        statborg->m_finalized = true;
+    }
+}
+
+// @source source/game/game_engine_notifications.cpp|static __forceinline bool notifications_kill_use_shared_life(e_game_team team)|}
+
+static void lose_life(long victim_absolute_index) {
+    player_datum *victim_player = player_get(victim_absolute_index);
+// @source source/game/game_engine_notifications.cpp|if (tls_game_globals()->options.game_mode == 2 && !notifications_game_is_predicted() && game_engine_in_round() &&|block
+}
+
+#pragma pop_macro("game_engine_is_team_active")
+#pragma pop_macro("game_engine_handle_time_messages")
+#pragma pop_macro("simulation_action_game_engine_player_update")
+
+// ---- State marshaling between POD MatchRoundsState and Halo 3 Context ------
+static void load_context(Context *ctx, MatchRoundsState *s, const MatchRoundsConfig *c, const RoundInput *in) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->config = c;
+    ctx->state = s;
+    ctx->input = in;
+    ctx->n = c->player_count < 0 ? 0 : (c->player_count > 16 ? 16 : c->player_count);
+    ctx->ticks_per_second = c->tick_rate > 0 ? c->tick_rate : 30;
+    ctx->time = in ? in->tick : 0;
+    ctx->rng_seed = s->seed ? s->seed : 1u;
+
+    ctx->variant.engine_type = c->engine_type;
+    ctx->variant.round_time_limit_minutes = c->round_time_limit_minutes;
+    ctx->variant.round_limit = c->round_limit;
+    ctx->variant.early_victory_win_count = c->early_victory_win_count;
+    ctx->variant.team_scoring_method = c->team_scoring_method;
+    ctx->variant.lives_per_round = c->lives_per_round;
+    ctx->variant.team_lives_per_round = c->team_lives_per_round;
+    ctx->variant.score_to_win = c->score_to_win;
+
+    ctx->game.options.game_mode = 2;
+    ctx->game.options.game_simulation = 0;
+    ctx->game.game_finished = s->finished;
+    ctx->game.game_finished_state = s->finished;
+
+    ctx->globals.game_engine_index = c->engine_type;
+    ctx->globals.game_engine_state = s->game_engine_state;
+    ctx->globals.desired_game_engine_state = s->desired_game_engine_state;
+    ctx->globals.round_index = s->round_index;
+    ctx->globals.state_change_timer = s->state_change_timer;
+    ctx->globals.round_start_time = s->round_start_time;
+    ctx->globals.game_finished = s->game_finished_handled;
+    ctx->globals.flags = s->flags | (c->teams_enabled ? 8u : 0u) | 4u;
+    ctx->globals.active_teams = (unsigned short)s->active_teams;
+    ctx->globals.ever_active_teams = (unsigned short)s->ever_active_teams;
+    ctx->globals.valid_team_mask = (unsigned short)s->valid_team_mask;
+    ctx->globals.designator_mask = (unsigned short)s->designator_mask;
+    for (int i = 0; i < 9; ++i) ctx->globals.team_mapping[i] = (short)s->team_mapping[i];
+    for (int t = 0; t < 8; ++t) ctx->globals.shared_team_lives[t] = (char)s->team_lives[t];
+
+    ctx->globals.statborg.m_stats_started = s->stats_started != 0;
+    ctx->globals.statborg.m_finalized = s->stats_finalized != 0;
+    for (int i = 0; i < 16; ++i) {
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_score] = (short)s->player_round_score[i];
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_total_score] = (short)s->player_total_score[i];
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_kills] = (short)s->player_kills[i];
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_deaths] = (short)s->player_deaths[i];
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_assists] = (short)s->player_assists[i];
+        ctx->globals.statborg.m_player_stats[i][_statborg_entry_rounds_won] = (short)s->player_rounds_won[i];
+        ctx->globals.statborg.players[i].round_locked = (signed char)s->player_round_locked[i];
+        ctx->slots[i].lives = s->player_lives[i];
+    }
+    for (int t = 0; t < 8; ++t) {
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_score] = (short)s->team_round_score[t];
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_total_score] = (short)s->team_total_score[t];
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_kills] = (short)s->team_kills[t];
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_deaths] = (short)s->team_deaths[t];
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_assists] = (short)s->team_assists[t];
+        ctx->globals.statborg.m_team_stats[t][_statborg_entry_rounds_won] = (short)s->team_rounds_won[t];
+        ctx->globals.statborg.teams[t].round_locked = (signed char)s->team_round_locked[t];
+    }
+    ctx->cache[0].time = -1;
+    ctx->cache[1].time = -1;
+}
+
+static void save_context(const Context *ctx, MatchRoundsState *s) {
+    s->game_engine_state = (int)ctx->globals.game_engine_state;
+    s->desired_game_engine_state = (int)ctx->globals.desired_game_engine_state;
+    s->round_index = (int)ctx->globals.round_index;
+    s->state_change_timer = (int)ctx->globals.state_change_timer;
+    s->round_start_time = (int)ctx->globals.round_start_time;
+    s->finished = ctx->game.game_finished;
+    s->game_finished_handled = (int)ctx->globals.game_finished;
+    s->flags = (unsigned int)ctx->globals.flags;
+    s->active_teams = ctx->globals.active_teams;
+    s->ever_active_teams = ctx->globals.ever_active_teams;
+    s->valid_team_mask = ctx->globals.valid_team_mask;
+    s->designator_mask = ctx->globals.designator_mask;
+    for (int i = 0; i < 9; ++i) s->team_mapping[i] = ctx->globals.team_mapping[i];
+    for (int t = 0; t < 8; ++t) s->team_lives[t] = (int)(unsigned char)ctx->globals.shared_team_lives[t];
+    s->seed = (unsigned int)ctx->rng_seed;
+    s->stats_started = ctx->globals.statborg.m_stats_started ? 1 : 0;
+    s->stats_finalized = ctx->globals.statborg.m_finalized ? 1 : 0;
+    for (int i = 0; i < 16; ++i) {
+        s->player_round_score[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_score];
+        s->player_total_score[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_total_score];
+        s->player_kills[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_kills];
+        s->player_deaths[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_deaths];
+        s->player_assists[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_assists];
+        s->player_rounds_won[i] = ctx->globals.statborg.m_player_stats[i][_statborg_entry_rounds_won];
+        s->player_round_locked[i] = ctx->globals.statborg.players[i].round_locked;
+        s->player_lives[i] = ctx->slots[i].lives;
+    }
+    for (int t = 0; t < 8; ++t) {
+        s->team_round_score[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_score];
+        s->team_total_score[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_total_score];
+        s->team_kills[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_kills];
+        s->team_deaths[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_deaths];
+        s->team_assists[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_assists];
+        s->team_rounds_won[t] = ctx->globals.statborg.m_team_stats[t][_statborg_entry_rounds_won];
+        s->team_round_locked[t] = ctx->globals.statborg.teams[t].round_locked;
+    }
+}
+
+static void sync_players_basic(Context *ctx, const RoundInput *in) {
+    for (int i = 0; i < ctx->n; ++i) {
+        const PlayerInput &pi = in->players[i];
+        player_datum &pd = ctx->slots[i];
+        pd.flags = pi.active ? 1u : 2u;
+        pd.unit_index = pi.alive ? i : -1;
+        int team = ctx->config->teams_enabled ? pi.team : i;
+        pd.configuration.host.team_index = team;
+        pd.configuration.host.team = team;
+    }
+}
+
+extern "C" void h3_match_rounds_init(MatchRoundsState *state, const MatchRoundsConfig *config) {
+    if (!state || !config) return;
+    memset(state, 0, sizeof(*state));
+    state->desired_game_engine_state = 1;
+    state->defending_team = -1;
+    state->last_round_winner = -1;
+    state->seed = config->seed ? config->seed : 1u;
+    state->flags = (config->teams_enabled ? 8u : 0u) | 4u;
+    for (int i = 0; i < 9; ++i) state->team_mapping[i] = -1;
+    int init_lives = config->lives_per_round > 0 ? config->lives_per_round : -1;
+    for (int i = 0; i < 16; ++i) state->player_lives[i] = init_lives;
+    for (int t = 0; t < 8; ++t) state->team_lives[t] = config->team_lives_per_round;
+}
+
+extern "C" void h3_match_rounds_from_frame(const match_io::Frame *frame, int sim_tick, RoundInput *out) {
+    if (!frame || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->round = frame->round;
+    out->tick = sim_tick;
+    out->custom_team_score = frame->custom_team_score;
+    out->team_score[0] = frame->team_score[0];
+    out->team_score[1] = frame->team_score[1];
+    out->round_over = frame->round_over;
+    out->overtime = frame->overtime;
+    out->winning_team = (frame->winning_team == -2) ? -1 : (frame->winning_team >= 0 ? frame->winning_team : -2);
+    int n = frame->player_count < 0 ? 0 : (frame->player_count > 16 ? 16 : frame->player_count);
+    for (int i = 0; i < n; ++i) {
+        const match_io::Player &fp = frame->players[i];
+        PlayerInput &pi = out->players[i];
+        pi.team = fp.team;
+        pi.active = 1;
+        pi.alive = fp.alive;
+        pi.died = (fp.killed_by != -2) ? 1 : 0;
+        pi.lives = -2;
+        pi.score = fp.score;
+    }
+}
+
+extern "C" void h3_match_rounds_tick(MatchRoundsState *state, const MatchRoundsConfig *config,
+                                     const RoundInput *input, RoundOutput *out) {
+    if (!state || !config || !input || !out) return;
+    if (!state->initialized) {
+        if (input->round >= 0)
+            state->round_index = input->round;
+        state->initialized = 1;
+    }
+
+    Context ctx;
+    load_context(&ctx, state, config, input);
+    active = &ctx;
+
+    // 1. Sync player rosters and active teams before any state transition.
+    sync_players_basic(&ctx, input);
+    if (game_engine_has_teams())
+        game_engine_recompute_active_teams();
+
+    // 2. First tick: enter state 1 (in-round) immediately.
+    if (ctx.globals.game_engine_state == 0 && ctx.globals.desired_game_engine_state == 1) {
+        game_engine_server_respond_to_new_state();
+    }
+
+    // 3. Process in-round deaths, scores, time/overtime, and round-end checks.
+    if (game_engine_in_round() && !game_is_finished()) {
+        // Lives / deaths
+        for (int i = 0; i < ctx.n; ++i) {
+            const PlayerInput &pi = input->players[i];
+            if (pi.lives != -2) {
+                ctx.slots[i].lives = pi.lives;
+            } else if (pi.died) {
+                lose_life(i);
+            }
+        }
+        // Tiebreaker stats
+        for (int i = 0; i < ctx.n; ++i) {
+            const PlayerInput &pi = input->players[i];
+            ctx.globals.statborg.m_player_stats[i][_statborg_entry_kills] = (short)pi.kills;
+            ctx.globals.statborg.m_player_stats[i][_statborg_entry_deaths] = (short)pi.deaths;
+            ctx.globals.statborg.m_player_stats[i][_statborg_entry_assists] = (short)pi.assists;
+        }
+        if (game_engine_has_teams()) {
+            for (int t = 0; t < 8; ++t) {
+                long tk = 0, td = 0, ta = 0;
+                for (int i = 0; i < ctx.n; ++i) {
+                    if (ctx.slots[i].configuration.host.team_index == t) {
+                        tk += input->players[i].kills;
+                        td += input->players[i].deaths;
+                        ta += input->players[i].assists;
+                    }
+                }
+                ctx.globals.statborg.m_team_stats[t][_statborg_entry_kills] = (short)MIN(MAX(tk, -30000), 30000);
+                ctx.globals.statborg.m_team_stats[t][_statborg_entry_deaths] = (short)MIN(MAX(td, -30000), 30000);
+                ctx.globals.statborg.m_team_stats[t][_statborg_entry_assists] = (short)MIN(MAX(ta, -30000), 30000);
+            }
+        }
+        // Player scores via original game_engine_adjust_player_score (which also
+        // runs c_game_engine::recompute_team_score for team_scoring_method).
+        for (int i = 0; i < ctx.n; ++i) {
+            long cur = ctx.globals.statborg.get_player_stat(i, _statborg_entry_score);
+            long delta = (long)input->players[i].score - cur;
+            if (delta != 0)
+                game_engine_adjust_player_score(i, delta);
+        }
+        // Authoritative custom team score override (e.g. King, Territories).
+        if (input->custom_team_score && game_engine_has_teams()) {
+            for (int t = 0; t < 2; ++t) {
+                long cur = ctx.globals.statborg.get_team_stat(t, _statborg_entry_score);
+                long delta = (long)input->team_score[t] - cur;
+                if (delta != 0) {
+                    ctx.globals.statborg.adjust_team_stat((e_game_team)t, _statborg_entry_score, (short)delta, 6);
+                    ctx.cache[0].time = -1;
+                    ctx.cache[1].time = -1;
+                }
+            }
+        }
+        // Advance overtime timer / flags, then evaluate round winner.
+        (void)game_engine_get_time_left_in_ticks(true);
+        game_engine_check_for_round_winner();
+        // Immediately reflect state 1 -> 2 or match finalization.
+        game_engine_update_after_game_local();
+    } else {
+        // Intermission (state 2), reset (state 3), or match finished.
+        game_engine_update_after_game_local();
+    }
+
+    // 4. Persist state and build ergonomic RoundOutput.
+    save_context(&ctx, state);
+
+    memset(out, 0, sizeof(*out));
+    out->engine_state = state->game_engine_state;
+    out->round_index = state->round_index;
+    out->start_next_round = ctx.started_round;
+    out->round_ended_this_tick = ctx.ended_round;
+    out->match_finished = state->finished;
+    out->phase = state->finished ? 4 : state->game_engine_state;
+    out->locked = (state->finished || state->game_engine_state != 1) ? 1 : 0;
+    out->in_overtime = (!state->finished && state->game_engine_state == 1 && TEST_BIT(ctx.globals.flags, 1)) ? 1 : 0;
+    out->reset_players = (ctx.started_round && state->round_index > 0 && config->round_reset_players) ? 1 : 0;
+    out->reset_map = (ctx.started_round && state->round_index > 0 && config->round_reset_map) ? 1 : 0;
+    out->defending_team = state->defending_team;
+    for (int i = 0; i < 9; ++i) out->team_mapping[i] = state->team_mapping[i];
+    out->round_winner = state->last_round_winner;
+    out->end_condition = state->last_end_condition;
+    out->elapsed_ticks = (int)game_engine_round_time_get();
+    if (config->round_time_limit_minutes > 0)
+        out->remaining_ticks = (int)game_engine_get_time_left_in_ticks(false);
+    else
+        out->remaining_ticks = -1;
+    out->state_timer_ticks = state->state_change_timer;
+
+    // Standings / winners from original Halo 3 scoring list.
+    ctx.cache[0].time = -1;
+    ctx.cache[1].time = -1;
+    long rank_mode = game_engine_use_final_scores() ? 1 : 0;
+    if (game_engine_has_teams()) {
+        long wt = game_engine_get_winning_team();
+        out->match_winner = (wt >= 0 && wt < 8) ? (int)wt : -1;
+        out->match_tied = game_engine_are_teams_tied() ? 1 : 0;
+    } else {
+        out->match_winner = (int)game_engine_get_winning_player();
+        out->match_tied = game_engine_are_players_tied() ? 1 : 0;
+    }
+
+    for (int i = 0; i < 16; ++i) {
+        out->player_score[i] = state->player_round_score[i];
+        out->player_total_score[i] = (int)game_engine_get_player_score(i, true);
+        out->player_rounds_won[i] = state->player_rounds_won[i];
+        out->player_lives[i] = state->player_lives[i];
+        out->player_eliminated[i] = (i < ctx.n && game_engine_player_is_out_of_lives(i)) ? 1 : 0;
+        out->player_rank[i] = (i < ctx.n) ? (int)game_engine_scoring_get_player_compound_rank(i, rank_mode) : -1;
+    }
+    for (int t = 0; t < 8; ++t) {
+        out->team_score[t] = state->team_round_score[t];
+        int t_total = state->team_round_locked[t] ? state->team_total_score[t]
+                                                  : (state->team_total_score[t] + state->team_round_score[t]);
+        out->team_total_score[t] = t_total;
+        out->team_rounds_won[t] = state->team_rounds_won[t];
+        out->team_lives[t] = state->team_lives[t];
+        out->team_rank[t] =
+            game_engine_is_team_ever_active((unsigned int)t) ? (int)game_engine_scoring_get_team_compound_rank(t, rank_mode) : -1;
+    }
+
+    active = nullptr;
+}
+
+// game_engine_notify_player_killed consumes a packed reporting byte,
+// before the victim's unit is detached. Retain both scoring and the
+// alive-unit iterator from that point in the update.
+namespace notification {
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+// @source source/game/game_results_damage_breakdown_types.h|enum e_game_results_damage_breakdown_type|#endif
+// @source source/game/game_results_damage_type_description_types.h|struct e_game_results_damage_type_description|#endif
+// @source source/game/game_results.cpp|const e_game_results_damage_type_description g_game_results_damage_type_descriptions[61] =|;
+// @source source/units/units.cpp|union s_melee_damage_reporting_info|struct s_pickup_weapon_event
+// @source source/units/units.cpp|static __forceinline unsigned char units_melee_attack_damage_reporting_info_build(|}
+
+using s_data_iterator = decltype(c_data_iterator<player_datum>::m_iterator);
+static player_datum *next_slot(s_data_iterator *it) {
+    if (++it->index >= active->n) return nullptr;
+    it->absolute_index = it->index;
+    return &it->data[it->index];
+}
+#pragma push_macro("data_iterator_next")
+#pragma push_macro("game_engine_is_team_active")
+#undef data_iterator_next
+#undef game_engine_is_team_active
+#define data_iterator_next match_rounds::notification::next_slot
+#define game_engine_is_team_active match_rounds::game_engine_is_team_active
+// @source source/game/player_with_unit_iterator.h|class c_player_with_unit_iterator|#endif
+// @source source/game/players.cpp|bool c_player_with_unit_iterator::next()|}
+// @source source/game/game_engine_team.cpp|extern "C" int game_engine_teams_get_number_of_players_alive(int team)|}
+
+extern "C" unsigned h3_match_kill_flags(const MatchRoundsState *state, const MatchRoundsConfig *config,
+    const RoundInput *input, int killer, int victim, int betrayal, unsigned char type, unsigned char modifier) {
+    if (victim < 0 || victim >= config->player_count || victim >= 16) return 0;
+    Context ctx;
+    MatchRoundsState copy = *state;
+    load_context(&ctx, &copy, config, input);
+    Context *prior = active;
+    active = &ctx;
+    sync_players_basic(&ctx, input);
+    player_datum *victim_player = &ctx.slots[victim];
+    unsigned char damage = units_melee_attack_damage_reporting_info_build(type, modifier);
+// @source source/game/game_engine_notifications.cpp|long damage_type = damage >> 2;|victim_player->last_death_round_ticks
+// @source source/game/game_engine_notifications.cpp|if (damage_type != 58)|block
+    (void)message;
+    active = prior;
+    return (unsigned)kill_flags.get_unsafe();
+}
+#pragma pop_macro("game_engine_is_team_active")
+#pragma pop_macro("data_iterator_next")
+} // namespace notification
+} // namespace match_rounds
+
+#pragma pop_macro("memcpy")
+#pragma pop_macro("memset")
+#pragma pop_macro("NONE")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("SET_BIT")
+#pragma pop_macro("TEST_BIT")
+#pragma clang diagnostic pop

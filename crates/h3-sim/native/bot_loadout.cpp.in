@@ -1,0 +1,164 @@
+// Inventory adapter for the supplied multiplayer bots. Keep all scratch data
+// inside the call — native simulations and WASM matches may run concurrently.
+#pragma push_macro("NONE")
+#pragma push_macro("MAX")
+#pragma push_macro("MIN")
+#undef NONE
+#undef MIN
+#undef MAX
+#define NONE (-1)
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
+namespace bot_loadout {
+// @source source/objects/damage_reporting_types.h|enum e_damage_reporting_type|}
+;
+enum { _weapon_definition_support_weapon = 13, _weapon_definition_melee_only = 24 };
+constexpr bool campaign=false;
+struct Flags { unsigned bits; bool test(int bit) const {return (bits & (1u<<bit))!=0;} };
+struct DefInput {
+    unsigned flags;
+    int reporting, barrel_reporting, trigger,secondary_action,projectiles,headshot;
+    int magazines, mode_weapon,zoom_levels;
+    float zoom_min,zoom_max,autoaim_range;
+};
+struct Inventory {
+    DefInput def;
+    int id,loaded,reserve,hot,charging;
+    float age,heat;
+};
+struct Input {
+    Inventory slots[2];
+    int have_second,tick,last_seen,visible,target,mounted,cluster,parent;
+    float dt,range,shields,vehicle_radius,vehicle_vitality;
+};
+struct Memory { int weapon,swap_until,combo_target,noob_combo_until; };
+static_assert(sizeof(Input)==212);
+struct projectile_definition {struct {long index;} collision_damage,impact_damage;};
+struct s_damage_effect_definition {struct {unsigned flags;} damage;};
+struct weapon_definition {
+    Flags m_flags{};
+    struct { int n; int count()const{return n;} } magazines{};
+    int barrel_count,trigger_count,reporting_type,multiplayer_weapon_type,zoom_level_count;
+    float zoom_magnification_minimum,zoom_magnification_maximum,autoaim_range;
+    struct {int projectile_index,damage_reporting_type,projectile_count;} barrels[1];
+    struct {int behavior,secondary_action;} triggers[1];
+    projectile_definition projectile;
+    s_damage_effect_definition damage;
+    const void* tag(int id)const{
+        return id==0 ? (const void*)&projectile : (const void*)&damage;
+    }
+    void bind(const DefInput& d) {
+        m_flags.bits=d.flags;
+        magazines.n=d.magazines;
+        barrel_count=d.projectiles!=0;
+        trigger_count=d.trigger>=0;
+        reporting_type=d.reporting;
+        multiplayer_weapon_type=d.mode_weapon;
+        zoom_level_count=d.zoom_levels;
+        zoom_magnification_minimum=d.zoom_min;
+        zoom_magnification_maximum=d.zoom_max;
+        autoaim_range=d.autoaim_range;
+        barrels[0]={d.headshot<0?NONE:0,d.barrel_reporting,d.projectiles};
+        triggers[0]={d.trigger,d.secondary_action};
+        projectile={{NONE},{1}};
+        damage.damage.flags=d.headshot>0 ? 2u:0u;
+    }
+};
+namespace h3bots {
+// @source port/sdk/bots/behavior.h|enum class WeaponKind|inline bool grenade_target(
+#define tag_get(group,index) weapon.tag(index)
+// @source port/sdk/bots/combat.h|struct WeaponProfile {|inline bool can_dual_wield_weapon(
+#undef tag_get
+}
+using namespace h3bots;
+struct weapon_datum {
+    Flags weapon_flags;
+    float heat,maximum_shield_vitality,maximum_body_vitality,bounding_radius;
+    int object_type;
+    struct {int rounds_loaded,rounds_inventory;} magazines[1];
+};
+struct unit_datum { struct {int current_weapon_index; long weapon_object_indices[4];}unit; };
+struct Contact {
+    int unit,vehicle,cluster;
+    float range;
+    bool heavy{},shield_jackal{},dangerous_melee{};
+};
+struct Brain {
+    float last_shields;
+    int swap_until,last_seen_tick,interest,desired_seat;
+};
+struct Loadout {
+    static constexpr int _object_type_vehicle=1;
+    const Input& input;
+    weapon_definition defs[2]{};
+    weapon_datum objects[4]{};
+    const weapon_definition* weapon_info(long id)const{return id>=0 && id<2 ? &defs[id]:nullptr;}
+    const weapon_datum* bot_get_object_datum(long id)const{return id>=0 && id<4?&objects[id]:nullptr;}
+    float weapon_get_age(long id)const{return input.slots[id].age;}
+// @source port/app/features/mp_bots.cpp|bool is_invincible_platform(long vehicle_id) {|}
+// @source port/app/features/mp_bots.cpp|bool usable_weapon(long id, const weapon_definition *w) {|}
+// @source port/app/features/mp_bots.cpp|int combat_weapon(const unit_datum &unit,|}
+    int choose(Memory &state){
+        const auto& in=input;
+        for(int i=0;i<2;i++){
+            const auto &src=in.slots[i];
+            defs[i].bind(src.def);
+            objects[i].magazines[0]={src.loaded,src.reserve};
+            objects[i].heat=src.heat;
+            objects[i].weapon_flags.bits=src.hot?2:0;
+        }
+        objects[3].bounding_radius=in.vehicle_radius;
+        objects[3].maximum_body_vitality=in.vehicle_vitality;
+        objects[3].object_type=_object_type_vehicle;
+        const int tick=in.tick,weapon=in.slots[0].id,parent=in.parent;
+        const float dt=in.dt;
+        const bool fresh=state.weapon==NONE, fight=in.visible;
+        auto& s=state;
+        Brain b{in.shields,state.swap_until,in.last_seen,NONE,NONE};
+        if(!fresh && s.weapon!=weapon){
+            auto ceilf=[](float x){return __builtin_ceilf(x);};
+// @source port/app/features/mp_bots.cpp|b.swap_until = tick + (int)ceilf(1.3f / dt);|;
+        }
+        s.weapon=weapon;
+        state.swap_until=b.swap_until;
+        unit_datum unit{{0,{0,in.have_second?1:NONE,NONE,NONE}}};
+        Contact enemy{2,in.mounted?3:NONE,in.cluster,in.range};
+        const auto *info=weapon_info(0);
+        const auto *weapon_datum_ptr=bot_get_object_datum(0);
+        const auto kind=weapon_profile(info).kind;
+        int trigger=in.slots[0].charging;
+// @source port/app/features/mp_bots.cpp|bool laser_charging = kind == WeaponKind::laser|;
+        // The infantry input interface only provides an actual charged
+        // secondary release (tracked in the caller), not campaign commands.
+        const bool followup=in.target!=NONE && in.target==state.combo_target && tick<state.noob_combo_until;
+        const bool carrying=info->multiplayer_weapon_type!=0;
+// @source port/app/features/mp_bots.cpp|int wanted = unit.unit.current_weapon_index;|} else if (!campaign && !fight && parent == NONE && b.interest
+        // No item-swap target is exposed by this host's navigation adapter.
+// @source port/app/features/mp_bots.cpp|} else if (!campaign && !fight && (tick - b.last_seen_tick) * dt > 1.3f|bool switching = wanted !=
+        return wanted;
+    }
+};
+extern "C" void h3_bot_combo_release(Memory* state,int target,int tick,float dt) {
+    auto& b=*state;
+    Contact enemy{target,NONE,0,0};
+    auto ceilf=[](float x){return __builtin_ceilf(x);};
+// @source port/app/features/mp_bots.cpp|b.combo_target = enemy.unit;|;
+// @source port/app/features/mp_bots.cpp|b.noob_combo_until = tick + (int)ceilf(1.5f / dt);|;
+}
+extern "C" int h3_bot_loadout(const Input* in,Memory* state){
+    Loadout inventory{*in};
+    return inventory.choose(*state);
+}
+extern "C" void h3_bot_weapon_profile(const DefInput* d,int* kind,int* report,int* precision,float* red) {
+    weapon_definition info{};
+    info.bind(*d);
+    auto profile=weapon_profile(&info);
+    *kind=(int)profile.kind;
+    *report=weapon_reporting_type(&info);
+    *precision=profile.precision();
+    *red=red_reticle_range(&info,NONE);
+}
+}
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NONE")

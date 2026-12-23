@@ -1,0 +1,1022 @@
+// Halo 3 VIP (engine_type 6) objective controller compiled directly from the
+// supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum_no_init, c_enum
+// - source/math/random_math.h: random_seed_next
+// - source/math/random_math_range.h: random_range
+// - source/game/area_cycle_options_types.h: e_area_cycle_options
+// - source/math/real_math.cpp: point_to_line_distance_squared3d, fast_normalize3d
+// - source/math/matrix_math.cpp: matrix4x3_transform_point
+// - source/math/collisions_simple.cpp:
+//   collision_point_in_sphere, collision_point_in_cylinder, collision_point_in_box
+// - source/objects/multiplayer_game_objects.cpp:
+//   multiplayer_game_objects_point_in_sphere_boundary,
+//   multiplayer_game_objects_point_in_cylinder_boundary,
+//   multiplayer_game_objects_point_in_box_boundary,
+//   point_in_multiplayer_object_boundary,
+//   player_in_multiplayer_object_boundary,
+//   multiplayer_game_objects_calculate_sphere_boundary_geometry,
+//   multiplayer_game_objects_calculate_cylinder_boundary_geometry,
+//   multiplayer_object_calculate_boundary_geometry_from_properties,
+//   multiplayer_object_calculate_box_boundary_geometry
+// - source/game/game_engine_area_set.cpp:
+//   c_area::set_selected, c_area::is_selected, c_area_set_compare_by_order_index
+// - source/game/game_engine_team.cpp:
+//   game_engine_is_team_designator_valid, game_engine_next_team,
+//   game_engine_team_index_to_team_designator, game_engine_next_active_team,
+//   game_engine_next_inactive_team, game_engine_build_valid_team_mapping,
+//   game_engine_recompute_active_teams
+// - source/game/game_engine_vip.cpp:
+//   c_destination_zone::team_visited, c_destination_zone::set_selected,
+//   game_engine_vip_player_has_unit, game_engine_vip_team_has_vip,
+//   c_vip_engine::{get_defending_team_index, initialize_for_new_map,
+//   initialize_for_new_round, emit_game_start_event, player_changed_teams,
+//   apply_game_engine_traits_for_player, player_about_to_spawn, player_update,
+//   player_just_spawned, update, player_killed_player},
+//   player_was_vip, player_is_vip, vip_player_was_vip_inline,
+//   randomly_choose_vip, set_team_vip, vip_select_next_destination_zone,
+//   sanity_check_vips, c_area_set::{initialize, select_area, find_selected_area,
+//   update_areas}
+
+namespace objective_vip {
+
+#pragma push_macro("NONE")
+#undef NONE
+static constexpr long NONE = -1;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float k_real_epsilon = 0.0001f;
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+static __forceinline float fabsf(float x) { return x < 0.0f ? -x : x; }
+static __forceinline double fabs(double x) { return x < 0.0 ? -x : x; }
+static __forceinline float sqrtf(float x) { return __builtin_sqrtf(x); }
+static __forceinline float reciprocal_square_root(float x) { return 1.0f / __builtin_sqrtf(x); }
+static __forceinline unsigned int vip_rotl(unsigned int value, int shift) {
+    unsigned int s = (unsigned int)shift & 31u;
+    return s == 0 ? value : (value << s) | (value >> (32u - s));
+}
+
+static void qsort(void *base, unsigned long count, unsigned long size,
+                  int (*cmp)(const void *, const void *)) {
+    unsigned char *bytes = (unsigned char *)base;
+    unsigned char tmp[16];
+    for (unsigned long i = 1; i < count; ++i) {
+        __builtin_memcpy(tmp, bytes + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && cmp(bytes + (j - 1) * size, tmp) > 0) {
+            __builtin_memcpy(bytes + j * size, bytes + (j - 1) * size, size);
+            --j;
+        }
+        __builtin_memcpy(bytes + j * size, tmp, size);
+    }
+}
+
+#pragma push_macro("_rotl")
+#undef _rotl
+#define _rotl objective_vip::vip_rotl
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short random_range(unsigned long *seed, short minimum, short maximum)|}
+
+// @source source/game/area_cycle_options_types.h|enum e_area_cycle_options|};
+};
+
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+
+enum e_game_team : long {
+    _game_team_none = -1,
+    _game_team_default = 0,
+};
+
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_first = 0,
+    _multiplayer_team_designator_none = 8,
+};
+
+enum e_game_engine_type : long {
+    _game_engine_vip = 6,
+    _game_engine_type_vip = 6,
+};
+
+enum e_game_results_statistic : long {
+    _game_results_statistic_games_played = 0,
+    _game_results_statistic_vip_takedowns = 1,
+    _game_results_statistic_vip_kills_as_vip = 2,
+    _game_results_statistic_vip_guard_time = 3,
+    _game_results_statistic_vip_time_as_vip = 4,
+    _game_results_statistic_vip_lives_as_vip = 5,
+};
+
+enum e_game_engine_end_condition : long {
+    game_engine_end_condition_vip_killed = 1,
+};
+
+enum e_vip_zone_order_setting : unsigned char {
+    _vip_zone_order_random = 0,
+    _vip_zone_order_sequential = 1,
+    k_vip_zone_order_settings_count = 2,
+};
+
+enum e_multiplayer_object_data_flags : long {
+    _multiplayer_object_data_flag_selected = 8,
+    k_multiplayer_object_data_flags_count = 12,
+};
+
+struct real_point3d { float x, y, z; };
+union real_vector3d {
+    struct { float i, j, k; };
+    float n[3];
+};
+struct real_plane3d {
+    real_vector3d normal;
+    float distance;
+};
+struct real_matrix3x3 {
+    real_vector3d forward, left, up;
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static const real_vector3d k_forward3d = {{1.0f, 0.0f, 0.0f}};
+static const real_vector3d k_left3d = {{0.0f, 1.0f, 0.0f}};
+static const real_vector3d k_up3d = {{0.0f, 0.0f, 1.0f}};
+static const real_vector3d *const global_forward3d = &k_forward3d;
+static const real_vector3d *const global_left3d = &k_left3d;
+static const real_vector3d *const global_up3d = &k_up3d;
+
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *p0, const real_point3d *p1, real_vector3d *v) {
+    v->i = p1->x - p0->x;
+    v->j = p1->y - p0->y;
+    v->k = p1->z - p0->z;
+    return v;
+}
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = a->x - b->x, dy = a->y - b->y, dz = a->z - b->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *r) {
+    r->i = v->i * s;
+    r->j = v->j * s;
+    r->k = v->k * s;
+    return r;
+}
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t;
+    r->y = p->y + v->j * t;
+    r->z = p->z + v->k * t;
+    return r;
+}
+static __forceinline real_vector3d *point_from_line3d(const real_vector3d *p, const real_vector3d *v, float t, real_vector3d *r) {
+    r->i = p->i + v->i * t;
+    r->j = p->j + v->j * t;
+    r->k = p->k + v->k * t;
+    return r;
+}
+static __forceinline real_vector3d *matrix4x3_transform_vector(const real_matrix4x3 *m, const real_vector3d *v, real_vector3d *r) {
+    float i = v->i * m->scale, j = v->j * m->scale, k = v->k * m->scale;
+    r->i = i * m->forward.i + j * m->left.i + k * m->up.i;
+    r->j = i * m->forward.j + j * m->left.j + k * m->up.j;
+    r->k = i * m->forward.k + j * m->left.k + k * m->up.k;
+    return r;
+}
+
+// @source source/math/real_math.cpp|real_vector3d *fast_normalize3d(real_vector3d *vector)|}
+// @source source/math/real_math.cpp|float point_to_line_distance_squared3d(const real_point3d *point, const real_point3d *origin,|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_transform_point(const real_matrix4x3 *matrix, const real_point3d *point, real_point3d *result)|}
+
+// @source source/math/collisions_simple.cpp|bool collision_point_in_sphere(const real_point3d *point, const real_point3d *sphere_center, float radius)|}
+// @source source/math/collisions_simple.cpp|static __forceinline float collisions_simple_point_dot_vector3d(const real_point3d *p, const real_vector3d *v)|}
+// @source source/math/collisions_simple.cpp|bool collision_point_in_cylinder(const real_point3d *point, const real_matrix4x3 *cylinder_matrix, float radius,|}
+// @source source/math/collisions_simple.cpp|static __forceinline void collisions_simple_plane_from_point_and_normal(real_plane3d *plane, const real_point3d *point,|}
+// @source source/math/collisions_simple.cpp|static __forceinline float collisions_simple_plane_distance(const real_plane3d *plane, const real_point3d *point)|}
+// @source source/math/collisions_simple.cpp|bool collision_point_in_box(const real_point3d *point, const real_matrix4x3 *box_matrix, float width, float length,|}
+
+template <typename T, long k_count> struct c_static_array {
+    T m_storage[k_count];
+    __forceinline T &operator[](long index) { return m_storage[index]; }
+    __forceinline const T &operator[](long index) const { return m_storage[index]; }
+    __forceinline T *begin() { return m_storage; }
+    __forceinline void set_all(const T &v) {
+        for (long i = 0; i < k_count; ++i) m_storage[i] = v;
+    }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long type;
+    long shader;
+    float width;
+    float depth;
+    float height;
+    float neg_height;
+    real_matrix4x3 matrix;
+    float radius;
+};
+
+struct s_multiplayer_object_properties {
+    c_flags_no_init<e_multiplayer_object_data_flags, short, 12> flags;
+    long object_type;
+    long boundary_shape;
+    unsigned short team_designator;
+    signed char spawn_sequence;
+    float box_width;
+    float box_length;
+    float box_height;
+    float box_top;
+    long boundary_center_marker;
+    long standard_shader;
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+struct object_datum {
+    long multiplayer_data_offset;
+    long scenario_datum_index;
+    long map_variant_index;
+    s_multiplayer_object_properties multiplayer_properties;
+};
+
+struct s_object_header {
+    unsigned short flags;
+    object_datum *datum;
+};
+
+struct c_player_traits {
+    int mask;
+    __forceinline void set(const c_player_traits *source, bool) { mask |= source->mask; }
+};
+
+struct s_player_configuration {
+    struct {
+        long team;
+        long team_index;
+    } host;
+};
+
+struct player_datum {
+    short identifier;
+    unsigned long flags;
+    long unit_index;
+    s_player_configuration configuration;
+    s_player_configuration desired_configuration;
+};
+
+struct s_data_array {
+    unsigned char *data;
+    long size;
+    long first_unallocated;
+};
+
+struct c_game_engine_vip_variant {
+    enum e_vip_variant_flags {
+        _vip_variant_single_vip = 0,
+        _vip_variant_destination_zones_enabled,
+        _vip_variant_end_round_on_vip_death,
+        k_vip_variant_flags
+    };
+    short m_score_to_win_round;
+    c_flags_no_init<e_vip_variant_flags, short, k_vip_variant_flags> m_variant_flags;
+    signed char m_kill_points;
+    signed char m_takedown_points;
+    signed char m_kill_as_vip_points;
+    signed char m_vip_death_points;
+    signed char m_destination_arrival_points;
+    signed char m_suicide_points;
+    signed char m_betrayal_points;
+    signed char m_vip_suicide_points;
+    unsigned char m_vip_selection;
+    unsigned char m_zone_movement;
+    c_enum_no_init<e_vip_zone_order_setting, unsigned char, _vip_zone_order_random, k_vip_zone_order_settings_count>
+        m_zone_order;
+    unsigned short m_influence_radius;
+    c_player_traits m_vip_team_traits;
+    c_player_traits m_vip_influence_traits;
+    c_player_traits m_vip_traits;
+
+    __forceinline char get_destination_arrival_points() const { return m_destination_arrival_points; }
+    __forceinline long get_vip_selection() const { return m_vip_selection; }
+    __forceinline long get_zone_movement() const { return m_zone_movement; }
+    __forceinline long get_zone_order() const { return m_zone_order.m_storage; }
+    __forceinline char get_takedown_points() const { return m_takedown_points; }
+    __forceinline char get_kill_as_vip_points() const { return m_kill_as_vip_points; }
+    __forceinline char get_vip_suicide_points() const { return m_vip_suicide_points; }
+    __forceinline char get_vip_death_points() const { return m_vip_death_points; }
+    __forceinline bool get_should_end_round_on_vip_death() const {
+        return (_rotl((unsigned short)m_variant_flags, 30) & 1) != 0;
+    }
+    __forceinline char get_kill_points() const { return m_kill_points; }
+    __forceinline char get_suicide_points() const { return m_suicide_points; }
+    __forceinline char get_betrayal_points() const { return m_betrayal_points; }
+    __forceinline bool get_single_vip() const { return (m_variant_flags & 1) != 0; }
+    __forceinline bool get_destination_zones_enabled() const {
+        return (_rotl((unsigned short)m_variant_flags, 31) & 1) != 0;
+    }
+    __forceinline const c_player_traits *get_vip_team_traits() const { return &m_vip_team_traits; }
+    __forceinline const c_player_traits *get_vip_influence_traits() const { return &m_vip_influence_traits; }
+    __forceinline const c_player_traits *get_vip_traits() const { return &m_vip_traits; }
+    __forceinline bool can_be_cast_to(e_game_engine_type, const void **out) const {
+        *out = this;
+        return true;
+    }
+};
+
+struct c_game_variant {
+    c_game_engine_vip_variant vip_variant;
+    __forceinline const c_game_engine_vip_variant *get_active_variant() const { return &vip_variant; }
+};
+
+struct s_game_options {
+    long game_mode;
+    long simulation_type;
+    c_game_variant game_variant;
+};
+
+struct game_globals_storage {
+    s_game_options options;
+    bool game_in_progress;
+    bool initializing;
+    bool map_active;
+};
+
+struct s_game_time_globals {
+    long time;
+    long ticks_per_second;
+};
+
+struct s_game_engine_event_data {
+    long type;
+    long data;
+    long event;
+    long identifier;
+    long flags;
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data_word;
+};
+
+struct vip_s_implicit_geometry_shape;
+
+class c_area {
+public:
+    void set_selected(bool selected);
+    bool is_selected() const;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+    __forceinline const s_multiplayer_object_boundary_geometry_data *get_boundary_geometry() const {
+        return &m_boundary_geometry;
+    }
+    __forceinline const void *get_color() const { return nullptr; }
+    __forceinline void calculate_boundary_geometry();
+
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    long m_object_index;
+};
+
+class c_destination_zone : public c_area {
+public:
+    void set_selected(bool selected);
+    __forceinline void clear_team_designators() { team_designator_flags.clear(); }
+    __forceinline bool has_team_visited(e_multiplayer_team_designator team_designator) const {
+        return (team_designator_flags & (1 << team_designator)) != 0;
+    }
+    void team_visited(e_multiplayer_team_designator team_designator);
+    c_flags_no_init<e_multiplayer_team_designator, unsigned char, 8> team_designator_flags;
+};
+
+template <class t_area, long k_area_count> class c_area_set {
+public:
+    __forceinline t_area *begin() { return m_areas.begin(); }
+    __forceinline t_area *end() { return m_areas.begin() + m_area_count; }
+    __forceinline long get_area_count() { return m_area_count; }
+    __forceinline t_area &operator[](long index) { return m_areas[index]; }
+    __forceinline long get_absolute_index(t_area *area) { return (long)(area - &m_areas[0]); }
+    __forceinline void update() { update_areas(); }
+    void initialize(long type_flags, long area_flags, e_multiplayer_team_designator team_designator);
+    void select_area(e_area_cycle_options cycle);
+    t_area *find_selected_area();
+    void update_areas();
+
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+};
+
+struct s_vip_globals {
+    c_static_array<long, 8> vip_player_indices;
+    long defending_team_index;
+    c_static_array<s_multiplayer_object_boundary_geometry_data, 8> influence_boundaries;
+    c_area_set<c_destination_zone, 12> destination_zones;
+
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+};
+
+struct s_game_engine_globals {
+    unsigned long flags;
+    long game_engine_index;
+    long round_index;
+    long round_start_time;
+    unsigned short active_teams;
+    unsigned short ever_active_teams;
+    unsigned short designator_mask;
+    unsigned short valid_team_mask;
+    short team_mapping[9];
+    s_vip_globals vip_storage;
+
+    __forceinline s_vip_globals &vip() { return vip_storage; }
+};
+
+struct State {
+    int map_initialized;
+    int prev_alive[16];
+    int prev_team[16];
+    unsigned long random_seed;
+    s_game_engine_globals engine_globals;
+    game_globals_storage game_globals;
+    s_game_time_globals time_globals;
+    player_datum players[16];
+    s_data_array player_array;
+    object_datum zone_objects[32];
+    s_object_header zone_headers[32];
+    int zone_count;
+    int player_count;
+    int in_round;
+};
+
+static_assert(sizeof(State) <= 32768, "objective_vip::State exceeds 32768 bytes");
+
+#if defined(__wasm__)
+#define VIP_CTX static
+#else
+#define VIP_CTX static thread_local
+#endif
+VIP_CTX State *g_state = nullptr;
+VIP_CTX match_io::Frame *g_io = nullptr;
+VIP_CTX c_game_engine_vip_variant *g_game_engine_vip_variant = nullptr;
+#undef VIP_CTX
+
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return &g_state->engine_globals; }
+static __forceinline game_globals_storage *tls_game_globals() { return &g_state->game_globals; }
+static __forceinline s_game_time_globals *tls_game_time_globals() { return &g_state->time_globals; }
+static __forceinline s_data_array *tls_player_data() { return &g_state->player_array; }
+static __forceinline unsigned long *tls_random_seed() { return &g_state->random_seed; }
+static __forceinline bool game_engine_running() { return true; }
+static __forceinline bool game_engine_in_round() { return g_state->in_round != 0; }
+static __forceinline long game_engine_get_round() { return g_state->engine_globals.round_index; }
+static __forceinline bool game_engine_has_teams() { return (g_state->engine_globals.flags & 8) != 0; }
+static __forceinline player_datum *player_get(long index) { return &g_state->players[index & 0xffff]; }
+static __forceinline void *datum_try_and_get(s_data_array *arr, long index) {
+    if (index < 0 || index >= arr->first_unallocated) return nullptr;
+    return arr->data + arr->size * index;
+}
+static __forceinline bool game_engine_player_is_awaiting_respawn(long player_index) {
+    return player_index >= 0 && player_index < g_state->player_count && g_state->players[player_index].unit_index == NONE;
+}
+static __forceinline e_game_team game_engine_team_designator_to_team_index(e_multiplayer_team_designator d) {
+    if (d < 0 || d >= 9) return _game_team_none;
+    return (e_game_team)g_state->engine_globals.team_mapping[d];
+}
+static __forceinline void simulation_action_game_engine_globals_update(unsigned long) {}
+static __forceinline void simulation_action_object_update(long, unsigned long) {}
+static __forceinline void game_results_statistic_increment(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_results_statistic_set(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_results_notify_active_teams_changed() {}
+static __forceinline void game_engine_handle_player_killed(
+    const void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline void multiplayer_object_build_boundary_primitive(
+    const vip_s_implicit_geometry_shape *, const void *, long index) {g_io->draw((unsigned short)index);}
+static __forceinline long internal_object_get_markers_by_string_id(long, long, object_marker *, long, bool) {
+    return 0;
+}
+
+static __forceinline void game_engine_send_event(const s_game_engine_event_data *ev) {
+    if (g_io->event_count < 16) {
+        int team = ev->cause_team_index != NONE ? (int)ev->cause_team_index : (int)ev->effect_team_index;
+        g_io->capture(g_io->event_count, ev);
+        g_io->events[g_io->event_count][0] = (int)ev->event;
+        g_io->events[g_io->event_count][1] = (int)ev->cause_player_index;
+        g_io->events[g_io->event_count][2] = (int)ev->effect_player_index;
+        g_io->events[g_io->event_count][3] = team;
+        g_io->event_count++;
+    }
+}
+
+static __forceinline void game_engine_handle_time_messages(long code, long, long cause, long effect, int *) {
+    s_game_engine_event_data ev{};
+    ev.type = 1;
+    ev.data = 0;
+    ev.event = code;
+    ev.identifier = -1;
+    ev.flags = -1;
+    ev.cause_player_index = cause;
+    ev.cause_team_index = (cause >= 0 && cause < g_io->player_count) ? g_io->players[cause].team : -1;
+    ev.effect_player_index = effect;
+    ev.effect_team_index = (effect >= 0 && effect < g_io->player_count) ? g_io->players[effect].team : -1;
+    ev.data_word = -1;
+    game_engine_send_event(&ev);
+}
+
+static __forceinline void game_engine_adjust_player_score(long player_index, long delta) {
+    if (player_index >= 0 && player_index < g_io->player_count)
+        g_io->players[player_index].score += (int)delta;
+}
+
+static __forceinline long game_engine_get_team_rounds_won(e_game_team team) {
+    long total = 0;
+    for (int i = 0; i < g_io->player_count; ++i) {
+        if (g_io->players[i].team == (int)team)
+            total += g_io->players[i].score;
+    }
+    return total;
+}
+
+static __forceinline long game_engine_get_score_to_win_round() {
+    return g_game_engine_vip_variant->m_score_to_win_round;
+}
+
+static __forceinline void game_engine_end_round_with_winner(long winner, bool, e_game_engine_end_condition) {
+    g_io->round_over = 1;
+    g_io->winning_team = (winner >= 0) ? (int)winner : -2;
+}
+
+static __forceinline void player_set_configuration(long, const s_player_configuration *) {}
+
+template <typename T> struct c_data_iterator {
+    struct {
+        s_data_array *data;
+        long index;
+        long absolute_index;
+    } m_iterator;
+    T *m_datum;
+    __forceinline bool next() {
+        if (++m_iterator.index >= g_state->player_count) return false;
+        m_iterator.absolute_index = m_iterator.index;
+        m_datum = (T *)&g_state->players[m_iterator.index];
+        return true;
+    }
+    __forceinline T *get_datum() { return m_datum; }
+};
+
+struct c_player_in_game_iterator {
+    long idx;
+    void begin() { idx = -1; }
+    bool next() { return ++idx < g_state->player_count; }
+    long get_index() const { return idx; }
+    player_datum *get_datum() const { return &g_state->players[idx]; }
+};
+
+class c_game_engine_vip_object_iterator {
+    long idx;
+public:
+    void begin(unsigned long, unsigned long, unsigned long) { idx = -1; }
+    bool next() {
+        while (++idx < g_state->zone_count) {
+            if (g_io->zones[idx].kind == 22) return true;
+        }
+        return false;
+    }
+    long get_index() const { return idx; }
+};
+
+static __forceinline s_object_header *object_header_get(long handle) {
+    return &g_state->zone_headers[handle];
+}
+static __forceinline void *object_try_and_get_and_verify_type_inline(long handle, long) {
+    if (handle < 0 || handle >= g_state->zone_count) return nullptr;
+    return &g_state->zone_objects[handle];
+}
+static __forceinline void *object_get_and_verify_type(long handle, long) {
+    return &g_state->zone_objects[handle];
+}
+static __forceinline s_multiplayer_object_properties *object_try_and_get_multiplayer(long handle) {
+    if (handle < 0 || handle >= g_state->zone_count) return nullptr;
+    return &g_state->zone_objects[handle].multiplayer_properties;
+}
+static __forceinline const void *object_header_block_get(const object_datum *, const s_multiplayer_object_properties *p) {
+    return p;
+}
+
+static __forceinline void object_get_origin(long unit_index, real_point3d *pt) {
+    const match_io::Player &p = g_io->players[unit_index];
+    pt->x = p.pos[0];
+    pt->y = p.pos[1];
+    pt->z = p.pos[2];
+}
+static __forceinline void unit_get_body_position(long unit_index, real_point3d *pt) {
+    const match_io::Player &p = g_io->players[unit_index];
+    pt->x = p.center[0];
+    pt->y = p.center[1];
+    pt->z = p.center[2];
+}
+static __forceinline void vip_object_get_world_matrix(long unit_index, real_matrix4x3 *m) {
+    const match_io::Player &p = g_io->players[unit_index];
+    m->scale = 1.0f;
+    m->position.x = p.pos[0];
+    m->position.y = p.pos[1];
+    m->position.z = p.pos[2];
+    m->up.i = 0.0f;
+    m->up.j = 0.0f;
+    m->up.k = 1.0f;
+    m->forward.i = p.forward[0];
+    m->forward.j = p.forward[1];
+    m->forward.k = p.forward[2];
+    if (magnitude_squared3d(&m->forward) <= k_real_epsilon) {
+        m->forward = k_forward3d;
+    } else {
+        fast_normalize3d(&m->forward);
+    }
+    m->left.i = m->up.j * m->forward.k - m->up.k * m->forward.j;
+    m->left.j = m->up.k * m->forward.i - m->up.i * m->forward.k;
+    m->left.k = m->up.i * m->forward.j - m->up.j * m->forward.i;
+    if (magnitude_squared3d(&m->left) <= k_real_epsilon) {
+        m->left = k_left3d;
+    } else {
+        fast_normalize3d(&m->left);
+    }
+}
+
+#pragma push_macro("collision_point_in_cylinder")
+#pragma push_macro("collision_point_in_box")
+#pragma push_macro("object_get_world_matrix")
+#undef collision_point_in_cylinder
+#undef collision_point_in_box
+#undef object_get_world_matrix
+#define collision_point_in_cylinder objective_vip::collision_point_in_cylinder
+#define collision_point_in_box objective_vip::collision_point_in_box
+#define object_get_world_matrix objective_vip::vip_object_get_world_matrix
+
+static void multiplayer_object_calculate_box_boundary_geometry(
+    const s_multiplayer_object_properties *multiplayer_object_properties,
+    s_multiplayer_object_boundary_geometry_data *boundary_geometry);
+
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_sphere_boundary(const real_point3d *point,|}
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_cylinder_boundary(const real_point3d *point,|}
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_box_boundary(const real_point3d *point,|}
+// @source source/objects/multiplayer_game_objects.cpp|bool point_in_multiplayer_object_boundary(const real_point3d *point,|}
+
+// Forward to parent's original boundary mask for destination zones (shader == -1000..),
+// and run the imported Halo 3 boundary test for the VIP influence cylinder.
+static bool vip_player_in_boundary_core(long player_index,
+                                        const s_multiplayer_object_boundary_geometry_data *boundary);
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *boundary) {
+    if (boundary->shader <= -1000) {
+        int zone_idx = -(int)boundary->shader - 1000;
+        if (zone_idx >= 0 && zone_idx < g_io->zone_count && player_index >= 0 && player_index < 32)
+            return (g_io->zones[zone_idx].inside & (1u << (unsigned)player_index)) != 0;
+        return false;
+    }
+    return vip_player_in_boundary_core(player_index, boundary);
+}
+
+#pragma push_macro("player_in_multiplayer_object_boundary")
+#undef player_in_multiplayer_object_boundary
+#define player_in_multiplayer_object_boundary vip_player_in_boundary_core
+// @source source/objects/multiplayer_game_objects.cpp|bool player_in_multiplayer_object_boundary(long player_index,|}
+#pragma pop_macro("player_in_multiplayer_object_boundary")
+
+// @source source/objects/multiplayer_game_objects.cpp|static __forceinline void multiplayer_game_objects_calculate_sphere_boundary_geometry(|}
+// @source source/objects/multiplayer_game_objects.cpp|static __forceinline void multiplayer_game_objects_calculate_cylinder_boundary_geometry(|}
+// @source source/objects/multiplayer_game_objects.cpp|void multiplayer_object_calculate_boundary_geometry_from_properties(|}
+// @source source/objects/multiplayer_game_objects.cpp|void multiplayer_object_calculate_box_boundary_geometry(|}
+
+#pragma pop_macro("object_get_world_matrix")
+#pragma pop_macro("collision_point_in_box")
+#pragma pop_macro("collision_point_in_cylinder")
+
+// From H3EK tag objects/multi/vip/vip_boundary.crate multiplayer_object block:
+// boundary shape = 2 (cylinder), +height = 1.5, -height = -0.5, width/length = m_influence_radius.
+static void multiplayer_object_calculate_boundary_geometry(
+    s_multiplayer_object_boundary_geometry_data *out_geometry_data, long target_object_index) {
+    if (target_object_index != NONE) {
+        s_multiplayer_object_properties local{};
+        local.flags.clear();
+        local.boundary_shape = 2;
+        float value = (float)(short)g_game_engine_vip_variant->m_influence_radius;
+        local.box_width = value;
+        local.box_length = value;
+        local.box_height = 1.5f;
+        local.box_top = -0.5f;
+        local.boundary_center_marker = NONE;
+        local.standard_shader = 0;
+        multiplayer_object_calculate_boundary_geometry_from_properties(
+            target_object_index, &local, out_geometry_data, false);
+    }
+}
+
+__forceinline void c_area::calculate_boundary_geometry() {
+    memset(&m_boundary_geometry, 0, sizeof(m_boundary_geometry));
+    m_boundary_geometry.shader = -1000 - m_object_index;
+}
+
+class c_game_engine {
+public:
+    __forceinline void player_update(long) const {}
+    __forceinline bool validate_team_designator_for_new_map(e_multiplayer_team_designator d) const {
+        return d >= 0 && d < 8;
+    }
+    virtual e_game_team get_defending_team_index() const { return _game_team_none; }
+};
+
+class c_vip_engine : public c_game_engine {
+public:
+    bool initialize_for_new_map() const;
+    bool initialize_for_new_round() const;
+    void emit_game_start_event(long player_index) const;
+    void player_changed_teams(long player_index) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const;
+    void player_about_to_spawn(long player_index) const;
+    void player_update(long player_index) const;
+    void player_just_spawned(long player_index) const;
+    void update() const;
+    e_game_team get_defending_team_index() const;
+    void player_killed_player(long killer_player_index, long object_index, long victim_player_index,
+                              bool betrayal, c_flags<e_game_engine_kill_flags, long, 24> kill_flags,
+                              long damage) const;
+};
+
+static const c_vip_engine g_vip_engine{};
+static __forceinline const c_vip_engine *current_game_engine() { return &g_vip_engine; }
+static __forceinline const c_vip_engine *game_engine_team_inline_current_engine() { return &g_vip_engine; }
+
+// @source source/game/game_engine_team.cpp|static __forceinline bool game_engine_is_team_designator_valid(e_multiplayer_team_designator designator)|}
+// @source source/game/game_engine_team.cpp|static __forceinline e_game_team game_engine_next_team(e_game_team team, bool active)|}
+// @source source/game/game_engine_team.cpp|e_multiplayer_team_designator game_engine_team_index_to_team_designator(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_active_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_inactive_team(e_game_team team)|}
+static void game_engine_handle_new_team_mapping();
+// @source source/game/game_engine_team.cpp|void game_engine_build_valid_team_mapping(void)|}
+// @source source/game/game_engine_team.cpp|void game_engine_handle_new_team_mapping()|}
+// @source source/game/game_engine_team.cpp|void game_engine_recompute_active_teams(void)|}
+
+// @source source/game/game_engine_area_set.cpp|void c_area::set_selected(bool selected)|}
+// @source source/game/game_engine_area_set.cpp|bool c_area::is_selected() const|}
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+
+static void vip_select_next_destination_zone(unsigned char send_event);
+static void sanity_check_vips();
+static bool player_was_vip(long player_index, e_multiplayer_team_designator *team_designator);
+static bool player_is_vip(long player_index, e_multiplayer_team_designator *team_designator);
+static void randomly_choose_vip(e_multiplayer_team_designator team_designator);
+static void set_team_vip(e_multiplayer_team_designator team_designator, long player_index);
+
+static __forceinline void *vip_datum_try_and_get(const s_data_array *data, long datum_index) {
+    if (datum_index < 0 || datum_index >= data->first_unallocated) return nullptr;
+    return data->data + data->size * datum_index;
+}
+
+template <typename t_area, long k_count>
+// @source source/game/game_engine_vip.cpp|__forceinline void c_area_set<t_area, k_count>::initialize(|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool vip_game_is_predicted()|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool vip_game_is_authoritative()|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool vip_game_in_progress()|}
+// @source source/game/game_engine_vip.cpp|__forceinline void c_destination_zone::team_visited(e_multiplayer_team_designator team_designator)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool game_engine_vip_player_has_unit(long player_index)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool game_engine_vip_team_has_vip(e_multiplayer_team_designator team_designator)|}
+// @source source/game/game_engine_vip.cpp|e_game_team c_vip_engine::get_defending_team_index() const|}
+// @source source/game/game_engine_vip.cpp|static __forceinline const c_game_variant *game_engine_vip_current_variant()|}
+// @source source/game/game_engine_vip.cpp|bool c_vip_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_vip.cpp|static __forceinline e_game_team vip_next_active_team(e_game_team team)|}
+// @source source/game/game_engine_vip.cpp|bool c_vip_engine::initialize_for_new_round() const|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::emit_game_start_event(long player_index) const|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::player_changed_teams(long player_index) const|}
+static __forceinline const s_multiplayer_object_boundary_geometry_data *
+// @source source/game/game_engine_vip.cpp|vip_team_influence_boundary(long team_designator)|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::player_about_to_spawn(long player_index) const|}
+// @source source/game/game_engine_vip.cpp|static __forceinline void game_engine_vip_initialize_event(s_game_engine_event_data *event, long subtype)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline void game_engine_vip_increment_statistic(long player_index, long statistic)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool game_engine_vip_second_elapsed()|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::player_update(long player_index) const|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::player_just_spawned(long player_index) const|}
+// @source source/game/game_engine_vip.cpp|static __forceinline long vip_update_round_time()|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::update() const|}
+// @source source/game/game_engine_vip.cpp|bool player_was_vip(long player_index, e_multiplayer_team_designator *team_designator)|}
+// @source source/game/game_engine_vip.cpp|bool player_is_vip(long player_index, e_multiplayer_team_designator *team_designator)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline bool vip_player_was_vip_inline(long player_index)|}
+// @source source/game/game_engine_vip.cpp|void randomly_choose_vip(e_multiplayer_team_designator team_designator)|}
+// @source source/game/game_engine_vip.cpp|void set_team_vip(e_multiplayer_team_designator team_designator, long player_index)|}
+// @source source/game/game_engine_vip.cpp|extern "C" void vip_select_next_destination_zone(unsigned char send_event)|}
+// @source source/game/game_engine_vip.cpp|void sanity_check_vips()|}
+// @source source/game/game_engine_vip.cpp|void c_destination_zone::set_selected(bool selected)|}
+template <typename t_area, long k_count>
+// @source source/game/game_engine_vip.cpp|void c_area_set<t_area, k_count>::select_area(e_area_cycle_options area_cycle_options)|}
+// @source source/game/game_engine_vip.cpp|template <typename t_area, long k_count> t_area *c_area_set<t_area, k_count>::find_selected_area()|}
+// @source source/game/game_engine_vip.cpp|static __forceinline s_multiplayer_object_properties *game_engine_vip_object_get_owner_data(long object_index)|}
+// @source source/game/game_engine_vip.cpp|template <typename t_area, long k_count> void c_area_set<t_area, k_count>::update_areas()|}
+// @source source/game/game_engine_vip.cpp|static __forceinline void game_engine_vip_award_takedown_medal(long player_index, long victim_index)|}
+// @source source/game/game_engine_vip.cpp|static __forceinline void game_engine_vip_adjust_player_results_statistic(|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::player_killed_player(long killer_player_index, long object_index, long victim_player_index,|}
+
+#pragma pop_macro("_rotl")
+
+static void sync_variant_from_io(match_io::Frame *io, State *st) {
+    c_game_engine_vip_variant &v = st->game_globals.options.game_variant.vip_variant;
+    v.m_variant_flags.set_unsafe((short)io->options[0]);
+    v.m_score_to_win_round = (short)io->options[1];
+    v.m_kill_points = (signed char)io->options[2];
+    v.m_takedown_points = (signed char)io->options[3];
+    v.m_kill_as_vip_points = (signed char)io->options[4];
+    v.m_vip_death_points = (signed char)io->options[5];
+    v.m_destination_arrival_points = (signed char)io->options[6];
+    v.m_suicide_points = (signed char)io->options[7];
+    v.m_vip_suicide_points = (signed char)io->options[8];
+    v.m_betrayal_points = (signed char)io->options[9];
+    v.m_vip_selection = (unsigned char)io->options[10];
+    v.m_zone_movement = (unsigned char)io->options[11];
+    v.m_zone_order.m_storage = (unsigned char)io->options[12];
+    v.m_influence_radius = (unsigned short)io->options[13];
+    v.m_vip_team_traits.mask = 1 << 0;
+    v.m_vip_influence_traits.mask = 1 << 1;
+    v.m_vip_traits.mask = 1 << 2;
+    g_game_engine_vip_variant = &v;
+}
+
+static void sync_inputs_from_io(match_io::Frame *io, State *st) {
+    st->random_seed = (unsigned long)io->seed;
+    st->player_count = io->player_count < 0 ? 0 : (io->player_count > 16 ? 16 : io->player_count);
+    st->zone_count = io->zone_count < 0 ? 0 : (io->zone_count > 32 ? 32 : io->zone_count);
+    st->game_globals.options.game_mode = 2;
+    st->game_globals.options.simulation_type = 0;
+    st->game_globals.game_in_progress = true;
+    st->game_globals.initializing = false;
+    st->game_globals.map_active = true;
+    st->time_globals.time = io->tick;
+    st->time_globals.ticks_per_second = 30;
+    st->engine_globals.game_engine_index = 6;
+    st->engine_globals.round_index = io->round;
+    st->engine_globals.flags = io->teams ? 8u : 0u;
+    st->player_array.data = (unsigned char *)st->players;
+    st->player_array.size = (long)sizeof(player_datum);
+    st->player_array.first_unallocated = st->player_count;
+
+    for (int i = 0; i < st->player_count; ++i) {
+        st->players[i].identifier = 1;
+        st->players[i].flags = 0;
+        st->players[i].unit_index = io->players[i].alive ? i : NONE;
+        st->players[i].configuration.host.team = io->players[i].team;
+        st->players[i].configuration.host.team_index = io->players[i].team;
+        st->players[i].desired_configuration = st->players[i].configuration;
+    }
+    for (int z = 0; z < st->zone_count; ++z) {
+        st->zone_headers[z].flags = 0;
+        st->zone_headers[z].datum = &st->zone_objects[z];
+        st->zone_objects[z].multiplayer_data_offset =
+            (long)((char *)&st->zone_objects[z].multiplayer_properties - (char *)&st->zone_objects[z]);
+        st->zone_objects[z].scenario_datum_index = z;
+        st->zone_objects[z].map_variant_index = z;
+        st->zone_objects[z].multiplayer_properties.object_type = io->zones[z].kind;
+        st->zone_objects[z].multiplayer_properties.boundary_shape = io->zones[z].shape;
+        st->zone_objects[z].multiplayer_properties.team_designator = (unsigned short)io->zones[z].team;
+        st->zone_objects[z].multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+    }
+}
+
+static void write_outputs_to_io(match_io::Frame *io, State *st) {
+    io->seed = (unsigned int)st->random_seed;
+    io->custom_team_score = 0;
+
+    for (int i = 0; i < st->player_count; ++i) {
+        e_multiplayer_team_designator td = _multiplayer_team_designator_none;
+        bool is_vip = player_was_vip(i, &td);
+        io->players[i].role = is_vip ? 2 : 0;
+        c_player_traits tr{0};
+        g_vip_engine.apply_game_engine_traits_for_player(i, &tr);
+        io->players[i].traits = tr.mask;
+        io->players[i].force_team = -1;
+        io->players[i].enemies = -1;
+        st->prev_alive[i] = io->players[i].alive;
+        st->prev_team[i] = io->players[i].team;
+    }
+
+    for (int z = 0; z < st->zone_count; ++z) {
+        io->zones[z].active = 0;
+        io->zones[z].owner = -1;
+        io->zones[z].progress = 0.0f;
+    }
+    if (g_game_engine_vip_variant->get_destination_zones_enabled()) {
+        c_destination_zone *sel = st->engine_globals.vip().destination_zones.find_selected_area();
+        if (sel) {
+            long z = sel->get_object_index();
+            if (z >= 0 && z < st->zone_count) {
+                io->zones[z].active = 1;
+                io->zones[z].owner = -1;
+            }
+        }
+    }
+}
+
+extern "C" void h3_objective_vip(match_io::Frame *io, void *memory) {
+    State *st = (State *)memory;
+    g_state = st;
+    g_io = io;
+    io->event_count = 0;
+
+    sync_variant_from_io(io, st);
+    sync_inputs_from_io(io, st);
+
+    if (io->initialize) {
+        if (!st->map_initialized || io->round == 0) {
+            memset(st, 0, sizeof(State));
+            sync_variant_from_io(io, st);
+            sync_inputs_from_io(io, st);
+            g_vip_engine.initialize_for_new_map();
+            st->map_initialized = 1;
+        }
+        st->in_round = 0;
+        st->engine_globals.round_start_time = 0;
+        for (int i = 0; i < 16; ++i) {
+            st->prev_alive[i] = 0;
+            st->prev_team[i] = i < st->player_count ? io->players[i].team : -1;
+        }
+        for (int z = 0; z < st->zone_count; ++z)
+            st->zone_objects[z].multiplayer_properties.flags.clear();
+        st->engine_globals.active_teams = 0;
+        game_engine_recompute_active_teams();
+        g_vip_engine.initialize_for_new_round();
+
+        // Honor parent's defending team if provided and active so asymmetric spawns match.
+        if (g_game_engine_vip_variant->get_single_vip() && io->defending >= 0 && io->defending < 8 &&
+            (st->engine_globals.active_teams & (1u << io->defending)) != 0 &&
+            st->engine_globals.vip().defending_team_index != io->defending) {
+            for (long td = 0; td < 8; ++td)
+                set_team_vip((e_multiplayer_team_designator)td, NONE);
+            st->engine_globals.vip().defending_team_index = io->defending;
+            game_engine_build_valid_team_mapping();
+            randomly_choose_vip(_multiplayer_team_designator_first);
+        }
+
+        g_vip_engine.emit_game_start_event(0);
+        write_outputs_to_io(io, st);
+        g_state = nullptr;
+        g_io = nullptr;
+        g_game_engine_vip_variant = nullptr;
+        return;
+    }
+
+    st->in_round = 1;
+    game_engine_recompute_active_teams();
+
+    for (int i = 0; i < st->player_count; ++i) {
+        if (st->prev_team[i] != -1 && st->prev_team[i] != io->players[i].team)
+            g_vip_engine.player_changed_teams(i);
+    }
+
+    for (int i = 0; i < st->player_count; ++i) {
+        if (io->players[i].spawned || (io->players[i].alive && !st->prev_alive[i])) {
+            g_vip_engine.player_about_to_spawn(i);
+            g_vip_engine.player_just_spawned(i);
+        }
+    }
+
+    for (int i = 0; i < st->player_count; ++i) {
+        int killer = io->players[i].killed_by;
+        if (killer != -2) {
+            bool betrayal = killer >= 0 && killer < st->player_count && killer != i &&
+                            io->players[killer].team == io->players[i].team;
+            c_flags<e_game_engine_kill_flags, long, 24> kill_flags{};
+            g_vip_engine.player_killed_player(killer, NONE, i, betrayal, kill_flags, 0);
+        }
+    }
+
+    g_vip_engine.update();
+
+    for (int i = 0; i < st->player_count; ++i) {
+        g_vip_engine.player_update(i);
+    }
+
+    write_outputs_to_io(io, st);
+    g_state = nullptr;
+    g_io = nullptr;
+    g_game_engine_vip_variant = nullptr;
+}
+
+#pragma pop_macro("NONE")
+
+} // namespace objective_vip

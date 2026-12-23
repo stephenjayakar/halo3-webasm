@@ -1,0 +1,257 @@
+// Xbox XInput -> original per-profile controller preference table -> abstract
+// buttons -> player control flags. The web host supplies only the 16 inputs.
+namespace pad_host {
+#define memset __builtin_memset
+#define memcpy __builtin_memcpy
+#define TEST_BIT(x,b) (((x) & (1u << (b))) != 0)
+#define SET_BIT(x,b,v) ((v) ? ((x) |= (1u << (b))) : ((x) &= ~(1u << (b))))
+using uint8=unsigned char;
+using point2d=player_look::point2d;
+using player_look::udpate_game_stick;
+// @source source/input/input_abstraction_types.h|enum e_input_action|};
+};
+// @source source/interface/controller_types.h|enum e_gamepad_button|};
+};
+// @source source/interface/player_profile_types.h|enum e_button_presets|};
+};
+// @source source/input/input.h|struct gamepad_state|};
+};
+// @source source/input/input_abstraction_types.h|class c_abstract_button|};
+};
+// @source source/input/input_abstraction.cpp|c_abstract_button::c_abstract_button()|}
+// @source source/game/player_control.cpp|unsigned char c_abstract_button::down_frames() const|}
+// @source source/game/player_control.cpp|inline float c_abstract_button::down_amount()|}
+// @source source/input/input_abstraction_types.h|struct s_gamepad_input_preferences|};
+};
+// @source source/input/input_abstraction_types.h|struct s_controller_look_settings|};
+};
+// @source source/input/input_abstraction.cpp|void input_abstraction_get_default_preferences(s_gamepad_input_preferences *preferences)|}
+
+struct Profile {
+    int button_preset;
+    e_button_presets get_button_preset() const {return e_button_presets(button_preset);}
+};
+static void profile_map(Profile controls, s_controller_look_settings &settings) {
+    input_abstraction_get_default_preferences(&settings.preferences);
+// @source source/interface/c_player_profile.cpp|switch (controls.button_preset)|block
+}
+
+struct Pad {
+    gamepad_state physical;
+    bool switch_weapon_held,switch_weapon_consumed,switch_grenade_held,crouch_locked;
+    int crouch_frames;
+    unsigned int suppressed_buttons;
+    unsigned short previous_triggers;
+    unsigned short flags;
+    unsigned char latch[16], access[16];
+};
+static_assert(sizeof(Pad)==108);
+struct s_xinput_state {
+    unsigned short buttons;
+    unsigned char left_trigger,right_trigger;
+    short left_x,left_y,right_x,right_y;
+};
+struct debug_gamepad_data;
+static unsigned long XInputGetState(unsigned long, s_xinput_state *out);
+struct Raw {
+    const s_xinput_state *input;
+    Pad *pad;
+    Profile *profile;
+    bool dual;
+};
+#if defined(__wasm__)
+static Raw *active;
+#else
+static thread_local Raw *active;
+#endif
+static unsigned long XInputGetState(unsigned long, s_xinput_state *out) {
+    *out=*active->input;
+    return 0;
+}
+// @source source/input/input_xinput.cpp|const long k_xinput_button_masks[14] =|;
+// @source source/input/input_xinput.cpp|static __forceinline void input_xinput_update_button(|}
+// @source source/input/input_xinput.cpp|static __forceinline void input_xinput_update_trigger(|}
+// @source source/input/input_xinput.cpp|bool input_xinput_update_gamepad(|}
+
+struct Buttons {
+    c_abstract_button buttons[16];
+    unsigned char abstract_buttons[k_input_action_count];
+    c_abstract_button &get_button(long action, long = -1) {
+        auto &b=buttons[abstract_buttons[action]];
+        b.set_access(action);
+        return b;
+    }
+};
+static void populate(Buttons *buttons,s_controller_look_settings *settings,const gamepad_state *gamepad) {
+    constexpr int controller_index=0;
+    // The zoom counter is advanced by the 30 Hz sim, never by a display poll.
+    auto input_abstraction_count_button_frames=[](int, long, unsigned char) {};
+    using s_game_input_state=Buttons;
+    struct { Buttons *input_states; } input_abstraction_globals{buttons};
+// @source source/input/input_abstraction.cpp|s_game_input_state *input = &input_abstraction_globals.input_states[controller_index];|// GAME-CHANGES
+    for (long button_index=0; button_index<NUMBER_OF_GAMEPAD_BUTTONS; ++button_index) {
+// @source source/input/input_abstraction.cpp|unsigned char amount = gamepad->button_frames[button_index] ? 255 : 0;|if (settings->preferences.joystick_preset == 2
+}
+using player_control_action=c_abstract_button&;
+struct ButtonRef {
+    Buttons *source;
+    Buttons *operator->(){return source;}
+    c_abstract_button &get_button(long action,long keyboard){return source->get_button(action,keyboard);}
+};
+using c_input_actions=ButtonRef;
+// @source source/game/player_control.cpp|static player_control_action player_control_trigger(|}
+// @source source/game/player_control.cpp|#define PLAYER_CONTROL_TEST_BIT(flags, bit)|
+// @source source/game/player_control.cpp|#define PLAYER_CONTROL_SET_FLAG(flags, bit, value)|
+using c_player_profile_interface=Profile;
+struct Controller { Profile *get_player_profile_interface() {return active->profile;} };
+struct ControllerGlobals { Controller controllers[1]; };
+struct unit_datum {struct {int parent_seat_index;} unit; struct {int parent_object_index;} object;};
+struct Input {
+    unsigned int action_flags,control_flags;
+    unsigned short button_flags;
+    struct {float x,y;} throttle;
+    float primary_trigger,secondary_trigger;
+};
+struct Timing {float minimum_hold_time;};
+struct User : Pad {int unit_index;};
+struct player_action {unsigned int flags; unsigned short action_flags; struct {int interaction;} action_context;};
+static Pad *player_get(long) {return active->pad;}
+using player_datum=Pad;
+// @source source/game/players.cpp|void player_prepare_action(long player_index, struct player_action *action)|}
+
+// Apply player_submit_actions' flip and handed reload precedence before
+// translating to the browser ABI. Inventory transactions run on the tick.
+#define FLAG(n) (1u << (n))
+#define NONE (-1)
+// @source source/game/players.cpp|static __forceinline void player_suppress_action(long player_index, long action_type)|case 1:
+    }
+}
+struct InteractionUnit {struct {struct {int weapon_indices[2];} current_weapon_set;} unit;};
+struct Inventory {
+    bool flip;
+    InteractionUnit actor;
+    InteractionUnit *object_get(long) {return &actor;}
+    bool player_handle_flip_interaction(long,int*) {return flip;}
+    bool player_handle_interaction_held(long,int*) {return false;}
+    bool player_try_to_swap_weapons(long,bool,int*) {return false;}
+    bool player_try_to_put_away_weapon(long,bool) {return false;}
+    bool player_try_to_drop_weapon(long,bool) {return false;}
+    bool weapon_is_support_weapon_or_must_be_readied(long) {return false;}
+    int players_submit_unit_inventory_get_weapon(long,int i) {return i;}
+    using unit_datum=InteractionUnit;
+// @source source/game/players.cpp|void player_submit_actions(long player_index, long unit_index, player_action *action)|if (unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE)
+    }
+};
+#undef FLAG
+#undef NONE
+static void resolve(User *state, c_input_actions actions, Input *input,
+                    bool mounted, bool airborne, bool weapon_prevents_crouching,
+                    bool crouch_lock_enabled,const Timing *constants) {
+    ControllerGlobals g_controller_globals{};
+    const int controller_index=0, player_index=0;
+    const bool crouch_input_suppressed=false;
+    unit_datum biped{{mounted?0:-1},{mounted?1:-1}};
+    auto object_get=[&](int)->unit_datum*{return &biped;};
+    auto player_control_unit_is_dual_wielding=[](unit_datum*){return active->dual;};
+    auto game_engine_is_player_in_edit_mode=[](int,void*,void*){return false;};
+    auto input_abstraction_input_frame_advanced=[](){return true;};
+// @source source/game/player_control.cpp|if (!crouch_input_suppressed)|bool zoom = actions->
+// @source source/game/player_control.cpp|bool swap_triggers = false;|if (!game_is_cooperative())
+// @source source/game/player_control.cpp|bool in_seat = false;|if (actions->get_button(_input_action_action).get_down_frames() &&
+// @source source/game/player_control.cpp|bool switch_grenade = actions->get_button(_input_action_switch_grenade).get_down_frames() > 0;|if (crouch_lock_enabled && state->crouch_locked)
+// @source source/game/player_control.cpp|long minimum_hold_msec = (long)(constants->minimum_hold_time * 1000.0f);|input_abstraction_trace_actions(controller_index);
+}
+
+// Display-rate polling and an independently clocked physics tick share this
+// state. The lower 16 bits are the sim_set_player_input browser ABI. Additional
+// bits are browser actions with no corresponding simulation button.
+extern "C" unsigned int h3_pad_sample(Pad *state, unsigned int preset, unsigned int digital,
+    unsigned char lt, unsigned char rt, unsigned int milliseconds, float hold,
+    unsigned int context, float forward,float strafe) {
+    const s_xinput_state raw{(unsigned short)digital,lt,rt,0,0,0,0};
+    const bool dual=context&1, seat=context&2;
+    Profile profile{e_button_presets(preset)};
+    Raw call{&raw,state,&profile,dual};
+    auto old=active;
+    active=&call;
+    input_xinput_update_gamepad(0,milliseconds,&state->physical,nullptr);
+    s_controller_look_settings settings{};
+    profile_map(profile,settings);
+    Buttons buttons;
+    for(int i=0;i<16;++i) {
+        buttons.buttons[i].m_flags=state->latch[i];
+        buttons.buttons[i].set_access_context(static_cast<signed char>(state->access[i]-1));
+    }
+    populate(&buttons,&settings,&state->physical);
+    User user{*state,0};
+    Timing timing{hold};
+    Input result{};
+    result.throttle={forward,strafe};
+    resolve(&user,{&buttons},&result,seat,context&4,context&8,context&16,&timing);
+    *state=user;
+    for(int i=0;i<16;++i) {
+        state->latch[i]=buttons.buttons[i].m_flags;
+        state->access[i]=static_cast<unsigned char>(1+buttons.buttons[i].access_context());
+    }
+    player_action action{result.action_flags,result.button_flags,{}};
+    player_prepare_action(0,&action);
+    const bool passenger=context&32, boarding=context&64;
+    const bool flip=(context&128) && TEST_BIT(action.action_flags,2);
+    Inventory inventory{flip,{{{{(!seat||passenger)?0:-1,dual?1:-1}}}}};
+    inventory.player_submit_actions(0,0,&action);
+    active=old;
+    const unsigned int f=action.flags,a=action.action_flags;
+    unsigned int b=0;
+    if (TEST_BIT(f,18)) b|=1u;
+    if ((dual || seat) && TEST_BIT(f,19)) b|=1u<<1;
+    if (TEST_BIT(f,1)) b|=1u<<2;
+    if (TEST_BIT(f,0)) b|=1u<<3;
+    if (TEST_BIT(f,5)) b|=1u<<4;
+    if (!dual && (!seat||passenger||boarding) && TEST_BIT(f,28)) b|=1u<<5;
+    if (TEST_BIT(result.control_flags,0)) b|=1u<<7;
+    if (flip || TEST_BIT(a,1) || (seat && TEST_BIT(a,2))) b|=1u<<8;
+    if (TEST_BIT(f,4)) b|=1u<<9;
+    if (buttons.get_button(_input_action_zoom).get_down_frames()) b|=1u<<10;
+    if (TEST_BIT(a,5)) b|=1u<<11;
+    if (seat && TEST_BIT(f,11)) b|=1u<<12;
+    if (TEST_BIT(f,29)) b|=1u<<13;
+    if (TEST_BIT(f,30)) b|=1u<<14;
+    if (!dual && TEST_BIT(result.control_flags,1)) b|=1u<<16;
+    if (buttons.buttons[_gamepad_button_start].get_down_frames()==1) b|=1u<<17;
+    if (buttons.buttons[_gamepad_button_back].get_down_frames()) b|=1u<<18;
+    return b;
+}
+extern "C" unsigned int h3_pad_index(unsigned int preset,unsigned int action) {
+    s_controller_look_settings settings{};
+    profile_map({e_button_presets(preset)},settings);
+    return settings.preferences.buttons[action];
+}
+extern "C" unsigned int h3_pad_action_mask(unsigned int preset) {
+    const unsigned int idx=h3_pad_index(preset,_input_action_action);
+    return idx>=2 && idx<16 ? k_xinput_button_masks[idx-2] : 0;
+}
+// A keyboard can hold Action and the second-hand interaction independently of
+// the physical controller and either reload binding. Feed their device times
+// to the same XInput abstraction, player_control and player_prepare_action.
+// The two abstract actions occupy digital buttons on the Recon mapping.
+extern "C" unsigned int h3_key_interactions(Pad *state, int right_ms, int left_ms,
+                                              float hold, unsigned int context) {
+    unsigned int mask=0;
+    auto key=[&](unsigned int action, int ms) {
+        if (ms<0) return;
+        const unsigned int idx=h3_pad_index(0,action);
+        if(idx<2 || idx>=16) return;
+        mask|=k_xinput_button_masks[idx-2];
+        state->physical.button_milliseconds[idx]=static_cast<unsigned short>(ms<65535?ms:65535);
+    };
+    key(_input_action_action,right_ms);
+    key(_input_action_reload_right,left_ms);
+    return h3_pad_sample(state,0,mask,0,0,0,hold,context,0,0)&((1u<<8)|(1u<<11));
+}
+#undef PLAYER_CONTROL_SET_FLAG
+#undef PLAYER_CONTROL_TEST_BIT
+#undef TEST_BIT
+#undef SET_BIT
+#undef memset
+#undef memcpy
+}

@@ -1,0 +1,834 @@
+// Halo 3 King of the Hill (engine_type 4) authority controller compiled
+// directly from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/math/random_math.h: random_seed_next
+// - source/math/random_math_range.h: random_range
+// - source/game/area_cycle_options_types.h: e_area_cycle_options
+// - source/game/team_scoring_method_types.h: e_team_scoring_method
+// - source/game/game_engine_kill_flags_types.h: e_game_engine_kill_flags
+// - source/game/game_engine_area_set.cpp:
+//   c_area::{set_selected, is_selected}, game_engine_area_set_key_byte,
+//   c_area_set_compare_by_order_index
+// - source/game/game_engine_koth_traits.cpp:
+//   king_get_hill_move_in_seconds switch
+// - source/game/game_engine_default.cpp:
+//   c_game_engine::recompute_team_score
+// - source/game/game_engine_king.cpp:
+//   teams_in_hill_from_players_in_hill, count_bits,
+//   c_area_set<c_area, 10>::{find_selected_area, select_area, update_areas},
+//   king_initialize_areas, c_king_engine::{initialize_for_new_map,
+//   initialize_for_new_round, player_about_to_spawn, player_update, update,
+//   player_killed_player, recompute_team_score, apply_game_engine_traits_for_player},
+//   king_engine_handle_hill_messages, king_engine_update_scoring
+
+namespace objective_king {
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+enum e_game_results_statistic : long {
+    _game_results_statistic_king_unused_0 = 25,
+    _game_results_statistic_king_unused_1 = 26,
+};
+} // namespace objective_king
+
+static __forceinline void game_results_statistic_increment(
+    long, objective_king::e_game_team, objective_king::e_game_results_statistic, long) {}
+static __forceinline void game_engine_handle_time_messages(long, long, long, long, int *) {}
+
+namespace objective_king {
+
+#if defined(__wasm__)
+#define KING_TLS static
+#else
+#define KING_TLS static thread_local
+#endif
+
+#ifndef NONE
+#define NONE (-1)
+#endif
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+static __forceinline void *memcpy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
+static __forceinline unsigned int _rotl(unsigned int value, int shift) {
+    unsigned int s = (unsigned int)shift & 31u;
+    return s == 0 ? value : (value << s) | (value >> (32u - s));
+}
+
+// Freestanding qsort adapter for c_area_set::update_areas using the imported comparator.
+static void qsort(void *base, unsigned long nmemb, unsigned long size,
+                  int (*compar)(const void *, const void *)) {
+    char *arr = (char *)base;
+    char tmp[16];
+    for (unsigned long i = 1; i < nmemb; ++i) {
+        memcpy(tmp, arr + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && compar(arr + (j - 1) * size, tmp) > 0) {
+            memcpy(arr + j * size, arr + (j - 1) * size, size);
+            --j;
+        }
+        memcpy(arr + j * size, tmp, size);
+    }
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short random_range(unsigned long *seed, short minimum, short maximum)|}
+
+// @source source/game/area_cycle_options_types.h|enum e_area_cycle_options|;
+// @source source/game/team_scoring_method_types.h|enum e_team_scoring_method|;
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+
+enum e_game_engine_type : long {
+    _game_engine_king = 4,
+};
+
+enum e_multiplayer_object_data_flags : long {
+    _multiplayer_object_data_flag_selected = 8,
+};
+
+enum e_statborg_entry : long {
+    _statborg_entry_score = 0,
+};
+
+enum e_game_results_event_carry_type : long {
+    _game_results_event_carry_type_king = 0,
+};
+
+enum e_global_real_argb_color : long {
+    _real_argb_grey = 0,
+};
+
+struct real_rgb_color {
+    float red, green, blue;
+};
+struct real_argb_color {
+    float alpha;
+    real_rgb_color rgb;
+};
+
+template <typename t_type, long k_count>
+struct c_static_array {
+    t_type m_storage[k_count];
+    __forceinline t_type &operator[](long index) { return m_storage[index]; }
+    __forceinline const t_type &operator[](long index) const { return m_storage[index]; }
+    __forceinline t_type *begin() { return m_storage; }
+    __forceinline t_type *end() { return m_storage + k_count; }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long type;
+    long shader;
+    float width;
+    float depth;
+    float height;
+    float neg_height;
+    float matrix_pad[13];
+    float radius;
+};
+static_assert(sizeof(s_multiplayer_object_boundary_geometry_data) == 0x50,
+              "king_boundary_geometry_size");
+
+struct vip_s_implicit_geometry_shape;
+
+struct s_multiplayer_object_properties {
+    c_flags_no_init<e_multiplayer_object_data_flags, short, 12> flags;
+    short team_designator;
+    signed char spawn_sequence;
+    char pad[3];
+};
+
+struct object_datum {
+    short scenario_datum_index;
+    short map_variant_index;
+    long multiplayer_data_offset;
+    s_multiplayer_object_properties multiplayer_properties;
+};
+
+struct s_object_header {
+    short identifier;
+    unsigned short flags;
+    unsigned char object_type;
+    unsigned char pad[3];
+    void *object;
+};
+
+struct s_data_array {
+    char *data;
+    long size;
+    long first_unallocated;
+};
+
+struct s_king_area_storage {
+    char data[0x60];
+    long object_index;
+};
+
+static __forceinline real_argb_color game_engine_area_color(e_global_real_argb_color) {
+    real_argb_color c{1.0f, {0.5f, 0.5f, 0.5f}};
+    return c;
+}
+
+class c_area {
+public:
+    void set_selected(bool selected);
+    bool is_selected() const;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+    __forceinline const real_argb_color *get_color() const { return &m_color; }
+    __forceinline void set_color(const real_argb_color &color) { m_color = color; }
+    __forceinline void calculate_boundary_geometry() {}
+
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    real_argb_color m_color;
+    long m_object_index;
+};
+static_assert(sizeof(c_area) == 0x64, "king_area_size");
+
+template <class t_area, long k_area_count>
+class c_area_set {
+public:
+    __forceinline long get_absolute_index(t_area *area) { return (long)(area - &m_areas[0]); }
+    __forceinline void update() { update_areas(); }
+    void select_area(e_area_cycle_options area_cycle_options);
+    t_area *find_selected_area();
+    void update_areas();
+
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+};
+
+struct s_king_globals {
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+    c_area_set<c_area, 10> areas;
+    c_static_array<long, 8> team_inside_ticks;
+    c_static_array<long, 8> team_outside_ticks;
+    long hill_move_ticks;
+    unsigned short players_in_hill;
+    unsigned short alignment;
+    c_static_array<long, 16> player_hill_ticks;
+};
+
+struct c_player_traits {
+    int applied_mask;
+    void set(const c_player_traits *source, bool) {
+        if (source) applied_mask |= source->applied_mask;
+    }
+};
+
+struct c_game_engine_king_variant {
+    long m_flags;
+    short m_score_to_win;
+    short m_team_scoring_method;
+    signed char m_moving_hill;
+    signed char m_moving_hill_order;
+    signed char m_inside_hill_points;
+    signed char m_outside_hill_points;
+    signed char m_uncontested_hill_bonus;
+    signed char m_kill_points;
+    c_player_traits m_inside_hill_traits;
+
+    bool can_be_cast_to(e_game_engine_type engine_type, const void **variant) const {
+        if (engine_type != _game_engine_king) {
+            *variant = nullptr;
+            return false;
+        }
+        *variant = this;
+        return true;
+    }
+    void custom_team_score_stats(e_game_team, long, long) const {}
+};
+
+struct c_game_variant {
+    c_game_engine_king_variant king_variant;
+    const c_game_engine_king_variant *get_active_variant() const { return &king_variant; }
+};
+
+struct game_options {
+    long game_mode;
+    long game_simulation;
+    c_game_variant game_variant;
+};
+
+struct game_globals_storage {
+    game_options options;
+    bool finished;
+};
+
+struct s_game_time_globals {
+    long ticks_per_second;
+};
+
+struct player_datum {
+    long unit_index;
+    struct {
+        struct {
+            long team_index;
+        } host;
+        struct {
+            long appearance;
+        } client;
+    } configuration;
+    union {
+        unsigned short hill_traits_flag;
+        short ticks_in_hill;
+    };
+    short ticks_outside_hill;
+    unsigned short hill_counter;
+};
+
+struct s_game_engine_event_data {
+    long type;
+    long event;
+    long identifier;
+    long flags;
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data;
+    short data_word;
+};
+
+struct c_game_statborg {
+    short player_scores[16];
+    short team_scores[8];
+
+    short get_player_stat(long player_index, e_statborg_entry) const {
+        long idx = (unsigned short)player_index;
+        return (idx >= 0 && idx < 16) ? player_scores[idx] : 0;
+    }
+    short get_team_stat(e_game_team team, e_statborg_entry) const {
+        return (team >= 0 && team < 8) ? team_scores[team] : 0;
+    }
+    void adjust_team_stat(e_game_team team, e_statborg_entry, short delta, long) {
+        if (team >= 0 && team < 8) team_scores[team] = (short)(team_scores[team] + delta);
+    }
+};
+
+struct s_game_engine_globals {
+    s_king_globals king_data;
+    c_game_statborg statborg;
+    __forceinline s_king_globals &king() { return king_data; }
+};
+
+struct KingState {
+    long initialized;
+    unsigned long random_seed;
+    s_game_engine_globals engine_globals;
+    player_datum players[16];
+    object_datum objects[32];
+    s_object_header headers[32];
+};
+static_assert(sizeof(KingState) <= 32768, "KingState exceeds 32768 bytes");
+
+struct Context {
+    match_io::Frame *io;
+    KingState *state;
+    game_globals_storage game_globals;
+    s_game_time_globals time_globals;
+    s_data_array player_array;
+    s_data_array object_header_array;
+    int boundary_color;
+};
+
+KING_TLS Context *g_ctx = nullptr;
+KING_TLS s_data_array *player_data = nullptr;
+KING_TLS c_game_engine_king_variant *g_king_variant = nullptr;
+
+static __forceinline long datum_index_to_absolute_index(long handle) {
+    return (long)(unsigned short)handle;
+}
+static __forceinline long datum_absolute_index_to_index(s_data_array *arr, long absolute_index) {
+    if (!arr || absolute_index < 0 || absolute_index >= arr->first_unallocated) return -1;
+    return absolute_index;
+}
+template <typename T>
+static __forceinline T *datum_get(s_data_array *arr, long handle) {
+    return (T *)(arr->data + arr->size * datum_index_to_absolute_index(handle));
+}
+static __forceinline void *datum_try_and_get_absolute(s_data_array *arr, long absolute_index) {
+    if (!arr || absolute_index < 0 || absolute_index >= arr->first_unallocated) return nullptr;
+    return arr->data + arr->size * absolute_index;
+}
+
+static __forceinline game_globals_storage *tls_game_globals() { return &g_ctx->game_globals; }
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return &g_ctx->state->engine_globals; }
+static __forceinline s_game_time_globals *tls_game_time_globals() { return &g_ctx->time_globals; }
+static __forceinline unsigned long *tls_random_seed() { return &g_ctx->state->random_seed; }
+static __forceinline s_data_array *tls_object_header_data() { return &g_ctx->object_header_array; }
+static __forceinline c_game_statborg *default_game_engine_get_statborg() {
+    return &g_ctx->state->engine_globals.statborg;
+}
+static __forceinline const c_game_variant *current_game_variant() {
+    return &g_ctx->game_globals.options.game_variant;
+}
+static __forceinline bool game_engine_has_teams() { return g_ctx->io->teams != 0; }
+static __forceinline bool game_engine_in_round() { return g_ctx->io->initialize == 0; }
+
+static __forceinline object_datum *object_get_and_verify_type(long handle, long) {
+    long idx = datum_index_to_absolute_index(handle);
+    if (idx < 0 || idx >= g_ctx->object_header_array.first_unallocated) return nullptr;
+    return &g_ctx->state->objects[idx];
+}
+static __forceinline s_multiplayer_object_properties *object_try_and_get_multiplayer(long handle) {
+    object_datum *obj = object_get_and_verify_type(handle, NONE);
+    return obj ? &obj->multiplayer_properties : nullptr;
+}
+static __forceinline const void *object_header_block_get(const object_datum *,
+                                                         const s_multiplayer_object_properties *mp) {
+    return mp;
+}
+
+static __forceinline void simulation_action_object_update(long, long) {}
+static __forceinline void simulation_action_game_engine_globals_update(long) {}
+static __forceinline void game_results_insert_carry_event(long, e_game_results_event_carry_type, long) {}
+static __forceinline void game_engine_handle_player_killed(
+    void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline void multiplayer_object_build_boundary_primitive(
+    const vip_s_implicit_geometry_shape *, const real_argb_color *, long index) {
+    g_ctx->io->draw((unsigned short)index,g_ctx->boundary_color?g_ctx->boundary_color:1);
+}
+static __forceinline real_rgb_color network_get_team_color(e_game_team team) {
+    g_ctx->boundary_color=2+(int)team;
+    real_rgb_color c{1.0f, 1.0f, 1.0f};
+    return c;
+}
+static __forceinline void game_engine_get_change_colors(
+    long index, const long *, e_game_team, real_rgb_color primary[4], bool[4]) {
+    g_ctx->boundary_color=10+(unsigned short)index;
+    primary[0] = {1.0f, 1.0f, 1.0f};
+}
+
+static __forceinline void game_engine_send_event(const s_game_engine_event_data *event) {
+    match_io::Frame *io = g_ctx->io;
+    if (io->event_count < 16) {
+        int slot = io->event_count++;
+        io->capture(slot, event);
+        io->events[slot][0] = (int)event->event;
+        io->events[slot][1] = (int)event->cause_player_index;
+        io->events[slot][2] = (int)event->effect_player_index;
+        io->events[slot][3] = (int)event->cause_team_index;
+    }
+}
+
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *boundary) {
+    const c_area *area = (const c_area *)boundary;
+    long zone_idx = datum_index_to_absolute_index(area->m_object_index);
+    long p = datum_index_to_absolute_index(player_index);
+    if (zone_idx < 0 || zone_idx >= g_ctx->io->zone_count || p < 0 || p >= g_ctx->io->player_count)
+        return false;
+    if (!g_ctx->io->players[p].alive) return false;
+    return (g_ctx->io->zones[zone_idx].inside & (1u << p)) != 0;
+}
+
+class c_king_object_iterator {
+    long m_cursor;
+    long m_count;
+public:
+    void begin(unsigned long, unsigned long, unsigned long) {
+        m_cursor = -1;
+        m_count = g_ctx->io->zone_count;
+        if (m_count > 32) m_count = 32;
+    }
+    bool next() {
+        ++m_cursor;
+        return m_cursor < m_count;
+    }
+    long get_index() const { return (1L << 16) | m_cursor; }
+};
+
+struct s_player_iterator_inner {
+    long absolute_index;
+    long index;
+    s_data_array *data;
+};
+
+struct c_player_with_unit_iterator {
+    s_player_iterator_inner iterator;
+    player_datum *datum;
+
+    bool next() {
+        while (++iterator.absolute_index < iterator.data->first_unallocated) {
+            player_datum *p = &((player_datum *)iterator.data->data)[iterator.absolute_index];
+            if (p->unit_index != -1) {
+                iterator.index = iterator.absolute_index;
+                datum = p;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct c_player_in_game_iterator {
+    long cursor;
+    long count;
+    player_datum *datum;
+
+    bool next() {
+        if (++cursor < count) {
+            datum = &g_ctx->state->players[cursor];
+            return true;
+        }
+        return false;
+    }
+    long get_index() const { return cursor; }
+    player_datum *get_datum() const { return datum; }
+};
+
+static __forceinline void default_player_iterator_begin(c_player_in_game_iterator *it) {
+    it->cursor = -1;
+    it->count = g_ctx->player_array.first_unallocated;
+    it->datum = nullptr;
+}
+
+struct __regfix_ret_king_engine_player_get {
+    player_datum *v;
+};
+
+static short king_get_hill_move_in_seconds(c_game_engine_king_variant *) {
+// @source source/game/game_engine_koth_traits.cpp|    short seconds;|    return seconds;
+    return seconds;
+}
+
+class c_game_engine {
+public:
+    void player_about_to_spawn(long) const {}
+    void player_update(long) const {}
+    void recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const;
+};
+
+class c_king_engine : public c_game_engine {
+public:
+    bool initialize_for_new_map() const;
+    bool initialize_for_new_round() const;
+    void player_about_to_spawn(long player_index) const;
+    void player_update(long player_index) const;
+    void update() const;
+    void player_killed_player(long killer, long assistant, long victim, bool betrayal,
+                              c_flags<e_game_engine_kill_flags, long, 24> flags, long damage) const;
+    void recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const;
+};
+
+static c_king_engine internal_king_engine;
+
+static void game_engine_adjust_player_score(long player_index, long delta) {
+    long idx = datum_index_to_absolute_index(player_index);
+    if (idx < 0 || idx >= g_ctx->io->player_count) return;
+    c_game_statborg *sb = default_game_engine_get_statborg();
+    sb->player_scores[idx] = (short)(sb->player_scores[idx] + delta);
+    if (game_engine_has_teams()) {
+        long team = g_ctx->state->players[idx].configuration.host.team_index;
+        if (team >= 0 && team < 8) {
+            internal_king_engine.recompute_team_score(
+                (e_game_team)team, delta, (e_team_scoring_method)g_king_variant->m_team_scoring_method);
+        }
+    }
+}
+
+// @source source/game/game_engine_area_set.cpp|void c_area::set_selected(bool selected)|}
+// @source source/game/game_engine_area_set.cpp|bool c_area::is_selected() const|}
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+
+// @source source/game/game_engine_default.cpp|void c_game_engine::recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const|}
+
+static __forceinline s_king_globals *king_globals_get() {
+    return &tls_game_engine_globals()->king();
+}
+
+unsigned short teams_in_hill_from_players_in_hill(unsigned short players_in_hill);
+void king_engine_handle_hill_messages(long old_players_in_hill, long new_players_in_hill);
+void king_engine_update_scoring(void);
+static __forceinline player_datum *king_engine_player_get(long index);
+
+// @source source/game/game_engine_king.cpp|void c_king_engine::recompute_team_score(e_game_team team, long score_delta, e_team_scoring_method scoring_method) const|}
+// @source source/game/game_engine_king.cpp|void c_king_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const|}
+// @source source/game/game_engine_king.cpp|void c_king_engine::player_about_to_spawn(long player_index) const|}
+// @source source/game/game_engine_king.cpp|unsigned short teams_in_hill_from_players_in_hill(unsigned short players_in_hill)|}
+// @source source/game/game_engine_king.cpp|template <typename t_type> unsigned long count_bits(t_type value)|}
+template unsigned long count_bits<unsigned short>(unsigned short value);
+template unsigned long count_bits<unsigned long>(unsigned long value);
+
+// @source source/game/game_engine_king.cpp|static __forceinline bool king_game_is_predicted()|}
+// @source source/game/game_engine_king.cpp|static __forceinline bool king_game_is_authoritative()|}
+
+// @source source/game/game_engine_king.cpp|template <class t_area, long k_area_count> inline t_area *c_area_set<t_area, k_area_count>::find_selected_area()|}
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_king.cpp|void c_area_set<t_area, k_area_count>::select_area(e_area_cycle_options area_cycle_options)|}
+
+// @source source/game/game_engine_king.cpp|static __forceinline s_object_header *king_object_get_header(long handle)|}
+// @source source/game/game_engine_king.cpp|static __forceinline void *king_datum_try_and_get(const s_data_array *data, long handle)|}
+// @source source/game/game_engine_king.cpp|static __forceinline object_datum *king_object_try_and_get_and_verify_type(long handle, unsigned long type_mask)|}
+// @source source/game/game_engine_king.cpp|static __forceinline s_multiplayer_object_properties *king_object_get_owner_data(long handle)|}
+
+// @source source/game/game_engine_king.cpp|extern "C" void king_initialize_areas(c_area_set<c_area, 10> *areas, long type_mask, long match_flags,|}
+
+// @source source/game/game_engine_king.cpp|template <class t_area, long k_area_count> void c_area_set<t_area, k_area_count>::update_areas()|}
+
+// @source source/game/game_engine_king.cpp|static __forceinline const c_game_variant *king_current_game_variant()|}
+// @source source/game/game_engine_king.cpp|bool c_king_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_king.cpp|bool c_king_engine::initialize_for_new_round() const|}
+// @source source/game/game_engine_king.cpp|void c_king_engine::player_update(long player_index) const|}
+
+// @source source/game/game_engine_king.cpp|static __forceinline long king_player_index_from_absolute_player_index(long absolute_index)|}
+// @source source/game/game_engine_king.cpp|static __forceinline void king_engine_player_iterator_begin(c_player_with_unit_iterator *iterator)|}
+// @source source/game/game_engine_king.cpp|static __forceinline void king_engine_initialize_event(long event_type, long event_index,|}
+// @source source/game/game_engine_king.cpp|static __forceinline void king_engine_set_event_cause_player_and_team(long player_index,|}
+
+// @source source/game/game_engine_king.cpp|static __forceinline player_datum *king_engine_player_get(long index)|}
+// @source source/game/game_engine_king.cpp|static __forceinline __regfix_ret_king_engine_player_get king_engine_player_get_rfret(long index)|}
+// @source source/game/game_engine_king.cpp|static __forceinline void king_engine_adjust_statistic(long index, long statistic)|}
+
+// @source source/game/game_engine_king.cpp|void c_king_engine::update() const|}
+// @source source/game/game_engine_king.cpp|void king_engine_handle_hill_messages(long old_players_in_hill, long new_players_in_hill)|}
+// @source source/game/game_engine_king.cpp|void c_king_engine::player_killed_player(long killer, long assistant, long victim, bool betrayal,|}
+// @source source/game/game_engine_king.cpp|static __forceinline e_game_team king_engine_player_team(long absolute_index)|}
+// @source source/game/game_engine_king.cpp|void king_engine_update_scoring(void)|}
+
+static void sync_variant_from_io(const match_io::Frame *io, c_game_engine_king_variant *v) {
+    v->m_flags = io->options[0] ? 1 : 0;
+    v->m_score_to_win = (short)io->options[1];
+    v->m_moving_hill = (signed char)io->options[2];
+    v->m_moving_hill_order = (signed char)io->options[3];
+    v->m_inside_hill_points = (signed char)io->options[4];
+    v->m_outside_hill_points = (signed char)io->options[5];
+    v->m_uncontested_hill_bonus = (signed char)io->options[6];
+    v->m_kill_points = (signed char)io->options[7];
+    v->m_team_scoring_method = (short)io->options[8];
+    v->m_inside_hill_traits.applied_mask = 1;
+}
+
+static void sync_zone_objects_from_io(const match_io::Frame *io, KingState *state, bool preserve_selected) {
+    long zcount = io->zone_count;
+    if (zcount < 0) zcount = 0;
+    if (zcount > 32) zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        bool prev_selected =
+            preserve_selected && state->objects[z].multiplayer_properties.flags.test(_multiplayer_object_data_flag_selected);
+        state->objects[z].scenario_datum_index = (short)z;
+        state->objects[z].map_variant_index = 0;
+        state->objects[z].multiplayer_data_offset = (long)__builtin_offsetof(object_datum, multiplayer_properties);
+        state->objects[z].multiplayer_properties.flags.clear();
+        state->objects[z].multiplayer_properties.flags.set(_multiplayer_object_data_flag_selected, prev_selected);
+        state->objects[z].multiplayer_properties.team_designator = (short)io->zones[z].team;
+        state->objects[z].multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+
+        state->headers[z].identifier = 1;
+        state->headers[z].flags = 0;
+        state->headers[z].object_type = 0;
+        state->headers[z].object = &state->objects[z];
+    }
+}
+
+static void write_zone_outputs(match_io::Frame *io, KingState *state) {
+    long zcount = io->zone_count;
+    if (zcount > 32) zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        io->zones[z].active = 0;
+        io->zones[z].owner = -1;
+        io->zones[z].progress = 0.0f;
+    }
+
+    s_king_globals *king = &state->engine_globals.king();
+    c_area *selected = king->areas.find_selected_area();
+    if (!selected) return;
+
+    long zidx = datum_index_to_absolute_index(selected->get_object_index());
+    if (zidx < 0 || zidx >= zcount) return;
+
+    unsigned short players = king->players_in_hill;
+    unsigned short teams = teams_in_hill_from_players_in_hill(players);
+    int active = 1;
+    int owner = -1;
+    if (io->teams != 0) {
+        unsigned long tcount = count_bits(teams);
+        if (tcount == 1) {
+            for (int t = 0; t < 8; ++t) {
+                if (teams & (1u << t)) {
+                    owner = t;
+                    break;
+                }
+            }
+        } else if (tcount >= 2) {
+            active = 2;
+        }
+    } else {
+        unsigned long pcount = count_bits(players);
+        if (pcount == 1) {
+            for (int p = 0; p < 16; ++p) {
+                if (players & (1u << p)) {
+                    owner = io->players[p].team;
+                    break;
+                }
+            }
+        } else if (pcount >= 2) {
+            active = 2;
+        }
+    }
+
+    float progress = 0.0f;
+    short move_secs = king_get_hill_move_in_seconds(g_king_variant);
+    if (move_secs > 0) {
+        long total = (long)move_secs * 30L;
+        long rem = king->hill_move_ticks;
+        if (rem < 0) rem = 0;
+        if (rem > total) rem = total;
+        progress = (float)(total - rem) / (float)total;
+    }
+
+    io->zones[zidx].active = active;
+    io->zones[zidx].owner = owner;
+    io->zones[zidx].progress = progress;
+}
+
+static void step(match_io::Frame *io, void *memory) {
+    KingState *state = (KingState *)memory;
+    Context ctx{};
+    ctx.io = io;
+    ctx.state = state;
+    ctx.game_globals.options.game_mode = 2;
+    ctx.game_globals.options.game_simulation = 1;
+    ctx.game_globals.finished = false;
+    ctx.time_globals.ticks_per_second = 30;
+    sync_variant_from_io(io, &ctx.game_globals.options.game_variant.king_variant);
+
+    long pcount = io->player_count;
+    if (pcount < 0) pcount = 0;
+    if (pcount > 16) pcount = 16;
+    long zcount = io->zone_count;
+    if (zcount < 0) zcount = 0;
+    if (zcount > 32) zcount = 32;
+
+    ctx.player_array.data = (char *)state->players;
+    ctx.player_array.size = (long)sizeof(player_datum);
+    ctx.player_array.first_unallocated = pcount;
+
+    ctx.object_header_array.data = (char *)state->headers;
+    ctx.object_header_array.size = (long)sizeof(s_object_header);
+    ctx.object_header_array.first_unallocated = zcount;
+
+    g_ctx = &ctx;
+    player_data = &ctx.player_array;
+    g_king_variant = &ctx.game_globals.options.game_variant.king_variant;
+
+    io->event_count = 0;
+    state->random_seed = (unsigned long)io->seed;
+
+    if (io->initialize != 0 || state->initialized == 0) {
+        memset(state, 0, sizeof(KingState));
+        state->initialized = 1;
+        state->random_seed = (unsigned long)io->seed;
+        sync_zone_objects_from_io(io, state, false);
+        for (long i = 0; i < pcount; ++i) {
+            state->players[i].unit_index = -1;
+            state->players[i].configuration.host.team_index = io->players[i].team;
+            state->players[i].ticks_in_hill = 0;
+            state->players[i].ticks_outside_hill = 0;
+            state->players[i].hill_counter = 0;
+            state->engine_globals.statborg.player_scores[i] = (short)io->players[i].score;
+        }
+        state->engine_globals.statborg.team_scores[0] = (short)io->team_score[0];
+        state->engine_globals.statborg.team_scores[1] = (short)io->team_score[1];
+
+        internal_king_engine.initialize_for_new_map();
+        internal_king_engine.initialize_for_new_round();
+
+        io->custom_team_score = (io->teams != 0) ? 1 : 0;
+        io->round_over = 0;
+        io->overtime = 0;
+        io->winning_team = -1;
+        for (long i = 0; i < pcount; ++i) {
+            io->players[i].role = 0;
+            io->players[i].traits = 0;
+            io->players[i].force_team = -1;
+            io->players[i].enemies = -1;
+        }
+        write_zone_outputs(io, state);
+        io->seed = (unsigned)state->random_seed;
+        g_ctx = nullptr;
+        player_data = nullptr;
+        g_king_variant = nullptr;
+        return;
+    }
+
+    sync_zone_objects_from_io(io, state, true);
+    for (long i = 0; i < pcount; ++i) {
+        state->players[i].configuration.host.team_index = io->players[i].team;
+        state->engine_globals.statborg.player_scores[i] = (short)io->players[i].score;
+    }
+    state->engine_globals.statborg.team_scores[0] = (short)io->team_score[0];
+    state->engine_globals.statborg.team_scores[1] = (short)io->team_score[1];
+
+    // Process spawns before kills/updates.
+    for (long i = 0; i < pcount; ++i) {
+        if (io->players[i].spawned != 0) {
+            internal_king_engine.player_about_to_spawn(i);
+        }
+    }
+
+    // Process deaths this tick while victim's previous-tick ticks_in_hill is still intact.
+    for (long i = 0; i < pcount; ++i) {
+        int killer = io->players[i].killed_by;
+        if (killer != -2) {
+            if (killer >= 0 && killer < pcount) {
+                bool betrayal = (io->teams != 0 && killer != i &&
+                                 io->players[killer].team == io->players[i].team);
+                c_flags<e_game_engine_kill_flags, long, 24> kflags;
+                kflags.clear();
+                internal_king_engine.player_killed_player(killer, -1, i, betrayal, kflags, 0);
+            }
+        }
+    }
+
+    // Sync alive state, then run per-player hill ticks and engine update.
+    for (long i = 0; i < pcount; ++i) {
+        state->players[i].unit_index = io->players[i].alive ? i : -1;
+        internal_king_engine.player_update(i);
+    }
+
+    internal_king_engine.update();
+
+    // Apply per-player traits and write back scores.
+    for (long i = 0; i < pcount; ++i) {
+        c_player_traits probe{0};
+        internal_king_engine.apply_game_engine_traits_for_player(i, &probe);
+        io->players[i].role = 0;
+        io->players[i].traits = probe.applied_mask;
+        io->players[i].force_team = -1;
+        io->players[i].enemies = -1;
+        io->players[i].score = (int)state->engine_globals.statborg.player_scores[i];
+    }
+
+    io->custom_team_score = (io->teams != 0) ? 1 : 0;
+    if (io->teams != 0) {
+        io->team_score[0] = (int)state->engine_globals.statborg.team_scores[0];
+        io->team_score[1] = (int)state->engine_globals.statborg.team_scores[1];
+    }
+    write_zone_outputs(io, state);
+    io->seed = (unsigned)state->random_seed;
+
+    g_ctx = nullptr;
+    player_data = nullptr;
+    g_king_variant = nullptr;
+}
+
+#undef KING_TLS
+
+} // namespace objective_king
+
+extern "C" void h3_objective_king(match_io::Frame *io, void *memory) {
+    objective_king::step(io, memory);
+}

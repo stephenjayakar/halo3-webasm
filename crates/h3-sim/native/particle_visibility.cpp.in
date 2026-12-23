@@ -1,0 +1,40 @@
+// Frame-local player and definition views for particle_system_compute_visibility.
+// The compact sprite pass only consumes the culled result. flags2 controls pass
+// sorting within the original translucent renderer, which is absent here.
+namespace particle_visibility {
+struct c_particle_definition { unsigned long flags2; };
+struct c_particle_system_definition {
+    unsigned short appearance;
+    unsigned int flags;
+    c_particle_definition particle;
+    const c_particle_definition *get_particle_definition() const { return &particle; }
+// @source source/effects/particle_system_definitions.h|__forceinline unsigned char get_bit8() const|block
+};
+struct c_particle_system {
+    unsigned short m_player_mask;
+    c_particle_system_definition definition;
+    const c_particle_system_definition *get_particle_system_definition() const {return &definition;}
+};
+struct PlayerControl { struct { struct { short zoom; } action; } states[1]; };
+struct Globals {struct { long game_mode; } options;};
+static const Globals *tls_game_globals() {
+    static constexpr Globals mp{{2}};
+    return &mp;
+}
+#if defined(__wasm__)
+static PlayerControl state;
+#else
+static thread_local PlayerControl state;
+#endif
+#define player_control_globals (&state)
+#define _rotl(x,n) __builtin_rotateleft32((x),(n))
+// @source source/effects/particle_system.cpp|extern "C" long particle_system_compute_visibility(|}
+#undef _rotl
+#undef player_control_globals
+extern "C" int h3_particle_pass(unsigned int flags, unsigned short camera, int owner_view, short zoom) {
+    state.states[0].action.zoom = zoom;
+    const c_particle_system system{static_cast<unsigned short>(owner_view!=0),{camera,flags,{0}}};
+    bool first_person = false;
+    return static_cast<int>(particle_system_compute_visibility(&system,0,&first_person));
+}
+}

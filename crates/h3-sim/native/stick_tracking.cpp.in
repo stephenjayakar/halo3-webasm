@@ -1,0 +1,1218 @@
+// Compiled directly from the supplied Halo 3 source for analog gamepad look tracking:
+//   - source/game/aim_assist.cpp (unit_get_aim_assist_parameters, unit_ignore_object_index_get,
+//     aim_assist_object_should_be_aimed_at, aim_assist_teamless_vehicle_should_be_aimed_at,
+//     aim_assist_teamless_vehicle_has_passenger, aim_assist_compute_targets_from_object,
+//     aim_assist_compute_target_from_model, pill_compute_autoaim_target,
+//     sphere_compute_autoaim_target, aim_assist_evaluate_target, compare_targets,
+//     find_aim_assist_targets, find_aim_assist_targets_recursive, aim_assist_compute,
+//     aim_assist_object_get_translational_velocity, aim_assist_get_target_position,
+//     aim_assist_compute_control)
+//   - source/units/units.cpp (unit_get_aiming_unit_index)
+//   - source/items/weapons.cpp (weapon_is_melee_only, weapon_get_zoom_magnification,
+//     weapon_is_tracking, weapon_has_infinite_ammo, weapon_can_be_fired)
+//   - source/math/real_math.h, source/math/real_math.cpp, source/items/projectiles.cpp
+//     (sphere_intersects_cone3d, plane3d_from_point_and_normal, vector_intersect_plane3d)
+// Isolated in namespace stick_tracking; all per-call state lives in stick_tracking::Runtime.
+
+namespace stick_tracking {
+
+#define FLAG_TEST(x, b) (((x) & (1ul << (b))) != 0)
+#define TEST_BIT(x, b) (((x) & (1ul << (b))) != 0)
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(i) ((i) & 0xffffl)
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+
+enum {
+    NONE = -1,
+    _object_mask_all = -1,
+    _object_mask_vehicle = 2,
+    _weapon_definition_melee_only = 24,
+};
+
+enum e_aim_assist_flags {
+    _aim_assist_secondary_bit = 0,
+    _aim_assist_multiplayer_bit = 1,
+};
+
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+
+template <typename Enum, typename Storage, int Count>
+struct c_flags {
+    Storage bits;
+    void clear() { bits = 0; }
+    bool test(Enum bit) const { return (bits & (Storage)(1u << (unsigned)bit)) != 0; }
+    void set(Enum bit, bool v) {
+        if (v) bits |= (Storage)(1u << (unsigned)bit);
+        else bits &= (Storage)~(1u << (unsigned)bit);
+    }
+    Storage get_unsafe() const { return bits; }
+    void set_unsafe(Storage v) { bits = v; }
+};
+
+template <typename T, long Capacity>
+struct c_static_array {
+    T data[Capacity];
+    T *get_elements() { return data; }
+    T &operator[](long i) { return data[i]; }
+    const T &operator[](long i) const { return data[i]; }
+};
+
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    float n[3];
+};
+
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    float n[3];
+};
+
+struct real_plane3d {
+    union {
+        real_vector3d n;
+        real_vector3d normal;
+    };
+    union {
+        float d;
+        float distance;
+    };
+};
+
+struct real_matrix3x3 {
+    real_vector3d forward, left, up;
+};
+
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static_assert(sizeof(real_point3d) == 12);
+static_assert(sizeof(real_vector3d) == 12);
+static_assert(sizeof(real_matrix4x3) == 52);
+
+static constexpr real_point3d k_real_math_origin3d{{0.0f, 0.0f, 0.0f}};
+
+static __forceinline bool flags_test(unsigned long bits, long bit) {
+    return (bits & (1ul << bit)) != 0;
+}
+static __forceinline float square_root(float x) { return sqrtf(x); }
+static __forceinline float reciprocal_square_root(float x) { return 1.0f / sqrtf(x); }
+static __forceinline double sin(double x) { return (double)observer_projection::h3_sin((float)x); }
+static __forceinline double cos(double x) { return (double)observer_projection::h3_cos((float)x); }
+static __forceinline double acos(double x) { return (double)h3_acos((float)x); }
+static __forceinline float power(float x, float y) { return (float)h3_pow((double)x, (double)y); }
+
+static float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (len >= k_real_epsilon) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+    }
+    return len;
+}
+
+// Deterministic in-place insertion sort matching libc qsort ABI (n <= 64).
+static void qsort(void *base, unsigned long nmemb, unsigned long size,
+                  int (*compar)(const void *, const void *)) {
+    char *arr = static_cast<char *>(base);
+    char tmp[256];
+    if (size > sizeof(tmp)) return;
+    for (unsigned long i = 1; i < nmemb; ++i) {
+        memcpy(tmp, arr + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && compar(arr + (j - 1) * size, tmp) > 0) {
+            memcpy(arr + j * size, arr + (j - 1) * size, size);
+            --j;
+        }
+        memcpy(arr + j * size, tmp, size);
+    }
+}
+
+// ---- Math Primitives (@source) ----
+
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+static __forceinline float dot_product3d(const real_point3d *a, const real_vector3d *b) {
+    return a->x * b->i + a->y * b->j + a->z * b->k;
+}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector, float scale, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(|}
+// @source source/math/real_math.h|static __forceinline real_point3d *point_from_line3d(const real_point3d *point,|}
+static __forceinline real_vector3d *point_from_line3d(
+    const real_vector3d *point, const real_vector3d *direction, float length, real_vector3d *result) {
+    result->i = direction->i * length + point->i;
+    result->j = direction->j * length + point->j;
+    result->k = direction->k * length + point->k;
+    return result;
+}
+// @source source/math/real_math.h|static __forceinline real_plane3d *plane3d_from_point_and_normal(|}
+// @source source/items/projectiles.cpp|float vector_intersect_plane3d(|}
+// @source source/math/real_math.cpp|bool sphere_intersects_cone3d(|}
+
+// ---- Public ABI Structs (identical 32-bit WASM & 64-bit native layout) ----
+
+struct WeaponInput {
+    unsigned int flags;
+    unsigned int secondary_flags;
+    float autoaim_angle;
+    float autoaim_range;
+    float autoaim_falloff_range;
+    float magnetism_angle;
+    float magnetism_range;
+    float magnetism_falloff_range;
+    float deviation_angle;
+    float zoom_magnification_min;
+    float zoom_magnification_max;
+    float age;
+    int zoom_level_count;
+    int tracking_type;
+    int trigger_behavior;
+    int trigger_state;
+    int has_magazine;
+    int rounds_loaded_max;
+    int rounds_loaded;
+    int rounds_inventory;
+    unsigned char present;
+    unsigned char infinite_ammo_trait;
+    unsigned char _pad[2];
+};
+static_assert(sizeof(WeaponInput) == 84);
+
+struct ShooterInput {
+    real_point3d camera_position;
+    real_vector3d aiming_vector;
+    real_point3d origin;
+    real_point3d aiming_origin;
+    real_vector3d velocity;
+    real_vector3d ground_plane;
+    float inconsequential_target_scale;
+    int team;
+    int shooter_unit_id;
+    int parent_vehicle_id;
+    unsigned int seat_flags;
+    unsigned int vehicle_flags;
+    short zoom_level;
+    unsigned char multiplayer;
+    unsigned char grounded;
+    unsigned char seated;
+    unsigned char using_vehicle_weapon;
+    unsigned char _pad[2];
+};
+static_assert(sizeof(ShooterInput) == 104);
+
+struct TargetObject {
+    real_point3d origin;
+    real_point3d bounding_center;
+    float bounding_radius;
+    real_vector3d velocity;
+    real_vector3d ground_plane;
+    float active_camouflage;
+    int object_id;
+    int parent_index;
+    int team;
+    unsigned int object_flags;
+    unsigned int damage_flags;
+    unsigned int unit_flags;
+    unsigned int vehicle_flags;
+    unsigned int model_flags;
+    unsigned int seat_flags;
+    int seat_index;
+    int target_start;
+    int target_count;
+    unsigned char object_type;
+    unsigned char grounded;
+    unsigned char hidden;
+    unsigned char _pad;
+};
+static_assert(sizeof(TargetObject) == 108);
+
+struct TargetMarker {
+    real_point3d point_a;
+    real_point3d point_b;
+    real_vector3d forward;
+    float radius;
+    float cone_angle;
+    float targeting_relevance;
+    float damage_modifier;
+    int model_target_index;
+    unsigned int flags;
+    unsigned char has_second;
+    unsigned char _pad[3];
+};
+static_assert(sizeof(TargetMarker) == 64);
+
+struct TrackingResult {
+    float yaw;
+    float pitch;
+    float scale;
+    float primary_autoaim_level;
+    float secondary_autoaim_level;
+    real_vector3d lead_vector;
+    int target_object_id;
+    int model_target_index;
+    unsigned int targeting_flags;
+    unsigned char target_friendly;
+    unsigned char _pad[3];
+};
+static_assert(sizeof(TrackingResult) == 48);
+
+// ---- Engine Type Mirrors for @source Imports ----
+
+struct s_tag_block {
+    long count;
+    const void *address;
+};
+
+struct s_tag_reference {
+    long index;
+};
+
+struct s_cluster_reference {
+    unsigned short value;
+};
+
+struct s_data_array {
+    void *data;
+};
+
+struct s_player_control_constants {
+    float aim_assist_scale;
+};
+
+struct s_game_globals {
+    s_tag_block player_control;
+};
+
+struct s_user_globals {
+    long player_user_mapping[1];
+};
+
+struct player_datum {
+    long last_shot_at_object_index,last_shot_at_time;
+    long unit_index;
+    struct {
+        struct {
+            long team_index;
+        } host;
+    } configuration;
+};
+
+struct s_aim_assist_targeting_result {
+    long target_object_index;
+    long model_target;
+    long target_player_index;
+    float primary_autoaim_level;
+    float secondary_autoaim_level;
+    unsigned long flags;
+    real_vector3d lead_vector;
+};
+
+struct aim_assist_parameters {
+    c_flags<e_aim_assist_flags, unsigned char, 2> flags;
+    bool melee_only;
+    float autoaim_angle, autoaim_range, autoaim_falloff_range;
+    float magnetism_angle, magnetism_range, magnetism_falloff_range;
+    float deviation_angle;
+    unsigned long weapon_flags;
+    float secondary_autoaim_angle, secondary_autoaim_range, secondary_autoaim_falloff_range;
+    float tracking_range;
+    real_point3d position;
+};
+
+struct s_aim_assist_target {
+    long object_index;
+    long model_target;
+    real_point3d position;
+    real_vector3d velocity;
+    float radius;
+    real_vector3d forward;
+    float cone_angle;
+    bool friendly;
+    real_vector3d direction_to_target;
+    real_vector3d direction;
+    float distance, angle, primary_score, secondary_score, tertiary_score;
+    long flags;
+    float tracking_distance;
+};
+
+struct s_model_target {
+    long marker_name;
+    float size;
+    float cone_angle;
+    float targeting_relevance;
+    long flags;
+    float damage_modifier;
+};
+
+struct s_model_definition {
+    unsigned long flags;
+    s_tag_block targets;
+};
+
+struct unit_seat {
+    unsigned long flags;
+};
+
+struct s_seat_tag_block : s_tag_block {
+    unit_seat &operator[](long i) const { return ((unit_seat *)address)[i]; }
+};
+
+struct s_object_definition {
+    s_tag_reference model;
+    unsigned long flags;
+    s_seat_tag_block seats;
+};
+using unit_definition = s_object_definition;
+using vehicle_definition = s_object_definition;
+
+struct biped_definition {
+    unsigned long autoaim_flags;
+    float autoaim_width;
+};
+
+struct s_weapon_trigger_definition {
+    short behavior;
+};
+
+struct s_weapon_trigger {
+    char state;
+};
+
+struct s_weapon_magazine_definition {
+    short rounds_loaded_maximum;
+};
+
+struct s_weapon_magazine {
+    short rounds_loaded;
+    short rounds_inventory;
+};
+
+struct s_weapon_barrel_definition {
+    float heat_recovery_threshold;
+};
+
+struct s_weapon_barrel {
+    long value;
+};
+
+struct weapon_definition {
+    union {
+        unsigned long flags;
+        c_flags<int, unsigned long, 30> m_flags;
+    };
+    unsigned long secondary_flags;
+    float autoaim_angle;
+    float autoaim_range;
+    float autoaim_falloff_range;
+    float magnetism_angle;
+    float magnetism_range;
+    float magnetism_falloff_range;
+    float deviation_angle;
+    short zoom_level_count;
+    float zoom_magnification_minimum;
+    float zoom_magnification_maximum;
+    long tracking_type;
+    long trigger_count;
+    s_tag_block trigger_definitions;
+    s_tag_block magazines;
+    short reload_interrupt_mode;
+    long barrel_count;
+    s_weapon_barrel_definition barrels[1];
+};
+
+struct object_datum {
+    long definition_index;
+    long parent_object_index;
+    long first_child_object_index;
+    long next_object_index;
+    long havok_component_index;
+    unsigned char object_type;
+    union {
+        unsigned long object_flags;
+        unsigned long flags;
+    };
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+    real_point3d origin;
+    real_point3d bounding_center;
+    float bounding_radius;
+    real_vector3d linear_velocity;
+};
+
+struct weapon_datum {
+    object_datum object;
+    long definition_index;
+    float age;
+    bool infinite_ammo_trait;
+    s_weapon_trigger triggers[1];
+    s_weapon_magazine magazines[1];
+    s_weapon_barrel barrels[1];
+};
+
+struct s_ground_physics_mode {
+    real_vector3d ground_plane;
+    long get_support_object_index() const { return NONE; }
+    long get_support_rigid_body_index() const { return NONE; }
+    const real_vector3d *get_ground_plane() const { return &ground_plane; }
+};
+
+struct s_biped_physics {
+    long mode;
+    s_ground_physics_mode ground;
+    long get_mode() const { return mode; }
+    const s_ground_physics_mode *get_mode_ground() const { return &ground; }
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        long team;
+        long player_index;
+        short parent_seat_index;
+        signed char current_weapon_index;
+        signed char current_weapon_indices[2];
+        long weapon_object_indices[2];
+        float active_camouflage;
+    } unit;
+    struct {
+        s_biped_physics physics;
+    } biped;
+};
+using biped_datum = unit_datum;
+
+struct creature_datum {
+    object_datum object;
+    struct {
+        long team;
+    } creature;
+};
+
+struct s_object_header {
+    unsigned char object_type;
+    unsigned char flags;
+    object_datum *datum;
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+struct unit_passenger_iterator {
+    long unit_index;
+    long passenger_index;
+    long seat_index;
+    long next_object_index;
+};
+
+struct c_havok_component {
+    long get_rigid_body_count() const { return 0; }
+    void get_rigid_body_linear_velocity_at_point(long, real_vector3d *, const real_point3d *) {}
+};
+
+// ---- Per-Call Runtime Frame (Zero Heap Allocation, Thread-Safe) ----
+
+static constexpr int k_max_objects = 128;
+static constexpr int k_max_markers = 512;
+
+// One shot in the already-resolved player_action view. The callback has
+// tick-local collision data and excludes the source vehicle and its occupants.
+using Cast = float(*)(const void*,const real_point3d*,const real_vector3d*);
+struct projectile_definition {
+    float guided1,single_player_velocity,multiplayer_velocity,autoaim_leading_max_lead_time;
+};
+struct Shot {
+    real_point3d position,center;
+    real_vector3d direction;
+    projectile_definition projectile;
+    int players,primary,tick;
+    const void *world;
+    Cast cast;
+};
+struct Runtime {
+    Shot *shot;
+    short zoom_level;
+    // Object slots:
+    //   0..target_count-1 : caller TargetObject entries
+    //   slot_shooter_biped: local player biped (if not already in TargetObject)
+    //   slot_shooter_veh  : local player mounted vehicle (if seated & not in TargetObject)
+    //   slot_weapon_0/1   : primary & secondary weapon datums
+    int object_count;
+    int target_object_count;
+    int slot_shooter_biped;
+    int slot_shooter_veh;
+    int slot_weapon[2];
+    int caller_object_ids[k_max_objects];
+    unit_datum objects[k_max_objects];
+    s_object_header headers[k_max_objects];
+    s_object_definition unit_defs[k_max_objects];
+    s_object_definition veh_defs[k_max_objects];
+    s_model_definition model_defs[k_max_objects];
+    unit_seat seat_storage[k_max_objects];
+    s_model_target model_targets[k_max_markers];
+    const TargetMarker *caller_markers;
+    int caller_marker_count;
+    int marker_object_start[k_max_objects];
+    int marker_object_count[k_max_objects];
+    weapon_definition weapon_defs[2];
+    weapon_datum weapon_datums[2];
+    s_weapon_trigger_definition trigger_defs[2];
+    s_weapon_magazine_definition mag_defs[2];
+    biped_definition default_biped_def;
+    s_player_control_constants control_constants;
+    s_game_globals game_globals;
+    s_user_globals user_globals;
+    player_datum players[1];
+    s_data_array object_header_array;
+    s_data_array player_array;
+    s_data_array havok_array;
+    real_point3d camera_position;
+    real_vector3d camera_forward;
+    real_point3d aiming_origin;
+    bool has_aiming_origin;
+    const void *world_los_ctx;
+    int root_objects[k_max_objects];
+    int root_object_count;
+};
+
+#ifdef __wasm__
+static Runtime *active;
+#else
+static thread_local Runtime *active;
+#endif
+
+// ---- Engine Boundary Adapters ----
+
+extern "C" unsigned char h3_stick_tracking_los(
+    const void *world, const real_point3d *from, const real_point3d *to, unsigned char melee_only);
+
+static __forceinline const void *tag_block_get_element_with_size(
+    const s_tag_block *b, long i, unsigned long size) {
+    return (const char *)b->address + (unsigned long)i * size;
+}
+
+template <typename T>
+static __forceinline T *datum_get_typed(s_data_array *arr, long index) {
+    return &static_cast<T *>(arr->data)[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)];
+}
+
+static __forceinline s_object_header *object_header_get(long index) {
+    return &active->headers[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)];
+}
+static __forceinline unsigned char object_get_type(long index) {
+    return active->headers[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)].object_type;
+}
+static __forceinline void *object_get_and_verify_type(long index, long) {
+    return active->headers[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)].datum;
+}
+static __forceinline void *object_try_and_get_and_verify_type(long index, long mask) {
+    if (index < 0 || index >= active->object_count) return nullptr;
+    if (mask != -1 && ((1l << active->headers[index].object_type) & mask) == 0) return nullptr;
+    return active->headers[index].datum;
+}
+static __forceinline unit_datum *unit_get(long index) {
+    return reinterpret_cast<unit_datum *>(active->headers[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)].datum);
+}
+static __forceinline weapon_datum *weapon_get(long index) {
+    return reinterpret_cast<weapon_datum *>(active->headers[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)].datum);
+}
+static __forceinline weapon_definition *weapon_definition_get(long def_index) {
+    return &active->weapon_defs[def_index];
+}
+static __forceinline s_weapon_magazine_definition *magazine_definition_get(
+    weapon_definition *def, long index) {
+    return &((s_weapon_magazine_definition *)def->magazines.address)[index];
+}
+static __forceinline float weapon_get_age(long weapon_index) {
+    return weapon_get(weapon_index)->age;
+}
+static __forceinline bool has_infinite_ammo_trait(long weapon_index) {
+    return weapon_get(weapon_index)->infinite_ammo_trait;
+}
+static __forceinline void *tag_get(long group, long def_index) {
+    if (group == 'weap') return &active->weapon_defs[def_index];
+    if (group == 0x686c6d74) return &active->model_defs[def_index]; // 'hlmt'
+    if (group == 'bipd') return &active->default_biped_def;
+    if (group == 0x76656869) return &active->veh_defs[def_index]; // 'vehi'
+    return &active->unit_defs[def_index];
+}
+static __forceinline long unit_get_active_primary_weapon(long unit_index, long *) {
+    unit_datum *u = unit_get(unit_index);
+    signed char slot = u->unit.current_weapon_indices[0];
+    return slot != -1 ? u->unit.weapon_object_indices[slot] : NONE;
+}
+static __forceinline bool weapon_get_trigger_position(long, long, real_point3d *pos) {
+    if (!active->has_aiming_origin) return false;
+    *pos = active->aiming_origin;
+    return true;
+}
+static __forceinline void object_get_origin(long index, real_point3d *pos) {
+    *pos = unit_get(index)->object.origin;
+}
+static __forceinline void object_get_center_of_mass(long index, real_point3d *pos) {
+    *pos = unit_get(index)->object.bounding_center;
+}
+static __forceinline void object_get_velocities(long index, real_vector3d *linear, real_vector3d *) {
+    // Matches source/objects/objects.cpp::object_get_velocities: walks to ultimate parent.
+    long cur = index, root = index;
+    while (cur != NONE) {
+        root = cur;
+        cur = unit_get(cur)->object.parent_object_index;
+    }
+    if (linear) *linear = unit_get(root)->object.linear_velocity;
+}
+static __forceinline long object_accepted_local_physics_object_get(long) { return NONE; }
+static __forceinline bool object_get_early_mover_local_space_velocity(
+    long, const real_point3d *, real_vector3d *, real_vector3d *, bool, bool) {
+    return false;
+}
+static __forceinline long object_early_mover_local_space_index(long) { return NONE; }
+static __forceinline bool motor_system_in_airborne_state(long index) {
+    return unit_get(index)->biped.physics.mode != 1;
+}
+static __forceinline void biped_get_autoaim_pill(
+    long, real_point3d *base, real_vector3d *axis, float *radius) {
+    *base = k_real_math_origin3d;
+    *axis = {0.0f, 0.0f, 0.0f};
+    *radius = 0.0f; // mp_masterchief.biped has autoaim_width == 0.0
+}
+
+// Halo 3 multiplayer team allegiance: FFA (team == -1) everyone is enemy;
+// Team modes (team >= 0) same team is ally, different team is enemy.
+static __forceinline bool game_team_is_enemy(e_game_team a, e_game_team b) {
+    return !((long)a >= 0 && (long)a == (long)b);
+}
+static __forceinline bool game_team_is_ally(e_game_team a, e_game_team b) {
+    return (long)a >= 0 && (long)a == (long)b;
+}
+
+static __forceinline s_cluster_reference inl_scenario_cluster_reference_from_point(const real_point3d *) {
+    return s_cluster_reference{0};
+}
+static __forceinline bool cluster_reference_valid(const s_cluster_reference *) { return true; }
+static __forceinline long structure_clusters_in_cone(
+    s_cluster_reference, const real_point3d *, const real_vector3d *, float, float, float, long,
+    s_cluster_reference *out, long) {
+    out[0] = s_cluster_reference{0};
+    return 1;
+}
+static __forceinline long objects_in_clusters_by_indices(
+    long, long, long, long, const s_cluster_reference *, long max_count, long *out) {
+    long n = active->root_object_count < max_count ? active->root_object_count : max_count;
+    for (long i = 0; i < n; ++i) out[i] = active->root_objects[i];
+    return n;
+}
+
+static __forceinline short object_get_markers_by_string_id(
+    long object_index, long marker_id, object_marker *out, short max_count) {
+    if (marker_id < 0 || marker_id >= active->caller_marker_count) return 0;
+    const TargetMarker &m = active->caller_markers[marker_id];
+    (void)object_index;
+    if (max_count <= 0) return 0;
+    out[0].matrix.scale = 1.0f;
+    out[0].matrix.forward = m.forward;
+    out[0].matrix.left = {0.0f, 1.0f, 0.0f};
+    out[0].matrix.up = {0.0f, 0.0f, 1.0f};
+    out[0].matrix.position = m.point_a;
+    if (m.has_second && max_count >= 2) {
+        out[1].matrix.scale = 1.0f;
+        out[1].matrix.forward = m.forward;
+        out[1].matrix.left = {0.0f, 1.0f, 0.0f};
+        out[1].matrix.up = {0.0f, 0.0f, 1.0f};
+        out[1].matrix.position = m.point_b;
+        return 2;
+    }
+    return 1;
+}
+
+static __forceinline bool aim_assist_clear_line_of_sight(
+    const real_point3d *source_point, const real_point3d *destination_point,
+    float, long, long, bool is_melee_only) {
+    if (!active->world_los_ctx) return true;
+    return h3_stick_tracking_los(
+               active->world_los_ctx, source_point, destination_point, is_melee_only ? 1 : 0) != 0;
+}
+
+static __forceinline void aim_assist_director_camera_deterministic(
+    long, real_point3d *position, real_vector3d *forward) {
+    *position = active->camera_position;
+    *forward = active->camera_forward;
+}
+
+static __forceinline void aim_assist_targeting_clear(s_aim_assist_targeting_result *targeting) {
+    memset(targeting, 0, sizeof(*targeting));
+    targeting->target_object_index = NONE;
+    targeting->model_target = NONE;
+    targeting->target_player_index = NONE;
+}
+
+static bool next_rider(unit_passenger_iterator *it) {
+    while (it->next_object_index != NONE) {
+        long idx = it->next_object_index;
+        unit_datum *child = unit_get(idx);
+        it->next_object_index = child->object.next_object_index;
+        if (child->object.object_type == 0 && child->unit.parent_seat_index != NONE) {
+            it->passenger_index = idx;
+            it->seat_index = child->unit.parent_seat_index;
+            return true;
+        }
+    }
+    it->passenger_index = NONE;
+    it->seat_index = NONE;
+    return false;
+}
+
+#define global_game_globals (&active->game_globals)
+#define player_mapping_globals (&active->user_globals)
+#define player_data (&active->player_array)
+#define object_header_data (&active->object_header_array)
+#define g_havok_component_data (&active->havok_array)
+#define unit_passenger_iterator_next stick_tracking::next_rider
+#define game_engine_player_has_infinite_ammo stick_tracking::has_infinite_ammo_trait
+
+// ---- Direct @source Imports from units.cpp, weapons.cpp, and aim_assist.cpp ----
+
+// @source source/units/units.cpp|long unit_get_aiming_unit_index(long unit_index)|}
+// @source source/items/weapons.cpp|bool weapon_is_melee_only(long weapon_index)|}
+// @source source/items/weapons.cpp|float weapon_get_zoom_magnification(long weapon_index, short zoom_level)|}
+// @source source/items/weapons.cpp|bool weapon_is_tracking(long object_index)|}
+// @source source/items/weapons.cpp|bool weapon_has_infinite_ammo(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_can_be_fired(long weapon_index)|}
+
+// Forward declarations required by aim_assist.cpp functions.
+bool aim_assist_object_should_be_aimed_at(long object_index, long source_index, long ignored_index, e_game_team team,
+                                          bool *friendly);
+extern "C" bool aim_assist_teamless_vehicle_should_be_aimed_at(long vehicle_index, long source_index, long extra,
+                                                               long team, bool *friendly);
+extern "C" bool aim_assist_teamless_vehicle_has_passenger(long vehicle_index, long team, bool *friendly_passenger);
+bool aim_assist_evaluate_target(const aim_assist_parameters *parameters, float strength, s_aim_assist_target *target);
+void pill_compute_autoaim_target(real_point3d const *pill_base, real_vector3d const *pill_axis, float pill_radius,
+                                 real_point3d const *aim_point, real_vector3d const *aim_vector, real_point3d *target);
+int compare_targets(const void *first, const void *second);
+long find_aim_assist_targets(const aim_assist_parameters *parameters, s_cluster_reference cluster,
+                             const real_point3d *point, const real_vector3d *direction, long object_index,
+                             e_game_team team, long flag, c_static_array<s_aim_assist_target, 64> &targets);
+long find_aim_assist_targets_recursive(const aim_assist_parameters *parameters, long object_index,
+                                       const real_point3d *point, const real_vector3d *direction, float range,
+                                       float sine, float cosine, long source_index, e_game_team team, long flag,
+                                       long target_count, c_static_array<s_aim_assist_target, 64> &targets);
+long aim_assist_compute_targets_from_object(const aim_assist_parameters *parameters, long object_index,
+                                            long source_index, bool friendly, const real_point3d *point,
+                                            const real_vector3d *direction, long target_count,
+                                            c_static_array<s_aim_assist_target, 64> &targets);
+extern "C" bool aim_assist_compute_target_from_model(const aim_assist_parameters *input_parameters, long object_index,
+                                                     long source_index, bool friendly, long model_target_index,
+                                                     const s_model_target *model_target, const real_matrix4x3 *matrix,
+                                                     const real_matrix4x3 *matrix2, const real_point3d *point,
+                                                     const real_vector3d *vector, s_aim_assist_target *target);
+void aim_assist_object_get_translational_velocity(long object_index, bool subtract_inherited, real_vector3d *velocity,
+                                                  long *__restrict early_mover_index,
+                                                  long *__restrict support_object_index,
+                                                  long *__restrict support_rigid_body_index);
+long unit_ignore_object_index_get(long unit_index);
+bool unit_get_aim_assist_parameters(long unit_index, c_flags<e_aim_assist_flags, unsigned char, 2> flags,
+                                    short zoom_level, aim_assist_parameters *parameters);
+
+// @source source/game/aim_assist.cpp|struct s_aim_assist_control_result|}
+;
+// @source source/game/aim_assist.cpp|static __forceinline void unit_passenger_iterator_new(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool game_team_is_friendly(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool limit3d(|}
+// @source source/game/aim_assist.cpp|static __forceinline long object_root_parent(|}
+// @source source/game/aim_assist.cpp|static __forceinline float aim_assist_compute_attenuation(|}
+// @source source/game/aim_assist.cpp|static __forceinline long unit_inventory_weapon_from_datum(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_weapon_is_looking_for_tracking_target(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool object_has_hidden_flags(long index)|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_object_in_cone(|}
+// @source source/game/aim_assist.cpp|void aim_assist_get_target_position(|}
+// @source source/game/aim_assist.cpp|inline float compute_composite_attenuation(|}
+// @source source/game/aim_assist.cpp|const aim_assist_parameters *g_aim_assist_parameters;|;
+// @source source/game/aim_assist.cpp|bool aim_assist_compute(|}
+// @source source/game/aim_assist.cpp|long find_aim_assist_targets(|}
+// @source source/game/aim_assist.cpp|long find_aim_assist_targets_recursive(|}
+// @source source/game/aim_assist.cpp|bool aim_assist_object_should_be_aimed_at(|}
+// @source source/game/aim_assist.cpp|extern "C" bool aim_assist_teamless_vehicle_should_be_aimed_at(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_seat_flag_test(|}
+// @source source/game/aim_assist.cpp|extern "C" bool aim_assist_teamless_vehicle_has_passenger(|        return result;
+        return result;
+    }
+// @source source/game/aim_assist.cpp|bool aim_assist_evaluate_target(|}
+// @source source/game/aim_assist.cpp|void pill_compute_autoaim_target(|}
+// @source source/game/aim_assist.cpp|int compare_targets(|}
+// @source source/game/aim_assist.cpp|void aim_assist_object_get_translational_velocity(|}
+// @source source/game/aim_assist.cpp|long aim_assist_compute_targets_from_object(|}
+// @source source/game/aim_assist.cpp|long unit_ignore_object_index_get(|}
+// @source source/game/aim_assist.cpp|bool unit_get_aim_assist_parameters(|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_target_from_biped(|}
+// @source source/game/aim_assist.cpp|static __forceinline void sphere_compute_autoaim_target(|}
+// @source source/game/aim_assist.cpp|extern "C" bool aim_assist_compute_target_from_model(|}
+// @source source/game/aim_assist.cpp|static const float aim_assist_one =|;
+// @source source/game/aim_assist.cpp|static const float aim_assist_maximum_lead_distance =|;
+// @source source/game/aim_assist.cpp|static const float aim_assist_lead_distance_scale =|;
+// @source source/game/aim_assist.cpp|extern "C" void aim_assist_compute_control(|}
+
+// Resolve the stored targeting record as player_aim_projectile does. Do not
+// interpolate against the observer camera or the local player's target here.
+static inline void *object_try_and_get_unsafe_and_verify_type(long index,unsigned long mask) {
+    return object_try_and_get_and_verify_type(index,(long)mask);
+}
+// @source source/game/aim_assist.cpp|static __forceinline bool object_has_hidden_flags(const s_object_header *|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_object_can_be_considered(|}
+// @source source/game/aim_assist.cpp|extern "C" bool aim_assist_retrieve_targeting_info(|}
+// @source source/game/aim_assist.cpp|bool aim_assist_from_targeting(|}
+
+namespace firing {
+struct s_collision_test_flags { unsigned long object_flags,collision_flags; };
+struct collision_result { real_point3d point; float fraction; };
+constexpr s_collision_test_flags k_projectiles_collision_test_flags{};
+inline bool collision_test_vector(s_collision_test_flags, bool,
+        const real_point3d *point,const real_vector3d *vector,long,long,long,collision_result *result) {
+    auto &s=*active->shot;
+    result->fraction=s.cast(s.world,point,vector);
+    point_from_line3d(point,vector,result->fraction,&result->point);
+    return result->fraction<1.0f;
+}
+inline long inl_game_time_get(){return active->shot->tick;}
+inline short unit_zoom_level(long){return active->zoom_level;}
+inline short game_player_count(){return (short)active->shot->players;}
+inline player_datum *player_get(long){return active->players;}
+inline void *inl_object_get_and_verify(long id,unsigned long mask){return object_get_and_verify_type(id,mask);}
+// Only projectile_definition_get_velocity_multiplier / projectile_estimate_time_to_target
+// and aim_assist_projectile_get_autoaim_max_lead_time look up a tag in this scope.
+inline const void *tag_get(long,long){return &active->shot->projectile;}
+constexpr float k_real_one=1.0f, k_real_zero=0.0f, k_real_half=.5f;
+// @source source/items/projectiles.cpp|float projectile_definition_get_velocity_multiplier(long tag_index)|}
+// @source source/items/projectiles.cpp|extern "C" float projectile_estimate_time_to_target(long tag_index, float value)|}
+// @source source/math/real_math.cpp|real_vector3d *perpendicular3d(const real_vector3d *vector, real_vector3d *result)|}
+// @source source/math/real_math.cpp|__forceinline real_vector3d *fast_normalize3d_inline(real_vector3d *v)|}
+// @source source/math/real_math.cpp|void fast_normals_interpolate(const real_vector3d *a, const real_vector3d *b, float t,|}
+// @source source/math/real_math_functions.h|    real_vector3d *rotate_vector_about_axis(real_vector3d *vector, const real_vector3d *axis, float sine, float cosine)|}
+// @source source/math/real_math.cpp|bool pin_normal_to_cone3d(const real_vector3d *normal, const real_vector3d *cone_axis,|}
+// @source source/game/aim_assist.cpp|float k_aim_assist_seated_min_angle =|;
+// @source source/game/aim_assist.cpp|const float k_aim_assist_camera_test_distance =|;
+// @source source/game/aim_assist.cpp|static __forceinline player_datum *player_from_data(s_data_array *data, long player_index)|}
+// @source source/game/aim_assist.cpp|static __forceinline bool collision_test_vector_enter(|}
+// @source source/game/aim_assist.cpp|static __forceinline float aim_assist_projectile_get_autoaim_max_lead_time(|}
+// @source source/game/aim_assist.cpp|static __forceinline void aim_assist_flags_set(|}
+// @source source/game/aim_assist.cpp|static __forceinline void aim_assist_parameter_flags_set(|}
+// @source source/game/aim_assist.cpp|static __forceinline float sine_f64(float angle)|}
+// @source source/game/aim_assist.cpp|static __forceinline float cosine_f64(float angle)|}
+// @source source/game/aim_assist.cpp|static __forceinline bool aim_assist_player_is_seated(long player_index)|}
+// @source source/game/aim_assist.cpp|bool player_aim_projectile(long player_index,|}
+// Unit transforms, tag/marker tables and world collision remain live through
+// this call and are discarded together before returning to the host.
+} // namespace firing
+
+#undef game_engine_player_has_infinite_ammo
+#undef unit_passenger_iterator_next
+#undef g_havok_component_data
+#undef object_header_data
+#undef player_data
+#undef player_mapping_globals
+#undef global_game_globals
+#undef memset
+#undef memcpy
+#undef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#undef TEST_BIT
+#undef FLAG_TEST
+
+// ---- Exported C ABI ----
+
+static void populate_weapon(Runtime &rt, int slot, const WeaponInput &in) {
+    auto &def = rt.weapon_defs[slot];
+    auto &dat = rt.weapon_datums[slot];
+    def.flags = in.flags;
+    def.secondary_flags = in.secondary_flags;
+    def.autoaim_angle = in.autoaim_angle;
+    def.autoaim_range = in.autoaim_range;
+    def.autoaim_falloff_range = in.autoaim_falloff_range;
+    def.magnetism_angle = in.magnetism_angle;
+    def.magnetism_range = in.magnetism_range;
+    def.magnetism_falloff_range = in.magnetism_falloff_range;
+    def.deviation_angle = in.deviation_angle;
+    def.zoom_level_count = (short)in.zoom_level_count;
+    def.zoom_magnification_minimum = in.zoom_magnification_min;
+    def.zoom_magnification_maximum = in.zoom_magnification_max;
+    def.tracking_type = in.tracking_type;
+    rt.trigger_defs[slot].behavior = (short)in.trigger_behavior;
+    def.trigger_count = in.trigger_behavior >= 0 ? 1 : 0;
+    def.trigger_definitions = {def.trigger_count, &rt.trigger_defs[slot]};
+    rt.mag_defs[slot].rounds_loaded_maximum = (short)in.rounds_loaded_max;
+    def.magazines = {in.has_magazine ? 1 : 0, &rt.mag_defs[slot]};
+    def.reload_interrupt_mode = 0;
+    def.barrel_count = 0;
+    dat.definition_index = slot;
+    dat.age = in.age;
+    dat.infinite_ammo_trait = in.infinite_ammo_trait != 0;
+    dat.triggers[0].state = (char)in.trigger_state;
+    dat.magazines[0].rounds_loaded = (short)in.rounds_loaded;
+    dat.magazines[0].rounds_inventory = (short)in.rounds_inventory;
+    dat.barrels[0].value = 0;
+}
+
+extern "C" void h3_stick_tracking_shot(
+    const ShooterInput *shooter,
+    const WeaponInput *primary_weapon,
+    const WeaponInput *secondary_weapon,
+    const TargetObject *objects,
+    int object_count,
+    const TargetMarker *markers,
+    int marker_count,
+    const void *world_los_ctx,
+    TrackingResult *out, Shot *shot) {
+    __builtin_memset(out, 0, sizeof(*out));
+    out->target_object_id = NONE;
+    out->model_target_index = NONE;
+
+    Runtime rt{};
+    rt.shot=shot;
+    rt.zoom_level=shooter->zoom_level;
+    auto *prev_active = active;
+    active = &rt;
+
+    rt.object_header_array.data = rt.headers;
+    rt.player_array.data = rt.players;
+    rt.havok_array.data = nullptr;
+    rt.control_constants.aim_assist_scale =
+        shooter->inconsequential_target_scale > 0.0f ? shooter->inconsequential_target_scale : 0.35f;
+    rt.game_globals.player_control = {1, &rt.control_constants};
+    rt.user_globals.player_user_mapping[0] = 0;
+    rt.camera_position = shooter->camera_position;
+    rt.camera_forward = shooter->aiming_vector;
+    rt.aiming_origin = shooter->aiming_origin;
+    rt.has_aiming_origin = shooter->using_vehicle_weapon != 0;
+    rt.world_los_ctx = world_los_ctx;
+    rt.caller_markers = markers;
+    rt.caller_marker_count = marker_count;
+
+    // 1. Copy target objects into slots 0..n-1 (reserve 4 slots for shooter biped, vehicle, 2 weapons).
+    const int max_targets = k_max_objects - 4;
+    const int n_obj = object_count < max_targets ? object_count : max_targets;
+    rt.target_object_count = n_obj;
+    rt.object_count = n_obj;
+
+    int total_model_targets = 0;
+    for (int i = 0; i < n_obj; ++i) {
+        const TargetObject &src = objects[i];
+        unit_datum &dst = rt.objects[i];
+        rt.caller_object_ids[i] = src.object_id;
+        dst.object.definition_index = i;
+        dst.object.parent_object_index =
+            (src.parent_index >= 0 && src.parent_index < n_obj) ? src.parent_index : NONE;
+        dst.object.first_child_object_index = NONE;
+        dst.object.next_object_index = NONE;
+        dst.object.havok_component_index = NONE;
+        dst.object.object_type = src.object_type;
+        dst.object.object_flags = src.object_flags;
+        dst.object.damage_flags = src.damage_flags;
+        dst.object.physics_flags = 0;
+        dst.object.origin = src.origin;
+        dst.object.bounding_center = src.bounding_center;
+        dst.object.bounding_radius = src.bounding_radius;
+        dst.object.linear_velocity = src.velocity;
+        dst.unit.team = src.team;
+        dst.unit.player_index = NONE;
+        dst.unit.parent_seat_index = (short)src.seat_index;
+        dst.unit.current_weapon_index = -1;
+        dst.unit.current_weapon_indices[0] = -1;
+        dst.unit.current_weapon_indices[1] = -1;
+        dst.unit.weapon_object_indices[0] = NONE;
+        dst.unit.weapon_object_indices[1] = NONE;
+        dst.unit.active_camouflage = src.active_camouflage;
+        dst.biped.physics.mode = src.grounded ? 1 : 0;
+        dst.biped.physics.ground.ground_plane = src.ground_plane;
+
+        rt.headers[i].object_type = src.object_type;
+        rt.headers[i].flags = src.hidden ? 0x10 : 0;
+        rt.headers[i].datum = &dst.object;
+
+        // Object/unit/vehicle definitions for this slot
+        rt.unit_defs[i].flags = src.unit_flags;
+        rt.veh_defs[i].flags = src.vehicle_flags;
+        rt.seat_storage[i].flags = src.seat_flags;
+        rt.unit_defs[i].seats = {{k_max_objects, rt.seat_storage}};
+        rt.veh_defs[i].seats = {{k_max_objects, rt.seat_storage}};
+
+        int mt_start = total_model_targets;
+        int mt_count = 0;
+        if (src.target_count > 0 && src.target_start >= 0 && src.target_start < marker_count) {
+            int avail = marker_count - src.target_start;
+            int want = src.target_count < avail ? src.target_count : avail;
+            for (int k = 0; k < want && total_model_targets < k_max_markers; ++k) {
+                const TargetMarker &m = markers[src.target_start + k];
+                s_model_target &mt = rt.model_targets[total_model_targets++];
+                mt.marker_name = src.target_start + k; // index directly into caller_markers[]
+                mt.size = m.radius;
+                mt.cone_angle = m.cone_angle;
+                mt.targeting_relevance = m.targeting_relevance;
+                mt.flags = (long)m.flags;
+                mt.damage_modifier = m.damage_modifier;
+                mt_count++;
+            }
+        }
+        rt.model_defs[i].flags = src.model_flags;
+        rt.model_defs[i].targets = {mt_count, &rt.model_targets[mt_start]};
+        rt.unit_defs[i].model.index = mt_count > 0 ? i : NONE;
+        rt.veh_defs[i].model.index = mt_count > 0 ? i : NONE;
+    }
+
+    // Link children onto their parent vehicle's intrusive child list and record root objects.
+    for (int i = 0; i < n_obj; ++i) {
+        long p = rt.objects[i].object.parent_object_index;
+        if (p != NONE && p >= 0 && p < n_obj) {
+            // Re-index passenger's seat_index to its own slot i so vehicle->seats[seat_index]
+            // reads this passenger's exact seat_flags (e.g. boarding bit 11).
+            if (rt.objects[i].unit.parent_seat_index >= 0) {
+                rt.objects[i].unit.parent_seat_index = (short)i;
+            }
+            rt.objects[i].object.next_object_index = rt.objects[p].object.first_child_object_index;
+            rt.objects[p].object.first_child_object_index = i;
+        } else {
+            rt.root_objects[rt.root_object_count++] = i;
+        }
+    }
+
+    // 2. Allocate weapon object slots.
+    rt.slot_weapon[0] = NONE;
+    rt.slot_weapon[1] = NONE;
+    if (primary_weapon && primary_weapon->present) {
+        int s = rt.object_count++;
+        populate_weapon(rt, 0, *primary_weapon);
+        rt.headers[s] = {2, 0, &rt.weapon_datums[0].object};
+        rt.slot_weapon[0] = s;
+    }
+    if (secondary_weapon && secondary_weapon->present) {
+        int s = rt.object_count++;
+        populate_weapon(rt, 1, *secondary_weapon);
+        rt.headers[s] = {2, 0, &rt.weapon_datums[1].object};
+        rt.slot_weapon[1] = s;
+    }
+
+    // 3. Allocate shooter biped (and optional mounted vehicle) slots.
+    rt.slot_shooter_veh = NONE;
+    if (shooter->seated) {
+        int sv = rt.object_count++;
+        unit_datum &veh = rt.objects[sv];
+        rt.caller_object_ids[sv] = shooter->parent_vehicle_id;
+        veh.object.definition_index = sv;
+        veh.object.parent_object_index = NONE;
+        veh.object.first_child_object_index = NONE;
+        veh.object.next_object_index = NONE;
+        veh.object.object_type = 1; // vehicle
+        veh.object.origin = shooter->aiming_origin;
+        veh.object.bounding_center = shooter->aiming_origin;
+        veh.object.linear_velocity = shooter->velocity;
+        veh.unit.team = shooter->team;
+        veh.unit.parent_seat_index = NONE;
+        veh.unit.current_weapon_index = (shooter->using_vehicle_weapon && rt.slot_weapon[0] != NONE) ? 0 : -1;
+        veh.unit.current_weapon_indices[0] = veh.unit.current_weapon_index;
+        veh.unit.current_weapon_indices[1] = -1;
+        veh.unit.weapon_object_indices[0] = shooter->using_vehicle_weapon ? rt.slot_weapon[0] : NONE;
+        veh.unit.weapon_object_indices[1] = NONE;
+        rt.headers[sv] = {1, 0, &veh.object};
+        rt.unit_defs[sv].flags = 0;
+        rt.veh_defs[sv].flags = shooter->vehicle_flags;
+        rt.seat_storage[sv].flags = shooter->seat_flags;
+        rt.unit_defs[sv].seats = {{1, &rt.seat_storage[sv]}};
+        rt.veh_defs[sv].seats = {{1, &rt.seat_storage[sv]}};
+        rt.slot_shooter_veh = sv;
+    }
+
+    int sb = rt.object_count++;
+    unit_datum &biped = rt.objects[sb];
+    rt.caller_object_ids[sb] = shooter->shooter_unit_id;
+    biped.object.definition_index = sb;
+    biped.object.parent_object_index = rt.slot_shooter_veh;
+    biped.object.first_child_object_index = NONE;
+    biped.object.next_object_index = NONE;
+    biped.object.object_type = 0; // biped
+    biped.object.origin = shooter->origin;
+    biped.object.bounding_center = shooter->origin;
+    biped.object.linear_velocity = shooter->velocity;
+    biped.unit.team = shooter->team;
+    biped.unit.player_index = 0;
+    biped.unit.parent_seat_index = shooter->seated ? 0 : (short)NONE;
+    const bool personal_weapons = !shooter->using_vehicle_weapon;
+    biped.unit.current_weapon_index = (personal_weapons && rt.slot_weapon[0] != NONE) ? 0 : -1;
+    biped.unit.current_weapon_indices[0] = biped.unit.current_weapon_index;
+    biped.unit.current_weapon_indices[1] = (personal_weapons && rt.slot_weapon[1] != NONE) ? 1 : -1;
+    biped.unit.weapon_object_indices[0] = personal_weapons ? rt.slot_weapon[0] : NONE;
+    biped.unit.weapon_object_indices[1] = personal_weapons ? rt.slot_weapon[1] : NONE;
+    biped.biped.physics.mode = (!shooter->seated && shooter->grounded) ? 1 : 0;
+    biped.biped.physics.ground.ground_plane = shooter->ground_plane;
+    rt.headers[sb] = {0, 0, &biped.object};
+    rt.slot_shooter_biped = sb;
+
+    // Set weapon parent_object_index so unit_ignore_object_index_get resolves owner accurately.
+    const long weapon_parent = shooter->using_vehicle_weapon && rt.slot_shooter_veh != NONE
+                                   ? rt.slot_shooter_veh
+                                   : sb;
+    if (rt.slot_weapon[0] != NONE) rt.weapon_datums[0].object.parent_object_index = weapon_parent;
+    if (rt.slot_weapon[1] != NONE) rt.weapon_datums[1].object.parent_object_index = weapon_parent;
+
+    // Ensure shooter's own biped & mounted vehicle in target objects[] are ignored if passed.
+    // (In Halo 3, unit_ignore_object_index_get returns object_root_parent(aiming_unit_index),
+    // which is already excluded by slot index when shooter is separate; callers also omit
+    // self/own-vehicle from TargetObject[], matching targeting.rs.)
+    rt.players[0].unit_index = sb;
+    rt.players[0].configuration.host.team_index = shooter->team;
+
+    c_flags<e_aim_assist_flags, unsigned char, 2> flags{};
+    flags.clear();
+    if (shooter->multiplayer) {
+        flags.set(_aim_assist_multiplayer_bit, true);
+    }
+
+    s_aim_assist_control_result ctrl{};
+    s_aim_assist_targeting_result targ{};
+    aim_assist_compute_control(0, flags, &shooter->aiming_vector, shooter->zoom_level, &ctrl, &targ);
+
+    out->yaw = ctrl.yaw;
+    out->pitch = ctrl.pitch;
+    out->scale = ctrl.scale;
+    out->primary_autoaim_level = targ.primary_autoaim_level;
+    out->secondary_autoaim_level = targ.secondary_autoaim_level;
+    out->lead_vector = targ.lead_vector;
+    out->targeting_flags = (unsigned int)targ.flags;
+    if (targ.target_object_index >= 0 && targ.target_object_index < n_obj) {
+        out->target_object_id = rt.caller_object_ids[targ.target_object_index];
+        const TargetObject &to = objects[targ.target_object_index];
+        if (targ.model_target >= 0 && targ.model_target < to.target_count &&
+            to.target_start + targ.model_target < marker_count) {
+            out->model_target_index = markers[to.target_start + targ.model_target].model_target_index;
+        } else {
+            out->model_target_index = (int)targ.model_target;
+        }
+        out->target_friendly =
+            (targ.primary_autoaim_level == 0.0f && targ.secondary_autoaim_level == 0.0f && ctrl.scale == 0.0f) ? 1 : 0;
+    }
+
+    if(shot) {
+        firing::player_aim_projectile(0,&targ,0,shot->primary!=0,
+                                     &shot->position,&shot->center,&shot->direction);
+    }
+    active = prev_active;
+}
+
+extern "C" void h3_stick_tracking_compute(
+    const ShooterInput *shooter, const WeaponInput *primary, const WeaponInput *secondary,
+    const TargetObject *objects, int count, const TargetMarker *markers, int n,
+    const void *los, TrackingResult *out) {
+    h3_stick_tracking_shot(shooter,primary,secondary,objects,count,markers,n,los,out,nullptr);
+}
+
+} // namespace stick_tracking

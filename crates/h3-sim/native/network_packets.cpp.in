@@ -1,0 +1,467 @@
+// Direct source port of Halo 3 synchronous multiplayer wire packet codecs for
+// browser System Link (1..8 player machines, single local user per machine):
+//   source/networking/messages/network_messages_simulation_synchronous.h & .cpp
+//     (s_network_message_synchronous_update,
+//      network_message_synchronous_encode_actions / decode_actions,
+//      network_message_synchronous_encode_update / decode_update)
+//   source/networking/messages/network_message_handler_types.h
+//     (s_network_message_synchronous_actions)
+//   source/simulation/simulation_encoding.cpp
+//     (simulation_update_encode / decode, simulation_queue_encode,
+//      c_simulation_queue::decode, simulation_encoding_version_valid)
+//   source/simulation/simulation_update_types.h & simulation_update_metadata.h
+//   source/simulation/simulation_queue.h & simulation_queue_types.h
+// Reuses network_action::player_action, network_action::c_bitstream, and
+// network_action::player_action_encode / decode / wire_action_valid from
+// crates/h3-sim/native/network_action.cpp.in (which precedes this template).
+
+namespace network_packets {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("offsetof")
+#pragma push_macro("memset")
+#pragma push_macro("memcpy")
+#pragma push_macro("VALID_INDEX")
+#undef NULL
+#undef NONE
+#undef offsetof
+#undef memset
+#undef memcpy
+#undef VALID_INDEX
+
+#define NULL nullptr
+#define offsetof __builtin_offsetof
+#define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
+
+static constexpr long NONE = -1;
+
+using network_action::memset;
+using network_action::memcpy;
+using network_action::real_point2d;
+using network_action::real_vector2d;
+using network_action::real_vector3d;
+using network_action::long_point3d;
+using network_action::s_unit_weapon_set;
+using network_action::s_aim_assist_targeting_result;
+using network_action::player_action;
+using network_action::c_bitstream;
+using network_action::bitstream_construct;
+using network_action::bitstream_read_window_bits;
+using network_action::player_action_clear;
+using network_action::player_is_action_valid;
+using network_action::player_action_encode;
+using network_action::player_action_decode;
+using network_action::wire_action_valid;
+
+// @source source/math/real_math_types.h|union real_point3d|}
+;
+// @source source/game/player_identifier_types.h|struct s_machine_identifier|}
+;
+// @source source/units/unit_control.h|struct unit_control_data|}
+;
+// @source source/units/unit_control.h|static_assert(sizeof(unit_control_data) == 0x7c|;
+// @source source/networking/replication/replication_prediction.h|struct s_player_prediction|}
+;
+// @source source/networking/replication/replication_prediction.h|static_assert(sizeof(s_player_prediction) == 0x48|;
+// @source source/simulation/simulation_machine_update_types.h|struct simulation_machine_update|}
+;
+// @source source/simulation/simulation_machine_update_types.h|static_assert(sizeof(simulation_machine_update) == 0x64|;
+// @source source/simulation/simulation_machine_update_entry_types.h|struct s_simulation_camera_update|}
+;
+// @source source/simulation/simulation_machine_update_entry_types.h|static_assert(sizeof(s_simulation_camera_update) == 0x24|;
+// @source source/saved_games/saved_film_globals.h|struct s_film_replay_metadata|}
+;
+// @source source/saved_games/saved_film_globals.h|static_assert(sizeof(s_film_replay_metadata) == 0x24|;
+// @source source/simulation/simulation_queue_types.h|struct s_simulation_queue_element|}
+;
+// Layout assertions from source/simulation/simulation_queue_types.h:35-39.
+static_assert(sizeof(void *) != 4 || ((sizeof(s_simulation_queue_element) == 0x10)), "simulation_queue_element_size");
+static_assert(sizeof(void *) != 4 || ((offsetof(s_simulation_queue_element, data_size) == 8)),
+              "simulation_queue_element_data_size_offset");
+static_assert(sizeof(void *) != 4 || ((offsetof(s_simulation_queue_element, data) == 0xc)),
+              "simulation_queue_element_data_offset");
+
+// @source source/simulation/simulation_queue.h|class c_simulation_queue|}
+;
+// Layout assertions from source/simulation/simulation_queue.h:122-123.
+static_assert(sizeof(void *) != 4 || ((sizeof(c_simulation_queue) == 0x1c)), "simulation_queue_size");
+static_assert(sizeof(void *) != 4 || ((offsetof(c_simulation_queue, first) == 0x14)), "simulation_queue_head_offset");
+
+// Browser System Link synchronous mode carries no remote simulation/bookkeeping
+// queue events; allocate fails closed so c_simulation_queue::decode rejects any
+// non-empty queue cleanly on the first element without touching a heap.
+void c_simulation_queue::clear() {
+    allocated_elements = 0;
+    allocated_bytes = 0;
+    count = 0;
+    bytes = 0;
+    first = nullptr;
+    last = nullptr;
+}
+
+void c_simulation_queue::allocate(long, s_simulation_queue_element **element_out) {
+    *element_out = nullptr;
+}
+
+// @source source/simulation/simulation_update_types.h|struct simulation_update|}
+;
+// @source source/simulation/simulation_update_types.h|static_assert(offsetof(simulation_update, actions) == 0x10|;
+// @source source/simulation/simulation_update_types.h|static_assert(offsetof(simulation_update, actor_controls) == 0x794|;
+// @source source/simulation/simulation_update_types.h|static_assert(offsetof(simulation_update, machine_update) == 0xf58|;
+// @source source/simulation/simulation_update_types.h|static_assert(offsetof(simulation_update, verify_game_time) == 0x1440|;
+// @source source/simulation/simulation_update_types.h|static_assert(offsetof(simulation_update, bookkeeping) == 0x1470|;
+// Layout assertion from source/simulation/simulation_update_types.h:43.
+static_assert(sizeof(void *) != 4 || ((sizeof(simulation_update) == 0x14a8)), "simulation_update_size");
+
+// @source source/simulation/simulation_update_metadata.h|struct s_simulation_update_metadata|}
+;
+// @source source/simulation/simulation_update_metadata.h|static_assert(sizeof(s_simulation_update_metadata) == 12|;
+// @source source/networking/messages/network_messages_simulation_synchronous.h|struct s_network_message_synchronous_update|}
+;
+// Layout assertion from source/networking/messages/network_messages_simulation_synchronous.cpp:61.
+static_assert(sizeof(void *) != 4 ||
+                  ((offsetof(s_network_message_synchronous_update, metadata.async_buffer_position) == 0x14ac)),
+              "synchronous_update_metadata_offset");
+
+// @source source/networking/messages/network_message_handler_types.h|struct s_network_message_synchronous_actions|}
+;
+// @source source/networking/messages/network_message_handler_types.h|static_assert(sizeof(s_network_message_synchronous_actions) == 480|;
+// @source source/networking/messages/network_message_handler_types.h|static_assert(offsetof(s_network_message_synchronous_actions, checksum) == 476|;
+
+// Unsupported synchronous-update sub-payloads (AI actors, machine-change updates,
+// distributed predictions, film camera updates, extra debug checksums) fail closed
+// immediately and mark the bitstream in error.
+static bool unit_control_encode(c_bitstream *stream, const unit_control_data *) {
+    stream->m_error_occurred = true;
+    return false;
+}
+static bool unit_control_decode(c_bitstream *stream, unit_control_data *) {
+    stream->m_error_occurred = true;
+    return false;
+}
+static bool simulation_machine_update_decode(c_bitstream *stream, simulation_machine_update *) {
+    stream->m_error_occurred = true;
+    return false;
+}
+static void player_prediction_encode(c_bitstream *stream, const s_player_prediction *, bool) {
+    stream->m_error_occurred = true;
+}
+static bool player_prediction_decode(c_bitstream *stream, s_player_prediction *, bool) {
+    stream->m_error_occurred = true;
+    return false;
+}
+static void simulation_machine_update_entry_encode(c_bitstream *stream, const s_simulation_camera_update *) {
+    stream->m_error_occurred = true;
+}
+static bool simulation_camera_update_decode(c_bitstream *stream, s_simulation_camera_update *) {
+    stream->m_error_occurred = true;
+    return false;
+}
+static bool simulation_decode_checksums(c_bitstream *stream, long *) {
+    stream->m_error_occurred = true;
+    return false;
+}
+
+// @source source/simulation/simulation_encoding.cpp|static __forceinline bool error_occurred(const c_bitstream *stream)|}
+static __forceinline s_simulation_queue_element *
+// @source source/simulation/simulation_encoding.cpp|simulation_encoding_queue_get_first_element(const c_simulation_queue *queue)|}
+static __forceinline s_simulation_queue_element *
+// @source source/simulation/simulation_encoding.cpp|simulation_encoding_queue_get_next_element(const c_simulation_queue *queue, s_simulation_queue_element *element)|}
+// @source source/simulation/simulation_encoding.cpp|extern "C" void simulation_queue_encode(const c_simulation_queue *queue, c_bitstream *stream)|}
+// @source source/simulation/simulation_encoding.cpp|static __forceinline void simulation_encoding_machine_update_encode(|}
+// @source source/simulation/simulation_encoding.cpp|void simulation_update_encode(c_bitstream *packet, const simulation_update *update)|}
+// @source source/simulation/simulation_encoding.cpp|static __forceinline bool simulation_encoding_version_valid(short version)|}
+// @source source/simulation/simulation_encoding.cpp|static __forceinline void simulation_encoding_queue_dispose(c_simulation_queue *queue)|}
+// @source source/simulation/simulation_encoding.cpp|bool simulation_update_decode(c_bitstream *packet, simulation_update *update)|}
+// @source source/simulation/simulation_encoding.cpp|bool c_simulation_queue::decode(c_bitstream *stream)|}
+
+// Minimal game-ready TLS boundary required by network_message_synchronous_decode_update
+// (always active synchronous multiplayer match, non-cooperative).
+struct game_globals_storage {
+    unsigned char in_progress;
+    unsigned char initializing;
+    unsigned char map_active;
+    struct {
+        long game_mode;
+    } options;
+    unsigned long active_structure_bsp_mask;
+};
+static game_globals_storage g_sync_game_globals = {1, 0, 1, {3}, 1};
+static __forceinline game_globals_storage *tls_game_globals() { return &g_sync_game_globals; }
+
+struct s_main_game_globals {
+    unsigned char reset_in_progress;
+};
+static s_main_game_globals main_game_globals = {0};
+
+static __forceinline bool game_is_cooperative() { return false; }
+
+static __forceinline void simulation_destroy_update(simulation_update *update) {
+    if (!update) return;
+    simulation_encoding_queue_dispose(&update->bookkeeping);
+    simulation_encoding_queue_dispose(&update->simulation);
+}
+
+// @source source/networking/messages/network_messages_simulation_synchronous.cpp|void network_message_synchronous_encode_actions(c_bitstream *stream, long message_storage_size,|}
+// @source source/networking/messages/network_messages_simulation_synchronous.cpp|bool network_message_synchronous_decode_actions(c_bitstream *stream, long message_storage_size, void *message_storage)|}
+// @source source/networking/messages/network_messages_simulation_synchronous.cpp|void network_message_synchronous_encode_update(c_bitstream *stream, long message_storage_size,|}
+// @source source/networking/messages/network_messages_simulation_synchronous.cpp|bool network_message_synchronous_decode_update(c_bitstream *stream, long message_storage_size,|}
+
+static constexpr int k_max_humans = 8;
+static constexpr int k_player_action_size = network_action::k_player_action_size;
+static constexpr unsigned int k_action_test_flags_mask = (1u << 27) - 1u;
+
+// Single-user browser synchronous-actions packet bounds:
+//   min (mask=0): 32 + 32 + 4 + 27 = 95 bits (12 bytes)
+//   max (mask=1): 95 + 284 = 379 bits (48 bytes)
+// Staging buffer (256 bytes = 2048 bits) exceeds worst-case 4-slot decode (1231 bits)
+// so c_bitstream always has valid 64-bit word loads and never hits uninitialized `size`.
+static constexpr int k_max_actions_wire_bytes = 48;
+static constexpr int k_actions_stage_bytes = 256;
+
+// 1..8 player browser synchronous-update packet bounds:
+//   min (mask=0, no film keys): 239 bits (30 bytes)
+//   max (mask=0xFF, no film keys): 239 + 8 * 284 = 2511 bits (314 bytes)
+//   max (mask=0xFF, with film keys): 2511 + 64 = 2575 bits (322 bytes)
+// Staging buffer (1024 bytes = 8192 bits) exceeds worst-case hostile 16-slot decode
+// (~5387 bits) so c_bitstream never reads past m_data_max.
+static constexpr int k_max_update_wire_bytes = 322;
+static constexpr int k_update_stage_bytes = 1024;
+
+// Flat POD C-ABI structs matching network_world::DispatchedActionMessage and AuthorityTick.
+struct RawSyncActions {
+    int action_number;
+    int update_number;
+    unsigned int action_mask;
+    unsigned int checksum;
+    unsigned char action[k_player_action_size];
+};
+static_assert(sizeof(RawSyncActions) == 132, "raw_sync_actions_size");
+
+struct RawSyncUpdate {
+    int update_number;
+    short flags;
+    unsigned char dispatched_peer_mask;
+    unsigned char _pad0;
+    int verify_game_time;
+    unsigned int verify_random;
+    unsigned int player_valid_mask;
+    unsigned int action_test_flags;
+    unsigned char actions[k_max_humans][k_player_action_size];
+};
+static_assert(sizeof(RawSyncUpdate) == 952, "raw_sync_update_size");
+
+static bool trailing_padding_bits_zero(const unsigned char *buf, int bytes_used, long bits_used) {
+    long rem = bits_used & 7;
+    if (rem == 0) return true;
+    unsigned char mask = (unsigned char)((1u << (8 - rem)) - 1u);
+    return (buf[bytes_used - 1] & mask) == 0;
+}
+
+extern "C" int h3_sync_actions_encode(const RawSyncActions *msg,
+                                      unsigned char *out_buf,
+                                      int out_cap,
+                                      int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (!msg || !out_buf || out_cap < 0) return -1;
+    if (msg->action_number < 0) return -2;
+    if (msg->update_number < -1 || msg->update_number == 0x7fffffff) return -2;
+    if ((msg->action_mask & ~1u) != 0) return -2;
+    if ((msg->checksum & ~k_action_test_flags_mask) != 0) return -2;
+
+    s_network_message_synchronous_actions wire;
+    memset(&wire, 0, sizeof(wire));
+    wire.action_number = (long)msg->action_number;
+    wire.update_number = (long)msg->update_number;
+    wire.action_mask = (unsigned long)msg->action_mask;
+    wire.checksum = (unsigned long)msg->checksum;
+    if (msg->action_mask & 1u) {
+        memcpy(&wire.actions[0], msg->action, k_player_action_size);
+        if (!wire_action_valid(&wire.actions[0])) return -2;
+    }
+
+    alignas(8) unsigned char stage[k_actions_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_actions_stage_bytes);
+    stream.begin_writing(1);
+    network_message_synchronous_encode_actions(&stream, (long)sizeof(wire), &wire);
+    long bits_used = stream.get_space_used_in_bits();
+    stream.finish_writing(nullptr);
+
+    if (stream.error_occurred() || bits_used <= 0 || bits_used > k_max_actions_wire_bytes * 8) {
+        return -4;
+    }
+    int bytes_used = (int)((bits_used + 7) / 8);
+    if (bytes_used > out_cap) return -3;
+    memcpy(out_buf, stage, (unsigned long)bytes_used);
+    if (out_bits) *out_bits = (int)bits_used;
+    return bytes_used;
+}
+
+extern "C" int h3_sync_actions_decode(const unsigned char *in_buf,
+                                      int in_len,
+                                      RawSyncActions *out_msg,
+                                      int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (out_msg) memset(out_msg, 0, sizeof(*out_msg));
+    if (!in_buf || !out_msg || in_len <= 0 || in_len > k_max_actions_wire_bytes) return -1;
+
+    alignas(8) unsigned char stage[k_actions_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    memcpy(stage, in_buf, (unsigned long)in_len);
+
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_actions_stage_bytes);
+    stream.begin_reading();
+
+    s_network_message_synchronous_actions wire;
+    memset(&wire, 0, sizeof(wire));
+    bool ok = network_message_synchronous_decode_actions(&stream, (long)sizeof(wire), &wire);
+    long bits_used = stream.m_current.current_memory_bit_position;
+    stream.finish_reading();
+
+    if (stream.m_error_occurred) return -4;
+    long avail_bits = (long)in_len * 8;
+    if (bits_used <= 0 || bits_used > avail_bits) return -3;
+    int bytes_used = (int)((bits_used + 7) / 8);
+    if (bytes_used != in_len) return -4;
+    if (!trailing_padding_bits_zero(in_buf, bytes_used, bits_used)) return -4;
+    if (!ok) return -2;
+    if ((wire.action_mask & ~1ul) != 0) return -2;
+    if ((wire.action_mask & 1ul) != 0 && !wire_action_valid(&wire.actions[0])) return -2;
+
+    out_msg->action_number = (int)wire.action_number;
+    out_msg->update_number = (int)wire.update_number;
+    out_msg->action_mask = (unsigned int)wire.action_mask;
+    out_msg->checksum = (unsigned int)wire.checksum;
+    if (wire.action_mask & 1ul) {
+        memcpy(out_msg->action, &wire.actions[0], k_player_action_size);
+    } else {
+        memset(out_msg->action, 0, k_player_action_size);
+    }
+    if (out_bits) *out_bits = (int)bits_used;
+    return bytes_used;
+}
+
+extern "C" int h3_sync_update_encode(const RawSyncUpdate *tick,
+                                     unsigned char *out_buf,
+                                     int out_cap,
+                                     int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (!tick || !out_buf || out_cap < 0) return -1;
+    if (tick->update_number < 0 || tick->verify_game_time < 0) return -2;
+    if (!simulation_encoding_version_valid(tick->flags)) return -2;
+    if ((tick->player_valid_mask & ~0xffu) != 0) return -2;
+    if ((tick->action_test_flags & ~k_action_test_flags_mask) != 0) return -2;
+
+    s_network_message_synchronous_update wire;
+    memset(&wire, 0, sizeof(wire));
+    wire.update.update_number = (long)tick->update_number;
+    wire.update.flags = tick->flags;
+    wire.update.player_valid_mask = (unsigned long)tick->player_valid_mask;
+    wire.update.action_test_flags = (unsigned long)tick->action_test_flags;
+    wire.update.verify_game_time = (long)tick->verify_game_time;
+    wire.update.verify_random = (long)tick->verify_random;
+    wire.update.bookkeeping.initialized = true;
+    wire.update.simulation.initialized = true;
+    wire.metadata.flags = 1; // Live synchronous update, no film keys (simulation_world.cpp:2071).
+
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (tick->player_valid_mask & (1u << i)) {
+            memcpy(&wire.update.actions[i], tick->actions[i], k_player_action_size);
+            if (!wire_action_valid(&wire.update.actions[i])) return -2;
+        }
+    }
+
+    alignas(8) unsigned char stage[k_update_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_update_stage_bytes);
+    stream.begin_writing(1);
+    network_message_synchronous_encode_update(&stream, (long)sizeof(wire), &wire);
+    long bits_used = stream.get_space_used_in_bits();
+    stream.finish_writing(nullptr);
+
+    if (stream.error_occurred() || bits_used <= 0 || bits_used > k_max_update_wire_bytes * 8) {
+        return -4;
+    }
+    int bytes_used = (int)((bits_used + 7) / 8);
+    if (bytes_used > out_cap) return -3;
+    memcpy(out_buf, stage, (unsigned long)bytes_used);
+    if (out_bits) *out_bits = (int)bits_used;
+    return bytes_used;
+}
+
+extern "C" int h3_sync_update_decode(const unsigned char *in_buf,
+                                     int in_len,
+                                     RawSyncUpdate *out_tick,
+                                     int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (out_tick) memset(out_tick, 0, sizeof(*out_tick));
+    if (!in_buf || !out_tick || in_len <= 0 || in_len > k_max_update_wire_bytes) return -1;
+
+    alignas(8) unsigned char stage[k_update_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    memcpy(stage, in_buf, (unsigned long)in_len);
+
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_update_stage_bytes);
+    stream.begin_reading();
+
+    s_network_message_synchronous_update wire;
+    memset(&wire, 0, sizeof(wire));
+    bool ok = network_message_synchronous_decode_update(&stream, (long)sizeof(wire), &wire);
+    long bits_used = stream.m_current.current_memory_bit_position;
+    stream.finish_reading();
+
+    if (stream.m_error_occurred) return -4;
+    long avail_bits = (long)in_len * 8;
+    if (bits_used <= 0 || bits_used > avail_bits) return -3;
+    int bytes_used = (int)((bits_used + 7) / 8);
+    if (bytes_used != in_len) return -4;
+    if (!trailing_padding_bits_zero(in_buf, bytes_used, bits_used)) return -4;
+    if (!ok) return -2;
+
+    if ((wire.update.player_valid_mask & ~0xfful) != 0) return -2;
+    if (wire.update.actor_valid_mask != 0) return -2;
+    if (wire.update.machine_update_exists) return -2;
+    if (wire.update.prediction_mask != 0) return -2;
+    if (wire.update.camera_valid_mask != 0) return -2;
+    if (wire.update.bookkeeping.count != 0 || wire.update.bookkeeping.bytes != 0) return -2;
+    if (wire.update.simulation.count != 0 || wire.update.simulation.bytes != 0) return -2;
+
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (wire.update.player_valid_mask & (1ul << i)) {
+            if (!wire_action_valid(&wire.update.actions[i])) return -2;
+        }
+    }
+
+    out_tick->update_number = (int)wire.update.update_number;
+    out_tick->flags = wire.update.flags;
+    out_tick->dispatched_peer_mask = 0;
+    out_tick->_pad0 = 0;
+    out_tick->verify_game_time = (int)wire.update.verify_game_time;
+    out_tick->verify_random = (unsigned int)wire.update.verify_random;
+    out_tick->player_valid_mask = (unsigned int)wire.update.player_valid_mask;
+    out_tick->action_test_flags = (unsigned int)wire.update.action_test_flags;
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (wire.update.player_valid_mask & (1ul << i)) {
+            memcpy(out_tick->actions[i], &wire.update.actions[i], k_player_action_size);
+        } else {
+            memset(out_tick->actions[i], 0, k_player_action_size);
+        }
+    }
+    if (out_bits) *out_bits = (int)bits_used;
+    return bytes_used;
+}
+
+#pragma pop_macro("VALID_INDEX")
+#pragma pop_macro("memcpy")
+#pragma pop_macro("memset")
+#pragma pop_macro("offsetof")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+} // namespace network_packets

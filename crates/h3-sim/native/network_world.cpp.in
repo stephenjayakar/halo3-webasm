@@ -1,0 +1,1444 @@
+// Halo 3 synchronous multiplayer world, view, and player action routines
+// compiled directly from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/math/real_math.h: valid_real
+// - source/game/player_identifier_types.h: s_player_identifier, s_machine_identifier
+// - source/game/player_types.h: s_player_input_pair
+// - source/units/unit_control.h: s_unit_weapon_set, s_aim_assist_targeting_result
+// - source/game/player_interaction.h: s_player_interaction, s_player_action_context
+// - source/simulation/player_action.h: player_action (exact 116-byte / 0x74 layout)
+// - source/game/aim_assist.h: aim_assist_targeting_clear
+// - source/game/players.cpp: clear_interaction, clear_action_context,
+//   player_action_clear, players_test_targeting_bounds, players_point2d_valid,
+//   players_interaction_valid, players_action_context_valid, player_is_action_valid
+// - source/game/game_time_access.h: game_time_get, game_ticks_to_seconds
+// - source/simulation/simulation_view_establishment_mode_types.h:
+//   e_simulation_view_establishment_mode
+// - source/simulation/simulation_view_reason_types.h: e_simulation_view_reason
+// - source/game/game_simulation_types.h: e_game_simulation_type
+// - source/simulation/simulation_update_metadata.h: s_simulation_update_metadata
+// - source/networking/messages/network_message_handler_types.h:
+//   s_network_message_synchronous_actions
+// - source/simulation/simulation_encoding.cpp: simulation_encoding_version_valid
+// - source/networking/network_configuration.cpp: simulation_actor_control_timeout (2.0f)
+// - source/simulation/simulation_players.cpp: simulation_players_is_authority,
+//   simulation_players_get_authority_view, c_simulation_player::generate_action
+// - source/simulation/simulation_view.cpp: simulation_view_active,
+//   simulation_view_get_next_update_number,
+//   c_simulation_view::handle_synchronous_actions,
+//   c_simulation_view::dispatch_synchronous_actions
+// - source/simulation/simulation_world.cpp: simulation_world_find_machine,
+//   simulation_world_find_player, simulation_world_init_player,
+//   c_simulation_world::iterator_next, c_simulation_world::get_player_active_mask,
+//   c_simulation_world::delete_all_players, c_simulation_world::process_input,
+//   simulation_world_input_begin_writing, c_simulation_player::handle_local_input,
+//   simulation_world_get_max_unacknowledged_updates,
+//   simulation_world_compute_available_update_count,
+//   simulation_world_is_synchronous, simulation_world_update_synchronous_views,
+//   simulation_world_distribute_update, c_simulation_world::distribute_update,
+//   c_simulation_world::update_queue_get_available_updates,
+//   c_simulation_world::update_queue_reset,
+//   c_simulation_world::update_queue_handle_server_update,
+//   c_simulation_world::time_start, c_simulation_world::reset_world,
+//   simulation_world_get_available_updates,
+//   simulation_world_handle_synchronous_update,
+//   c_simulation_world::build_update (client dequeue branch),
+//   simulation_world_update_active (synchronous lag window state machine)
+// - source/simulation/simulation.cpp: simulation_build_player_and_actor_update,
+//   simulation_build_game_update (determinism verification block)
+//
+// Isolated in namespace network_world_bridge. All persistent state lives as
+// plain values in Rust; C++ Runtime and pointers exist only for one call.
+
+#ifdef NONE
+#undef NONE
+#endif
+#ifdef FLAG
+#undef FLAG
+#endif
+#ifdef TEST_BIT
+#undef TEST_BIT
+#endif
+#ifdef memcpy
+#undef memcpy
+#endif
+#ifdef memset
+#undef memset
+#endif
+#ifdef memcmp
+#undef memcmp
+#endif
+#ifdef csmemset
+#undef csmemset
+#endif
+#ifdef game_time_globals
+#undef game_time_globals
+#endif
+#ifdef player_data
+#undef player_data
+#endif
+#ifdef g_simulation_globals
+#undef g_simulation_globals
+#endif
+#ifdef g_network_configuration
+#undef g_network_configuration
+#endif
+#ifdef __assume
+#undef __assume
+#endif
+#ifdef offsetof
+#undef offsetof
+#endif
+
+namespace network_world_bridge {
+static void heap_free_block_impl(void *ptr);
+} // namespace network_world_bridge
+
+static void network_heap_free_block(void *ptr) {
+    network_world_bridge::heap_free_block_impl(ptr);
+}
+
+namespace network_world_bridge {
+
+#ifdef __wasm__
+#define H3_NW_THREAD_LOCAL
+#else
+#define H3_NW_THREAD_LOCAL thread_local
+#endif
+
+#define NONE (-1)
+#define FLAG(b) (1ul << (b))
+#define TEST_BIT(f, b) (((f) & (1ul << (b))) != 0)
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+#define memcmp __builtin_memcmp
+#define csmemset __builtin_memset
+#define __assume(x) ((void)(x))
+#define offsetof(type, member) __builtin_offsetof(type, member)
+
+static constexpr int k_max_humans = 8;
+static constexpr int k_player_action_size = 116;
+
+union real_point2d {
+    struct { float x, y; };
+    struct { float u, v; };
+    float n[2];
+};
+
+union real_vector2d {
+    struct { float i, j; };
+    float n[2];
+};
+
+union real_vector3d {
+    struct { float i, j, k; };
+    real_vector2d xy;
+    float n[3];
+    long words[3];
+};
+
+union real_euler_angles2d {
+    struct { float yaw, pitch; };
+    float n[2];
+};
+
+// @source source/math/real_math.h|static __forceinline bool valid_real(float x)|}
+
+// @source source/game/player_identifier_types.h|struct s_player_identifier|}
+;
+// @source source/game/player_identifier_types.h|struct s_machine_identifier|}
+;
+// @source source/game/player_types.h|struct s_player_input_pair|}
+;
+// @source source/units/unit_control.h|struct s_unit_weapon_set|}
+;
+// @source source/units/unit_control.h|struct s_aim_assist_targeting_result|}
+;
+// @source source/game/player_interaction.h|struct s_player_interaction|}
+;
+// @source source/game/player_interaction.h|struct s_player_action_context|}
+;
+// @source source/simulation/player_action.h|struct player_action|}
+;
+
+static_assert(sizeof(player_action) == 0x74, "network_world_player_action_size");
+static_assert(offsetof(player_action, action_flags) == 0x34, "network_world_player_action_flags_offset");
+static_assert(offsetof(player_action, zoom) == 0x3c, "network_world_player_action_zoom_offset");
+static_assert(offsetof(player_action, action_context) == 0x40, "network_world_player_action_context_offset");
+static_assert(offsetof(player_action, aim_assist) == 0x4c, "network_world_player_action_aim_assist_offset");
+static_assert(offsetof(player_action, velocity_exceeds_motion_tracker_threshold) == 0x70,
+              "network_world_player_action_velocity_offset");
+static_assert(offsetof(player_action, target) == 0x14, "network_world_player_action_target_offset");
+static_assert(offsetof(player_action, move_vector) == 0x14, "network_world_player_action_move_vector_offset");
+static_assert(offsetof(player_action, extra_input) == 0x20, "network_world_player_action_extra_input_offset");
+
+// @source source/game/aim_assist.h|__forceinline void aim_assist_targeting_clear(|}
+// @source source/game/players.cpp|static __forceinline void clear_interaction(|}
+// @source source/game/players.cpp|static __forceinline void clear_action_context(|}
+// @source source/game/players.cpp|void player_action_clear(player_action *action)|}
+
+static __forceinline float real_constant_pool_zero() { return 0.0f; }
+static __forceinline float real_constant_pool_one() { return 1.0f; }
+
+// @source source/game/players.cpp|bool players_test_targeting_bounds(|}
+// @source source/game/players.cpp|static __forceinline bool players_point2d_valid(|}
+// @source source/game/players.cpp|static __forceinline bool players_interaction_valid(|}
+// @source source/game/players.cpp|static __forceinline bool players_action_context_valid(|}
+// @source source/game/players.cpp|bool player_is_action_valid(player_action *action)|}
+
+// @source source/simulation/simulation_view_establishment_mode_types.h|enum e_simulation_view_establishment_mode|}
+;
+// @source source/simulation/simulation_view_reason_types.h|enum e_simulation_view_reason|}
+;
+// @source source/game/game_simulation_types.h|enum e_game_simulation_type|}
+;
+// @source source/simulation/simulation_update_metadata.h|struct s_simulation_update_metadata|}
+;
+// @source source/networking/messages/network_message_handler_types.h|struct s_network_message_synchronous_actions|}
+;
+static_assert(sizeof(s_network_message_synchronous_actions) == 480, "network_world_sync_actions_size");
+static_assert(offsetof(s_network_message_synchronous_actions, checksum) == 476,
+              "network_world_sync_actions_checksum_offset");
+
+// @source source/simulation/simulation_encoding.cpp|static __forceinline bool simulation_encoding_version_valid(short version)|}
+
+enum e_network_message_type : long {
+    _network_message_type_synchronous_update = 37,
+    _network_message_type_synchronous_actions = 39,
+    _network_message_type_synchronous_acknowledge = 40,
+};
+
+enum e_network_observer_owner : long {
+    _network_observer_owner_simulation = 3,
+};
+
+enum e_network_channel_state : long {
+    _network_channel_state_connected = 5,
+};
+
+enum e_simulation_world_type : long {
+    _simulation_world_type_none = 0,
+    _simulation_world_type_local = 1,
+    _simulation_world_type_local_playback = 2,
+    _simulation_world_type_synchronous_authority = 3,
+    _simulation_world_type_synchronous_client = 4,
+    _simulation_world_type_synchronous_playback_authority = 5,
+    _simulation_world_type_synchronous_playback_client = 6,
+    _simulation_world_type_distributed_authority = 7,
+    _simulation_world_type_distributed_client = 8,
+};
+
+enum e_simulation_world_state : long {
+    _simulation_world_state_none = 0,
+    _simulation_world_state_dead = 1,
+    _simulation_world_state_disconnected = 2,
+    _simulation_world_state_joining = 3,
+    _simulation_world_state_active = 4,
+    _simulation_world_state_handoff = 5,
+    _simulation_world_state_leaving = 6,
+    k_simulation_world_state_count = 7,
+};
+
+struct game_time_globals_definition {
+    unsigned char initialized;
+    char pad1;
+    unsigned short flags;
+    short ticks_per_second;
+    float tick_length;
+    long time;
+};
+
+struct s_network_configuration {
+    float simulation_actor_control_timeout;
+};
+
+struct s_simulation_world_view_iterator {
+    unsigned long type_mask;
+    long index;
+};
+
+struct s_simulation_world_machine_address {
+    unsigned __int64 value : 48;
+};
+
+struct s_players_globals {
+    unsigned long machine_valid_mask;
+    s_machine_identifier machines[16];
+    // 8-byte safety pad so 48-bit unsigned __int64 loads at machines[15] never read OOB.
+    unsigned char _machines_pad[8];
+};
+
+struct player_datum {
+    short identifier;
+    short machine_index;
+    short user_index;
+    short _pad;
+};
+
+struct s_data_array {
+    player_datum *entries;
+    long count;
+};
+
+template <typename T>
+static __forceinline T *datum_get(s_data_array *arr, long index) {
+    long abs_idx = (unsigned short)index;
+    return &arr->entries[abs_idx];
+}
+
+struct s_player_motion {
+    long unused;
+};
+
+struct s_player_prediction {
+    long entity;
+    long identifier;
+};
+
+struct unit_control_data {
+    long unused;
+};
+
+struct c_simulation_queue {
+    bool initialized;
+    void clear() {}
+    void dispose() { initialized = false; }
+};
+
+struct simulation_update {
+    long update_number;
+    short flags;
+    unsigned long player_valid_mask;
+    unsigned long action_test_flags;
+    player_action actions[16];
+    unsigned long actor_valid_mask;
+    long actor_unit_indices[16];
+    unit_control_data actor_controls[16];
+    unsigned long prediction_mask;
+    s_player_prediction predictions[16];
+    long verify_game_time;
+    long verify_random;
+    c_simulation_queue bookkeeping;
+    c_simulation_queue simulation;
+    simulation_update() : flags(0) {}
+};
+typedef simulation_update s_simulation_update;
+
+struct s_network_message_synchronous_update {
+    simulation_update update;
+    s_simulation_update_metadata metadata;
+};
+
+struct s_server_update_queue_element {
+    long ready;
+    s_simulation_update update;
+    s_simulation_update_metadata metadata;
+    int playback_control_mode;
+    int received_time;
+    int update_number;
+    s_server_update_queue_element *queue_next;
+};
+
+struct c_replication_control_view {
+    s_player_motion m_motions[32];
+    unsigned long m_motion_available_send;
+    s_player_prediction m_predictions[16];
+    unsigned long m_prediction_available_send;
+    bool retrieve_motion(long, s_player_motion *) { return false; }
+    bool retrieve_prediction(long, s_player_prediction *) { return false; }
+};
+
+struct s_simulation_distributed_view {
+    c_replication_control_view control;
+};
+
+struct c_simulation_distributed_world {
+    struct { void reset() {} } m_replication_entity_manager;
+    struct { void reset() {} } m_replication_event_manager;
+    struct { void reset() {} } m_entity_database;
+};
+
+struct c_bitstream {
+    struct s_state {
+        long current_stream_bit_position;
+        long current_memory_bit_position;
+        unsigned char *next_data;
+        unsigned __int64 window;
+        long window_bits_used;
+    };
+    long m_data_size_alignment;
+    long m_state;
+    unsigned char *m_data;
+    unsigned char *m_data_max;
+    long m_data_size_bytes;
+    s_state m_current;
+    long m_position_stack_depth;
+    bool m_error_occurred;
+    long m_encoded_value_bits;
+    long m_number_of_bits_rewound;
+    long m_number_of_position_resets;
+
+    void reset(long state) {
+        m_state = state;
+        m_current.next_data = m_data;
+        m_error_occurred = false;
+    }
+    void finish_writing(long *) {}
+};
+
+// Opaque 116-byte player_action codec boundary (preserves exact layout; ready
+// for direct swap with original bitstream player_action_encode/decode).
+static __forceinline void player_action_encode(c_bitstream *stream, const player_action *action) {
+    if (stream && stream->m_data && stream->m_data_size_bytes >= (long)sizeof(player_action)) {
+        memcpy(stream->m_data, action, sizeof(player_action));
+    } else if (stream) {
+        stream->m_error_occurred = true;
+    }
+}
+
+static __forceinline bool player_action_decode(c_bitstream *stream, player_action *action) {
+    if (stream && stream->m_data && stream->m_data_size_bytes >= (long)sizeof(player_action)) {
+        memcpy(action, stream->m_data, sizeof(player_action));
+        return player_is_action_valid(action);
+    }
+    player_action_clear(action);
+    return false;
+}
+
+class c_network_observer {
+public:
+    struct s_channel_state {
+        e_network_channel_state state;
+        e_network_channel_state get_state() const { return state; }
+    };
+    struct s_channel_observer {
+        s_channel_state channel;
+        unsigned __int64 message_type_flags;
+    };
+    s_channel_observer m_channel_observers[8];
+    bool observer_channel_backlogged(e_network_observer_owner, long, e_network_message_type) const {
+        return false;
+    }
+};
+
+class c_simulation_world;
+class c_simulation_view;
+
+class c_simulation_player {
+public:
+    long m_control_index;
+    long m_player_index;
+    long m_state;
+    s_player_identifier m_identifier;
+    s_machine_identifier m_machine_identifier;
+    c_simulation_world *m_world;
+    bool m_pending_deletion;
+    bool m_active;
+    long m_last_time;
+    player_action m_last_action;
+    unsigned long m_last_action_flags;
+
+    bool exists() const { return m_control_index != -1; }
+    bool is_predictive() const { return m_state == 4; }
+    bool active() const { return m_active; }
+    bool pending_deletion() const { return m_pending_deletion; }
+    void set_active(bool value) { m_active = value; }
+    void set_pending_deletion(bool value) { m_pending_deletion = value; }
+
+    bool generate_action(player_action *action, unsigned long *flags);
+    bool generate_prediction(s_player_prediction *) { return false; }
+    bool build_motion_data(const player_action *, bool, s_player_motion *) const { return false; }
+    void handle_local_input(const player_action *action, unsigned long flags);
+};
+
+class c_simulation_actor {
+public:
+    long m_unit_index;
+    bool exists() const { return m_unit_index != -1; }
+    void destroy() { m_unit_index = -1; }
+    bool generate_control(long *, unit_control_data *) { return false; }
+};
+
+// Bridges dispatch_synchronous_actions's per-view last-dispatch check to
+// per-instance plain value state (no function-local statics or cross-tick raw pointers).
+struct DispatchLastView {
+    bool &valid;
+    bool operator==(const c_simulation_view *v) const { return valid && v != 0; }
+    DispatchLastView &operator=(const c_simulation_view *v) {
+        valid = (v != 0);
+        return *this;
+    }
+};
+
+class c_simulation_view {
+public:
+    long m_view_type;
+    s_simulation_distributed_view *m_distributed_view;
+    c_simulation_world *m_world;
+    long m_view_index;
+    s_machine_identifier m_machine_identifier;
+    long m_machine_index;
+    c_network_observer *m_observer;
+    long m_observer_channel_index;
+    long m_death_reason;
+    e_simulation_view_establishment_mode m_establishment_mode;
+    long m_establishment_identifier;
+    long m_remote_establishment_mode;
+    long m_remote_establishment_identifier;
+    bool m_active;
+    unsigned long m_acknowledged_player_mask;
+    long m_synchronous_action_number;
+    long m_synchronous_update_number;
+    long m_action_number;
+
+    // Per-instance mirror of dispatch_synchronous_actions throttle state.
+    bool m_last_dispatch_valid;
+    long m_last_dispatch_update_number;
+    unsigned long m_last_dispatch_ms;
+
+    void send_message(e_network_message_type message_type, long size, const void *message, bool check_backlog) const;
+    bool handle_synchronous_actions(long action_number, long update_number, unsigned long action_mask,
+                                    const player_action *actions, unsigned long checksum);
+    void dispatch_synchronous_actions(unsigned long action_mask, const player_action *actions, unsigned long checksum);
+};
+
+class c_simulation_world {
+public:
+    c_simulation_distributed_world *m_distributed_world;
+    long m_world_type;
+    bool m_machine_identifier_valid;
+    s_machine_identifier m_machine_identifier;
+    long m_local_machine_index;
+    long m_world_state;
+    bool m_time_running;
+    bool m_immediate_update;
+    long next_update_number;
+    long m_last_distributed_update_number;
+    bool m_out_of_sync;
+    bool m_out_of_sync_determinism_failure;
+    bool m_gamestate_flushed;
+    bool m_gamestate_flushed_outside_game_tick;
+    unsigned char m_gamestate_loaded_from_saved_film;
+    long m_maximum_updates;
+    long m_handoff_state;
+    unsigned long m_handoff_time;
+    long view_count;
+    c_simulation_view *views[15];
+    c_simulation_player m_players[16];
+    c_simulation_actor m_actors[16];
+    int update_queue_applied_number;
+    int update_queue_reset_value;
+    int last_update_number;
+    int update_queue_length;
+    int update_queue_length_copy;
+    s_server_update_queue_element *update_queue_head;
+    s_server_update_queue_element *update_queue_tail;
+    c_simulation_queue bookkeeping;
+    c_simulation_queue simulation;
+
+    bool is_local() const { return m_world_type == 1 || m_world_type == 2; }
+    bool is_authority() const { return m_world_type != 4 && m_world_type != 6 && m_world_type != 8; }
+    bool is_playback() const { return m_world_type == 2 || m_world_type == 5 || m_world_type == 6; }
+    bool is_distributed() const { return m_world_type == 7 || m_world_type == 8; }
+    bool runs_simulation() const {
+        bool result = true;
+        long simulation_type = m_world_type;
+        if (simulation_type == 2 || (unsigned long)(simulation_type - 4) <= 2)
+            result = false;
+        return result;
+    }
+    bool is_out_of_sync() const {
+        bool result = false;
+        if (!is_authority() || is_playback())
+            result = m_out_of_sync;
+        return result;
+    }
+    bool synchronous_gamestate_write_in_progress() const { return false; }
+
+    void iterator_begin(s_simulation_world_view_iterator *iterator, unsigned long mask) const {
+        iterator->type_mask = mask;
+        iterator->index = 0;
+    }
+    bool iterator_next(s_simulation_world_view_iterator *iterator, c_simulation_view **view) const;
+    c_simulation_view *get_authority_view() const {
+        c_simulation_view *view = 0;
+        s_simulation_world_view_iterator iterator;
+        iterator_begin(&iterator, 10);
+        iterator_next(&iterator, &view);
+        return view;
+    }
+    c_simulation_view *get_client_view_by_machine_identifier(const s_machine_identifier *) { return 0; }
+    void distributed_authority_dispatch_player_actions(unsigned long, const player_action *) {}
+    void distributed_authority_dispatch_actor_control(unsigned long, const unit_control_data *) {}
+    void delete_all_actors() {
+        for (long i = 0; i < 16; ++i) m_actors[i].destroy();
+    }
+
+    unsigned long get_player_active_mask() const;
+    void delete_all_players();
+    void reset_world();
+    void time_start(long update_number, bool force);
+    void process_input(unsigned long mask, const player_action *actions, unsigned long flags);
+    long update_queue_get_available_updates() const;
+    void update_queue_reset();
+    bool update_queue_handle_server_update(const s_simulation_update *update,
+                                           const s_simulation_update_metadata *metadata);
+    static void distribute_update(const simulation_update *update,
+                                  const s_simulation_update_metadata *metadata);
+    void dequeue_client_update(simulation_update *update_storage, s_simulation_update_metadata *metadata);
+};
+
+struct s_simulation_globals_local {
+    c_simulation_world *world;
+    bool fatal_error;
+};
+
+struct c_rockall_heap {
+    s_server_update_queue_element *slot;
+    bool slot_used;
+    bool allow_alloc;
+    void *allocate(unsigned long size) {
+        if (!allow_alloc || slot_used || size > sizeof(s_server_update_queue_element))
+            return 0;
+        slot_used = true;
+        return slot;
+    }
+    long get_allocation_size(void *) const { return (long)sizeof(s_server_update_queue_element); }
+};
+
+struct s_network_shared_memory_globals {
+    c_rockall_heap *heap;
+};
+
+struct Runtime {
+    c_simulation_world world;
+    c_simulation_view views[k_max_humans];
+    c_network_observer observer;
+    s_players_globals players_globals;
+    player_datum player_datums[16];
+    s_data_array player_data_array;
+    game_time_globals_definition time_globals;
+    s_network_configuration net_config;
+    s_simulation_globals_local sim_globals;
+    c_rockall_heap heap_storage;
+    s_network_shared_memory_globals shared_mem;
+    s_server_update_queue_element queue_head_storage;
+    s_server_update_queue_element queue_alloc_storage;
+    unsigned long now_ms;
+    unsigned long random_seed;
+    bool fast_sim;
+
+    // Transport bridge outputs (array/struct capture, no sockets).
+    bool has_dispatched_action;
+    s_network_message_synchronous_actions dispatched_action;
+    unsigned char dispatched_update_peer_mask;
+    simulation_update dispatched_update;
+};
+
+static H3_NW_THREAD_LOCAL Runtime *g_rt = nullptr;
+
+struct RuntimeScope {
+    Runtime *prev;
+    explicit RuntimeScope(Runtime *r) : prev(g_rt) { g_rt = r; }
+    ~RuntimeScope() { g_rt = prev; }
+};
+
+static __forceinline game_time_globals_definition *tls_game_time_globals() { return &g_rt->time_globals; }
+static __forceinline s_players_globals *tls_players_globals() { return &g_rt->players_globals; }
+static __forceinline unsigned long *tls_random_seed() { return &g_rt->random_seed; }
+static __forceinline unsigned long network_time_get() { return g_rt->now_ms; }
+static __forceinline long network_time_since(unsigned long stamp) { return (long)(g_rt->now_ms - stamp); }
+static __forceinline bool port_config_fast_sim() { return g_rt->fast_sim; }
+static __forceinline bool simulation_starting_up() { return false; }
+static __forceinline bool simulation_aborted() { return false; }
+static __forceinline void game_tick() {}
+static __forceinline void simulation_gamestate_entities_notify_simulation_world_reset() {}
+static __forceinline void simulation_game_reconstruct_simulated_action(const s_player_motion *, player_action *) {}
+static __forceinline bool simulation_game_build_player_prediction(long, s_player_prediction *) { return false; }
+static __forceinline long simulation_entity_get_gamestate_index(long id) { return id; }
+
+static __forceinline void simulation_world_free_network_memory(void *) {}
+static void heap_free_block_impl(void *) {}
+
+#define game_time_globals (&g_rt->time_globals)
+#define player_data (&g_rt->player_data_array)
+#define g_simulation_globals (g_rt->sim_globals)
+#define g_network_configuration (g_rt->net_config)
+#define network_shared_memory_globals (g_rt->shared_mem)
+
+// @source source/game/game_time_access.h|static __forceinline long game_time_get()|}
+// @source source/game/game_time_access.h|static __forceinline float game_ticks_to_seconds(float ticks)|}
+
+static void init_network_configuration(s_network_configuration *block) {
+// @source source/networking/network_configuration.cpp|block->simulation_actor_control_timeout =|;
+}
+
+static __forceinline void simulation_world_set_out_of_sync(c_simulation_world *world, bool determinism_failure) {
+    if (!world->m_out_of_sync) {
+        world->m_out_of_sync = true;
+        world->m_out_of_sync_determinism_failure = determinism_failure;
+    }
+}
+
+void c_simulation_view::send_message(e_network_message_type message_type, long size, const void *message,
+                                     bool /*check_backlog*/) const {
+    if (!g_rt || !message) return;
+    if (message_type == _network_message_type_synchronous_actions &&
+        size == (long)sizeof(s_network_message_synchronous_actions)) {
+        memcpy(&g_rt->dispatched_action, message, sizeof(s_network_message_synchronous_actions));
+        g_rt->has_dispatched_action = true;
+    } else if (message_type == _network_message_type_synchronous_update &&
+               size == (long)sizeof(s_network_message_synchronous_update)) {
+        const s_network_message_synchronous_update *msg =
+            static_cast<const s_network_message_synchronous_update *>(message);
+        if (m_machine_index >= 0 && m_machine_index < k_max_humans) {
+            g_rt->dispatched_update_peer_mask |= (unsigned char)(1u << m_machine_index);
+        }
+        g_rt->dispatched_update = msg->update;
+    }
+}
+
+// ---- Verbatim @source Halo 3 simulation world, view, and player routines ----
+
+// @source source/simulation/simulation_world.cpp|long c_simulation_world::update_queue_get_available_updates() const|}
+// @source source/simulation/simulation_world.cpp|static __forceinline long simulation_world_find_machine(|}
+// @source source/simulation/simulation_world.cpp|extern "C" c_simulation_player *simulation_world_find_player(|}
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::reset_world()|}
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::time_start(long update_number, bool force)|}
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::process_input(|}
+// @source source/simulation/simulation_world.cpp|static __forceinline void simulation_world_init_player(|}
+// @source source/simulation/simulation_world.cpp|bool c_simulation_world::iterator_next(|}
+// @source source/simulation/simulation_world.cpp|unsigned long c_simulation_world::get_player_active_mask() const|}
+// @source source/simulation/simulation_world.cpp|extern "C" long simulation_world_get_max_unacknowledged_updates(|}
+// Decompiler epilogue `goto L10;` jumps into the loop scope to `return tr3;`,
+// which clang rejects as a hard C++ error on non-MSVC targets (wasm32).
+// Stop right before `goto L10;` and return `tr3` directly (identical behavior).
+// @source source/simulation/simulation_world.cpp|extern "C" long simulation_world_compute_available_update_count(|    goto L10;
+    return tr3;
+}
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::delete_all_players()|}
+// @source source/simulation/simulation_world.cpp|void simulation_world_update_synchronous_views(|}
+// @source source/simulation/simulation_world.cpp|static __forceinline bool simulation_world_is_synchronous(|}
+
+static __forceinline c_rockall_heap *simulation_world_network_heap() {
+    return network_shared_memory_globals.heap;
+}
+static __forceinline void simulation_world_destroy_update(simulation_update *update) {
+    update->bookkeeping.dispose();
+    update->simulation.dispose();
+}
+static __forceinline void simulation_world_release_update_memory(void *allocation) {
+    (void)simulation_world_network_heap()->get_allocation_size(allocation);
+    simulation_world_free_network_memory(allocation);
+}
+
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::update_queue_reset()|}
+// @source source/simulation/simulation_world.cpp|bool c_simulation_world::update_queue_handle_server_update(|}
+// @source source/simulation/simulation_world.cpp|__forceinline void simulation_world_distribute_update(|}
+// @source source/simulation/simulation_world.cpp|void c_simulation_world::distribute_update(|}
+// @source source/simulation/simulation_world.cpp|static __forceinline void simulation_world_input_begin_writing(|}
+// @source source/simulation/simulation_world.cpp|void c_simulation_player::handle_local_input(|}
+// @source source/simulation/simulation_world.cpp|extern "C" long simulation_world_get_available_updates(|}
+// @source source/simulation/simulation_world.cpp|extern "C" bool simulation_world_handle_synchronous_update(|}
+
+// Client dequeue branch from c_simulation_world::build_update.
+void c_simulation_world::dequeue_client_update(simulation_update *update_storage,
+                                               s_simulation_update_metadata *metadata) {
+    s_server_update_queue_element *element = update_queue_head;
+// @source source/simulation/simulation_world.cpp|memcpy(update_storage, &element->update, sizeof(*update_storage));|    }
+}
+
+// @source source/simulation/simulation_players.cpp|static __forceinline bool simulation_players_is_authority(|}
+// @source source/simulation/simulation_players.cpp|static __forceinline c_simulation_view *simulation_players_get_authority_view(|}
+// @source source/simulation/simulation_players.cpp|bool c_simulation_player::generate_action(|}
+
+// @source source/simulation/simulation_view.cpp|static __forceinline bool simulation_view_active(|}
+// @source source/simulation/simulation_view.cpp|static __forceinline long simulation_view_get_next_update_number(|}
+// @source source/simulation/simulation_view.cpp|bool c_simulation_view::handle_synchronous_actions(|}
+
+// Per-instance throttle binding replaces the 3 PC-port function-local statics
+// (s_last_view, s_last_update_number, s_last_dispatch_ms) so multiple instances
+// and parallel native test threads never share raw pointers across ticks/threads.
+// @source source/simulation/simulation_view.cpp|void c_simulation_view::dispatch_synchronous_actions(|static const c_simulation_view *s_last_view = 0;
+        DispatchLastView s_last_view{m_last_dispatch_valid};
+        long &s_last_update_number = m_last_dispatch_update_number;
+        unsigned long &s_last_dispatch_ms = m_last_dispatch_ms;
+// @source source/simulation/simulation_view.cpp|const unsigned long now_ms = network_time_get();|}
+
+// @source source/simulation/simulation.cpp|extern "C" void simulation_build_player_and_actor_update(|}
+
+static __forceinline c_simulation_world *simulation_build_update_get_world() {
+    return g_simulation_globals.world;
+}
+
+static void verify_update_determinism(const simulation_update *update) {
+    if (true) {
+        bool determinism_failure = false;
+// @source source/simulation/simulation.cpp|if (update->update_number != simulation_build_update_get_world()->next_update_number)|simulation_apply_update_to_film(update, metadata);
+}
+
+static long update_synchronous_lag_state(c_simulation_world *world) {
+    c_simulation_world *layout = world;
+    long maximum_updates = 128;
+    if (!world->is_local()) {
+        if (simulation_world_is_synchronous(world)) {
+// @source source/simulation/simulation_world.cpp|const long k_handoff_lag_threshold = 16;|layout->m_maximum_updates = maximum_updates;
+    layout->m_maximum_updates = maximum_updates;
+    return maximum_updates;
+}
+
+// ---- Flat POD C-ABI structs (identical layout on native 64-bit & wasm32) ----
+
+struct RawPlayerState {
+    unsigned char exists;
+    unsigned char active;
+    unsigned char pending_deletion;
+    unsigned char _pad0;
+    int state;
+    int last_time;
+    unsigned int last_action_flags;
+    unsigned char last_action[k_player_action_size];
+};
+static_assert(sizeof(RawPlayerState) == 132, "raw_player_state_size");
+
+struct RawViewState {
+    unsigned char exists;
+    unsigned char active;
+    unsigned char establishment_mode;
+    unsigned char last_dispatch_valid;
+    int view_type;
+    int machine_index;
+    int sync_action_number;
+    int sync_update_number;
+    int action_number;
+    int last_dispatch_update;
+    unsigned int last_dispatch_ms;
+};
+static_assert(sizeof(RawViewState) == 32, "raw_view_state_size");
+
+struct RawWorldState {
+    int local_peer;
+    int human_count;
+    int world_type;
+    int world_state;
+    int next_update_number;
+    int last_distributed_update_number;
+    int maximum_updates;
+    int game_time;
+    int handoff_state;
+    unsigned int handoff_time;
+    int update_queue_applied_number;
+    int update_queue_reset_value;
+    int last_update_number;
+    int update_queue_length;
+    int update_queue_length_copy;
+    unsigned char time_running;
+    unsigned char immediate_update;
+    unsigned char out_of_sync;
+    unsigned char out_of_sync_determinism_failure;
+    unsigned char fast_sim;
+    unsigned char fatal_error;
+    unsigned char _pad[2];
+    RawPlayerState players[k_max_humans];
+    RawViewState views[k_max_humans];
+};
+static_assert(sizeof(RawWorldState) == 1380, "raw_world_state_size");
+
+struct RawDispatchedAction {
+    int action_number;
+    int update_number;
+    unsigned int action_mask;
+    unsigned int checksum;
+    unsigned char action[k_player_action_size];
+};
+static_assert(sizeof(RawDispatchedAction) == 132, "raw_dispatched_action_size");
+
+struct RawAuthorityTick {
+    int update_number;
+    short flags;
+    unsigned char dispatched_peer_mask;
+    unsigned char _pad0;
+    int verify_game_time;
+    unsigned int verify_random;
+    unsigned int player_valid_mask;
+    unsigned int action_test_flags;
+    unsigned char actions[k_max_humans][k_player_action_size];
+};
+static_assert(sizeof(RawAuthorityTick) == 952, "raw_authority_tick_size");
+
+struct RawAppliedTick {
+    int update_number;
+    unsigned int player_valid_mask;
+    unsigned int action_test_flags;
+    int ack_update_number;
+    unsigned char determinism_failure;
+    unsigned char _pad[3];
+    unsigned char actions[k_max_humans][k_player_action_size];
+};
+static_assert(sizeof(RawAppliedTick) == 948, "raw_applied_tick_size");
+
+static s_machine_identifier make_machine_id(int peer) {
+    s_machine_identifier id{};
+    id.data[0] = 0x48;
+    id.data[1] = 0x33;
+    id.data[2] = 0x57;
+    id.data[3] = 0x42;
+    id.data[4] = 0x01;
+    id.data[5] = (unsigned char)(peer + 1);
+    return id;
+}
+
+static s_player_identifier make_player_id(int slot) {
+    s_player_identifier id{};
+    id.data[0] = 0x48;
+    id.data[1] = 0x33;
+    id.data[7] = (unsigned char)(slot + 1);
+    return id;
+}
+
+static void hydrate_runtime(Runtime &rt, const RawWorldState *src, unsigned int now_ms, unsigned int random_seed) {
+    memset(&rt, 0, sizeof(rt));
+    init_network_configuration(&rt.net_config);
+    rt.now_ms = now_ms;
+    rt.random_seed = random_seed;
+    rt.fast_sim = src->fast_sim != 0;
+
+    rt.time_globals.initialized = 1;
+    rt.time_globals.ticks_per_second = 30;
+    rt.time_globals.tick_length = 1.0f / 30.0f;
+    rt.time_globals.time = src->game_time;
+
+    rt.sim_globals.world = &rt.world;
+    rt.sim_globals.fatal_error = src->fatal_error != 0;
+
+    rt.heap_storage.slot = &rt.queue_alloc_storage;
+    rt.heap_storage.slot_used = false;
+    rt.heap_storage.allow_alloc = false;
+    rt.shared_mem.heap = &rt.heap_storage;
+
+    const int humans = (src->human_count >= 1 && src->human_count <= k_max_humans) ? src->human_count : 1;
+    const int local = (src->local_peer >= 0 && src->local_peer < humans) ? src->local_peer : 0;
+
+    rt.players_globals.machine_valid_mask = (1ul << humans) - 1ul;
+    rt.player_data_array.entries = rt.player_datums;
+    rt.player_data_array.count = 16;
+    for (int i = 0; i < 16; ++i) {
+        rt.player_datums[i].identifier = (i < humans) ? (short)(i + 1) : 0;
+        rt.player_datums[i].machine_index = (i < humans) ? (short)i : (short)-1;
+        rt.player_datums[i].user_index = (i < humans) ? (short)0 : (short)-1;
+        rt.world.m_players[i].m_control_index = -1;
+        rt.world.m_players[i].m_player_index = -1;
+        rt.world.m_players[i].m_state = -1;
+        rt.world.m_players[i].m_last_time = -1;
+        rt.world.m_actors[i].m_unit_index = -1;
+    }
+    for (int i = 0; i < humans; ++i) {
+        rt.players_globals.machines[i] = make_machine_id(i);
+    }
+
+    rt.world.m_world_type = src->world_type;
+    rt.world.m_world_state = src->world_state;
+    rt.world.m_local_machine_index = local;
+    rt.world.m_machine_identifier = make_machine_id(local);
+    rt.world.m_machine_identifier_valid = true;
+    rt.world.m_time_running = src->time_running != 0;
+    rt.world.m_immediate_update = src->immediate_update != 0;
+    rt.world.next_update_number = src->next_update_number;
+    rt.world.m_last_distributed_update_number = src->last_distributed_update_number;
+    rt.world.m_out_of_sync = src->out_of_sync != 0;
+    rt.world.m_out_of_sync_determinism_failure = src->out_of_sync_determinism_failure != 0;
+    rt.world.m_maximum_updates = src->maximum_updates;
+    rt.world.m_handoff_state = src->handoff_state;
+    rt.world.m_handoff_time = src->handoff_time;
+    rt.world.update_queue_applied_number = src->update_queue_applied_number;
+    rt.world.update_queue_reset_value = src->update_queue_reset_value;
+    rt.world.last_update_number = src->last_update_number;
+    rt.world.update_queue_length = src->update_queue_length;
+    rt.world.update_queue_length_copy = src->update_queue_length_copy;
+    rt.world.simulation.initialized = true;
+    rt.world.bookkeeping.initialized = true;
+
+    for (int i = 0; i < k_max_humans; ++i) {
+        const RawPlayerState &rp = src->players[i];
+        c_simulation_player &p = rt.world.m_players[i];
+        if (rp.exists) {
+            p.m_control_index = i;
+            p.m_player_index = i;
+            p.m_state = rp.state;
+            p.m_identifier = make_player_id(i);
+            p.m_machine_identifier = make_machine_id(i);
+            p.m_world = &rt.world;
+            p.m_pending_deletion = rp.pending_deletion != 0;
+            p.m_active = rp.active != 0;
+            p.m_last_time = rp.last_time;
+            memcpy(&p.m_last_action, rp.last_action, sizeof(player_action));
+            p.m_last_action_flags = rp.last_action_flags;
+        }
+    }
+
+    int view_slot = 0;
+    for (int i = 0; i < k_max_humans; ++i) {
+        const RawViewState &rv = src->views[i];
+        rt.observer.m_channel_observers[i].channel.state = _network_channel_state_connected;
+        rt.observer.m_channel_observers[i].message_type_flags = 0;
+        if (rv.exists) {
+            c_simulation_view &v = rt.views[i];
+            v.m_view_type = rv.view_type;
+            v.m_distributed_view = nullptr;
+            v.m_world = &rt.world;
+            v.m_view_index = view_slot;
+            v.m_machine_index = rv.machine_index;
+            v.m_machine_identifier = make_machine_id(rv.machine_index);
+            v.m_observer = &rt.observer;
+            v.m_observer_channel_index = i;
+            v.m_death_reason = 0;
+            v.m_establishment_mode = (e_simulation_view_establishment_mode)rv.establishment_mode;
+            v.m_establishment_identifier = 1;
+            v.m_remote_establishment_mode = rv.establishment_mode;
+            v.m_remote_establishment_identifier = 1;
+            v.m_active = rv.active != 0;
+            v.m_acknowledged_player_mask = rt.players_globals.machine_valid_mask;
+            v.m_synchronous_action_number = rv.sync_action_number;
+            v.m_synchronous_update_number = rv.sync_update_number;
+            v.m_action_number = rv.action_number;
+            v.m_last_dispatch_valid = rv.last_dispatch_valid != 0;
+            v.m_last_dispatch_update_number = rv.last_dispatch_update;
+            v.m_last_dispatch_ms = rv.last_dispatch_ms;
+            rt.world.views[view_slot++] = &v;
+        }
+    }
+    rt.world.view_count = view_slot;
+}
+
+static void flush_runtime(const Runtime &rt, RawWorldState *dst) {
+    dst->world_type = (int)rt.world.m_world_type;
+    dst->world_state = (int)rt.world.m_world_state;
+    dst->next_update_number = (int)rt.world.next_update_number;
+    dst->last_distributed_update_number = (int)rt.world.m_last_distributed_update_number;
+    dst->maximum_updates = (int)rt.world.m_maximum_updates;
+    dst->handoff_state = (int)rt.world.m_handoff_state;
+    dst->handoff_time = (unsigned int)rt.world.m_handoff_time;
+    dst->update_queue_applied_number = rt.world.update_queue_applied_number;
+    dst->update_queue_reset_value = rt.world.update_queue_reset_value;
+    dst->last_update_number = rt.world.last_update_number;
+    dst->update_queue_length = rt.world.update_queue_length;
+    dst->update_queue_length_copy = rt.world.update_queue_length_copy;
+    dst->time_running = rt.world.m_time_running ? 1 : 0;
+    dst->immediate_update = rt.world.m_immediate_update ? 1 : 0;
+    dst->out_of_sync = rt.world.m_out_of_sync ? 1 : 0;
+    dst->out_of_sync_determinism_failure = rt.world.m_out_of_sync_determinism_failure ? 1 : 0;
+    dst->fatal_error = rt.sim_globals.fatal_error ? 1 : 0;
+
+    for (int i = 0; i < k_max_humans; ++i) {
+        const c_simulation_player &p = rt.world.m_players[i];
+        RawPlayerState &rp = dst->players[i];
+        rp.exists = p.exists() ? 1 : 0;
+        rp.active = p.m_active ? 1 : 0;
+        rp.pending_deletion = p.m_pending_deletion ? 1 : 0;
+        rp.state = (int)p.m_state;
+        rp.last_time = (int)p.m_last_time;
+        rp.last_action_flags = (unsigned int)p.m_last_action_flags;
+        memcpy(rp.last_action, &p.m_last_action, sizeof(player_action));
+    }
+    for (int i = 0; i < k_max_humans; ++i) {
+        RawViewState &rv = dst->views[i];
+        if (rv.exists) {
+            const c_simulation_view &v = rt.views[i];
+            rv.active = v.m_active ? 1 : 0;
+            rv.establishment_mode = (unsigned char)v.m_establishment_mode;
+            rv.sync_action_number = (int)v.m_synchronous_action_number;
+            rv.sync_update_number = (int)v.m_synchronous_update_number;
+            rv.action_number = (int)v.m_action_number;
+            rv.last_dispatch_valid = v.m_last_dispatch_valid ? 1 : 0;
+            rv.last_dispatch_update = (int)v.m_last_dispatch_update_number;
+            rv.last_dispatch_ms = (unsigned int)v.m_last_dispatch_ms;
+        }
+    }
+}
+
+static bool raw_tick_to_update(const RawAuthorityTick *tick, int human_count, simulation_update *out_update) {
+    if (!tick || !out_update) return false;
+    if (tick->update_number < 0 || tick->verify_game_time < 0) return false;
+    if (!simulation_encoding_version_valid(tick->flags)) return false;
+    const unsigned long allowed_mask = (human_count >= 1 && human_count <= k_max_humans)
+                                           ? ((1ul << human_count) - 1ul)
+                                           : 0ul;
+    if ((tick->player_valid_mask & ~allowed_mask) != 0) return false;
+    memset(out_update, 0, sizeof(*out_update));
+    out_update->update_number = tick->update_number;
+    out_update->flags = tick->flags;
+    out_update->player_valid_mask = tick->player_valid_mask;
+    out_update->action_test_flags = tick->action_test_flags;
+    out_update->verify_game_time = tick->verify_game_time;
+    out_update->verify_random = (long)tick->verify_random;
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (tick->player_valid_mask & (1u << i)) {
+            memcpy(&out_update->actions[i], tick->actions[i], sizeof(player_action));
+            if (!player_is_action_valid(&out_update->actions[i])) {
+                return false;
+            }
+        } else {
+            player_action_clear(&out_update->actions[i]);
+        }
+    }
+    return true;
+}
+
+extern "C" {
+
+void h3_nw_action_clear(unsigned char out[k_player_action_size]) {
+    if (!out) return;
+    player_action action;
+    player_action_clear(&action);
+    memcpy(out, &action, sizeof(player_action));
+}
+
+int h3_nw_action_valid(const unsigned char raw[k_player_action_size]) {
+    if (!raw) return 0;
+    player_action action;
+    memcpy(&action, raw, sizeof(player_action));
+    return player_is_action_valid(&action) ? 1 : 0;
+}
+
+void h3_nw_begin_match(RawWorldState *state, int local_peer, int human_count) {
+    if (!state) return;
+    if (human_count < 1 || human_count > k_max_humans) return;
+    if (local_peer < 0 || local_peer >= human_count) return;
+
+    const unsigned char keep_fast_sim = state->fast_sim;
+    memset(state, 0, sizeof(*state));
+    state->local_peer = local_peer;
+    state->human_count = human_count;
+    state->world_type = (local_peer == 0) ? _simulation_world_type_synchronous_authority
+                                          : _simulation_world_type_synchronous_client;
+    state->world_state = _simulation_world_state_active;
+    state->next_update_number = 0;
+    state->last_distributed_update_number = -1;
+    state->maximum_updates = 32;
+    state->game_time = 0;
+    state->handoff_state = 0;
+    state->handoff_time = (unsigned int)-1;
+    state->update_queue_applied_number = 0;
+    state->update_queue_reset_value = -1;
+    state->last_update_number = -1;
+    state->fast_sim = keep_fast_sim;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, 0);
+    rt.world.delete_all_players();
+    rt.world.reset_world();
+
+    for (int i = 0; i < human_count; ++i) {
+        const s_player_identifier pid = make_player_id(i);
+        const s_machine_identifier mid = make_machine_id(i);
+        const long player_type = (i == local_peer) ? 0 : 3;
+        simulation_world_init_player(&rt.world, i, i, player_type, &pid, &mid);
+        rt.world.m_players[i].set_active(true);
+    }
+
+    if (local_peer == 0) {
+        for (int p = 1; p < human_count; ++p) {
+            RawViewState &rv = state->views[p];
+            rv.exists = 1;
+            rv.active = 1;
+            rv.establishment_mode = (unsigned char)_simulation_view_establishment_mode_joined;
+            rv.view_type = 2; // synchronous client view
+            rv.machine_index = p;
+            rv.sync_action_number = -1;
+            rv.sync_update_number = -1;
+            rv.action_number = 0;
+            rv.last_dispatch_valid = 0;
+            rv.last_dispatch_update = -1;
+            rv.last_dispatch_ms = 0;
+        }
+    } else {
+        RawViewState &rv = state->views[0];
+        rv.exists = 1;
+        rv.active = 1;
+        rv.establishment_mode = (unsigned char)_simulation_view_establishment_mode_joined;
+        rv.view_type = 1; // synchronous authority view
+        rv.machine_index = 0;
+        rv.sync_action_number = -1;
+        rv.sync_update_number = -1;
+        rv.action_number = 0;
+        rv.last_dispatch_valid = 0;
+        rv.last_dispatch_update = -1;
+        rv.last_dispatch_ms = 0;
+    }
+
+    rt.world.time_start(0, true);
+    // Sync view structs into Runtime before flush only for newly created views.
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (state->views[i].exists) {
+            rt.views[i].m_active = state->views[i].active != 0;
+            rt.views[i].m_establishment_mode =
+                (e_simulation_view_establishment_mode)state->views[i].establishment_mode;
+            rt.views[i].m_synchronous_action_number = state->views[i].sync_action_number;
+            rt.views[i].m_synchronous_update_number = state->views[i].sync_update_number;
+            rt.views[i].m_action_number = state->views[i].action_number;
+            rt.views[i].m_last_dispatch_valid = false;
+            rt.views[i].m_last_dispatch_update_number = -1;
+            rt.views[i].m_last_dispatch_ms = 0;
+        }
+    }
+    flush_runtime(rt, state);
+}
+
+int h3_nw_process_local_input(RawWorldState *state, unsigned int now_ms,
+                              const unsigned char raw_action[k_player_action_size],
+                              unsigned int checksum, RawDispatchedAction *out_msg) {
+    if (!state || !raw_action) return 0;
+    if (state->world_state != _simulation_world_state_active) return 0;
+
+    player_action actions[4];
+    for (int i = 0; i < 4; ++i) player_action_clear(&actions[i]);
+    memcpy(&actions[0], raw_action, sizeof(player_action));
+    if (!player_is_action_valid(&actions[0])) return 0;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, now_ms, 0);
+    rt.world.process_input(1ul, actions, checksum);
+    flush_runtime(rt, state);
+
+    if (rt.has_dispatched_action && out_msg) {
+        out_msg->action_number = (int)rt.dispatched_action.action_number;
+        out_msg->update_number = (int)rt.dispatched_action.update_number;
+        out_msg->action_mask = (unsigned int)rt.dispatched_action.action_mask;
+        out_msg->checksum = (unsigned int)rt.dispatched_action.checksum;
+        memcpy(out_msg->action, &rt.dispatched_action.actions[0], sizeof(player_action));
+        return 1;
+    }
+    return 0;
+}
+
+int h3_nw_accept_remote_input(RawWorldState *state, int slot, int sequence, int ack,
+                              const unsigned char raw_action[k_player_action_size],
+                              unsigned int checksum) {
+    if (!state || !raw_action) return 0;
+    if (state->world_type != _simulation_world_type_synchronous_authority) return 0;
+    if (slot <= 0 || slot >= state->human_count || slot >= k_max_humans) return 0;
+    if (!state->views[slot].exists || !state->views[slot].active) return 0;
+    // Matches network_message_synchronous_decode_actions bounds checks.
+    if (sequence < 0 || ack < -1) return 0;
+
+    player_action actions[4];
+    for (int i = 0; i < 4; ++i) player_action_clear(&actions[i]);
+    memcpy(&actions[0], raw_action, sizeof(player_action));
+    if (!player_is_action_valid(&actions[0])) return 0;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, 0);
+    const bool ok = rt.views[slot].handle_synchronous_actions(sequence, ack, 1ul, actions, checksum);
+    if (ok) {
+        flush_runtime(rt, state);
+    }
+    return ok ? 1 : 0;
+}
+
+int h3_nw_accept_remote_ack(RawWorldState *state, int slot, int update_number) {
+    if (!state) return 0;
+    if (state->world_type != _simulation_world_type_synchronous_authority) return 0;
+    if (state->world_state != _simulation_world_state_active) return 0;
+    if (slot <= 0 || slot >= state->human_count || slot >= k_max_humans) return 0;
+    if (!state->views[slot].exists || !state->views[slot].active) return 0;
+    if (update_number < -1 || update_number >= state->next_update_number) return 0;
+    if (update_number < state->views[slot].sync_update_number) return 0;
+    state->views[slot].sync_update_number = update_number;
+    return 1;
+}
+
+int h3_nw_generate_tick_actions(RawWorldState *state, int has_local_action,
+                                const unsigned char local_action[k_player_action_size],
+                                unsigned int local_checksum, unsigned int random_seed,
+                                RawAuthorityTick *out_tick) {
+    if (!state || !out_tick) return 0;
+    if (state->world_type != _simulation_world_type_synchronous_authority) return 0;
+    if (state->world_state != _simulation_world_state_active) return 0;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, random_seed);
+
+    if (has_local_action && local_action) {
+        player_action actions[4];
+        for (int i = 0; i < 4; ++i) player_action_clear(&actions[i]);
+        memcpy(&actions[0], local_action, sizeof(player_action));
+        if (player_is_action_valid(&actions[0])) {
+            rt.world.process_input(1ul, actions, local_checksum);
+        }
+    }
+
+    simulation_update update;
+    s_simulation_update_metadata metadata;
+    memset(&update, 0, sizeof(update));
+    memset(&metadata, 0, sizeof(metadata));
+    metadata.flags |= 1;
+    update.update_number = rt.world.next_update_number;
+    update.flags = 1;
+    update.verify_game_time = rt.time_globals.time;
+    update.verify_random = (long)random_seed;
+
+    simulation_build_player_and_actor_update(&rt.world, &update);
+    c_simulation_world::distribute_update(&update, &metadata);
+
+    memset(out_tick, 0, sizeof(*out_tick));
+    out_tick->update_number = (int)update.update_number;
+    out_tick->flags = update.flags;
+    out_tick->dispatched_peer_mask = rt.dispatched_update_peer_mask;
+    out_tick->verify_game_time = (int)update.verify_game_time;
+    out_tick->verify_random = (unsigned int)update.verify_random;
+    out_tick->player_valid_mask = (unsigned int)(update.player_valid_mask & ((1ul << k_max_humans) - 1ul));
+    out_tick->action_test_flags = (unsigned int)update.action_test_flags;
+    for (int i = 0; i < k_max_humans; ++i) {
+        if (out_tick->player_valid_mask & (1u << i)) {
+            memcpy(out_tick->actions[i], &update.actions[i], sizeof(player_action));
+        } else {
+            player_action cleared;
+            player_action_clear(&cleared);
+            memcpy(out_tick->actions[i], &cleared, sizeof(player_action));
+        }
+    }
+
+    flush_runtime(rt, state);
+    state->game_time += 1;
+    return 1;
+}
+
+// Status codes: 0=ok, 1=not_client, 2=not_active, 3=malformed, 4=out_of_order, 5=queue_full
+int h3_nw_enqueue_authority_tick(RawWorldState *state, const RawAuthorityTick *tick, int max_queue_len) {
+    if (!state || !tick) return 3;
+    if (state->world_type != _simulation_world_type_synchronous_client) return 1;
+    if (state->world_state != _simulation_world_state_active && !state->immediate_update) return 2;
+
+    simulation_update update;
+    if (!raw_tick_to_update(tick, state->human_count, &update)) return 3;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, 0);
+
+    if (rt.world.update_queue_length > 0) {
+        memset(&rt.queue_head_storage, 0, sizeof(rt.queue_head_storage));
+        rt.queue_head_storage.ready = 0;
+        rt.queue_head_storage.update.update_number = rt.world.last_update_number;
+        rt.queue_head_storage.queue_next = nullptr;
+        rt.world.update_queue_head = &rt.queue_head_storage;
+        rt.world.update_queue_tail = &rt.queue_head_storage;
+    }
+    rt.heap_storage.allow_alloc = (rt.world.update_queue_length < max_queue_len);
+
+    s_simulation_update_metadata metadata;
+    memset(&metadata, 0, sizeof(metadata));
+    metadata.flags = FLAG(1);
+
+    const bool accepted = simulation_world_handle_synchronous_update(&rt.world, &update, &metadata);
+    const bool queue_failed = rt.sim_globals.fatal_error && !state->fatal_error;
+    flush_runtime(rt, state);
+
+    if (accepted) return 0;
+    if (queue_failed) return 5;
+    return 4;
+}
+
+// Status codes: 0=ok, 1=not_client, 2=not_active, 3=malformed, 6=no_queued_update
+int h3_nw_apply_queued_authority_tick(RawWorldState *state, const RawAuthorityTick *head_tick,
+                                      unsigned int local_random_seed, RawAppliedTick *out_applied) {
+    if (!state || !head_tick || !out_applied) return 3;
+    if (state->world_type != _simulation_world_type_synchronous_client) return 1;
+    if (state->world_state != _simulation_world_state_active) return 2;
+    if (state->update_queue_length <= 0) return 6;
+
+    simulation_update head_update;
+    if (!raw_tick_to_update(head_tick, state->human_count, &head_update)) return 3;
+
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, local_random_seed);
+
+    memset(&rt.queue_head_storage, 0, sizeof(rt.queue_head_storage));
+    rt.queue_head_storage.ready = 0;
+    rt.queue_head_storage.update = head_update;
+    rt.queue_head_storage.metadata.flags = FLAG(1);
+    rt.queue_head_storage.queue_next = nullptr;
+    rt.world.update_queue_head = &rt.queue_head_storage;
+    rt.world.update_queue_tail = (rt.world.update_queue_length == 1) ? &rt.queue_head_storage : nullptr;
+
+    simulation_update popped;
+    s_simulation_update_metadata popped_meta;
+    memset(&popped, 0, sizeof(popped));
+    memset(&popped_meta, 0, sizeof(popped_meta));
+    rt.world.dequeue_client_update(&popped, &popped_meta);
+
+    if (!rt.world.is_out_of_sync()) {
+        verify_update_determinism(&popped);
+    }
+    c_simulation_world::distribute_update(&popped, &popped_meta);
+
+    memset(out_applied, 0, sizeof(*out_applied));
+    out_applied->update_number = (int)popped.update_number;
+    out_applied->action_test_flags = (unsigned int)popped.action_test_flags;
+    out_applied->ack_update_number = (int)(rt.world.next_update_number - 1);
+    out_applied->determinism_failure = rt.world.m_out_of_sync_determinism_failure ? 1 : 0;
+
+    unsigned int valid_mask = 0;
+    for (int i = 0; i < state->human_count && i < k_max_humans; ++i) {
+        if ((popped.player_valid_mask & (1ul << i)) && player_is_action_valid(&popped.actions[i])) {
+            valid_mask |= (1u << i);
+            memcpy(out_applied->actions[i], &popped.actions[i], sizeof(player_action));
+        } else {
+            player_action cleared;
+            player_action_clear(&cleared);
+            memcpy(out_applied->actions[i], &cleared, sizeof(player_action));
+        }
+    }
+    out_applied->player_valid_mask = valid_mask;
+
+    flush_runtime(rt, state);
+    state->game_time += 1;
+    return 0;
+}
+
+int h3_nw_available_updates(const RawWorldState *state, int *out_max_unacked) {
+    if (!state) return 0;
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, 0, 0);
+    if (out_max_unacked) {
+        *out_max_unacked = (int)simulation_world_get_max_unacknowledged_updates(&rt.world);
+    }
+    return (int)simulation_world_get_available_updates(&rt.world, nullptr, nullptr);
+}
+
+int h3_nw_update_lag_window(RawWorldState *state, unsigned int now_ms) {
+    if (!state) return 0;
+    Runtime rt;
+    RuntimeScope scope(&rt);
+    hydrate_runtime(rt, state, now_ms, 0);
+    const long max_updates = update_synchronous_lag_state(&rt.world);
+    flush_runtime(rt, state);
+    return (int)max_updates;
+}
+
+} // extern "C"
+
+#undef H3_NW_THREAD_LOCAL
+#undef NONE
+#undef FLAG
+#undef TEST_BIT
+#undef memcpy
+#undef memset
+#undef memcmp
+#undef csmemset
+#undef __assume
+#undef offsetof
+#undef game_time_globals
+#undef player_data
+#undef g_simulation_globals
+#undef g_network_configuration
+#undef network_shared_memory_globals
+
+} // namespace network_world_bridge

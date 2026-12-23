@@ -1,0 +1,465 @@
+// Direct source port of Halo 3 player_action (0x74 bytes) clear, validation,
+// c_bitstream serialization, encoding, decoding, and prediction comparison:
+//   source/simulation/player_action.h (struct player_action, layout static_asserts)
+//   source/game/player_interaction.h (s_player_interaction, s_player_action_context)
+//   source/units/unit_control.h (s_unit_weapon_set, s_aim_assist_targeting_result)
+//   source/memory/bitstream.h & source/memory/bitstream.cpp (c_bitstream, unit vector & real quantization)
+//   source/networking/network_game_definitions.cpp (c_bitstream::read_bit_internal)
+//   source/math/real_math.h & source/math/real_math.cpp (valid_real, normalize3d, quantize_real, dequantize_real)
+//   source/game/aim_assist.h & source/game/aim_assist.cpp (aim_assist_targeting_clear, aim_assist_targeting_encode)
+//   source/game/players.cpp (player_action_clear, players_test_targeting_bounds, player_is_action_valid)
+//   source/simulation/simulation_encoding.cpp (aim_assist_targeting_decode, player_action_encode,
+//                                              player_action_decode, player_action_compare)
+
+namespace network_action {
+union real_vector3d;
+}
+static float normalize3d(network_action::real_vector3d *vector);
+
+namespace network_action {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("offsetof")
+#pragma push_macro("memset")
+#pragma push_macro("memcpy")
+#pragma push_macro("XMemCpy")
+#pragma push_macro("fabsf")
+#pragma push_macro("sqrtf")
+#pragma push_macro("DATUM_INDEX_TO_ABSOLUTE_INDEX")
+#undef NULL
+#undef NONE
+#undef offsetof
+#undef memset
+#undef memcpy
+#undef XMemCpy
+#undef fabsf
+#undef sqrtf
+#undef DATUM_INDEX_TO_ABSOLUTE_INDEX
+
+#define NULL nullptr
+#define offsetof __builtin_offsetof
+#define fabsf __builtin_fabsf
+#define sqrtf __builtin_sqrtf
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(index) ((index) & 0xffff)
+
+static_assert(sizeof(long) == 4, "player_action ABI requires 32-bit long");
+static_assert(sizeof(unsigned long) == 4, "player_action ABI requires 32-bit unsigned long");
+
+static constexpr long NONE = -1;
+
+static inline void *memset(void *dst, int val, __SIZE_TYPE__ n) {
+    return __builtin_memset(dst, val, n);
+}
+static inline void *memcpy(void *dst, const void *src, __SIZE_TYPE__ n) {
+    return __builtin_memcpy(dst, src, n);
+}
+static inline void *XMemCpy(void *dst, const void *src, __SIZE_TYPE__ n) {
+    return __builtin_memcpy(dst, src, n);
+}
+
+static inline unsigned __int64 double_to_bits(double v) {
+    unsigned __int64 bits = 0;
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+static inline double bits_to_double(unsigned __int64 bits) {
+    double v = 0.0;
+    __builtin_memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+// Freestanding IEEE-754 double log/exp for c_bitstream logarithmic magnitude quantization
+// (aim_assist lead_vector in [0.01f, 15.0f]). Guarded against non-finite / non-positive inputs.
+static double log(double x) {
+    unsigned __int64 bits = double_to_bits(x);
+    unsigned __int64 exp_field = (bits >> 52) & 0x7ffULL;
+    if ((bits >> 63) != 0 || exp_field == 0x7ffULL || (exp_field == 0 && (bits & 0xfffffffffffffULL) == 0)) {
+        return 0.0;
+    }
+    int e = 0;
+    if (exp_field == 0) {
+        x *= 4503599627370496.0; // 2^52
+        bits = double_to_bits(x);
+        exp_field = (bits >> 52) & 0x7ffULL;
+        e -= 52;
+    }
+    e += (int)exp_field - 1023;
+    double m = bits_to_double((bits & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL);
+    constexpr double k_sqrt2 = 1.41421356237309504880;
+    constexpr double k_ln2 = 0.693147180559945309417232121458176568;
+    if (m > k_sqrt2) {
+        m *= 0.5;
+        e += 1;
+    }
+    double u = (m - 1.0) / (m + 1.0);
+    double u2 = u * u;
+    double term = u;
+    double sum = u;
+    for (int k = 3; k <= 21; k += 2) {
+        term *= u2;
+        sum += term / (double)k;
+    }
+    return 2.0 * sum + (double)e * k_ln2;
+}
+
+static double exp(double x) {
+    unsigned __int64 bits = double_to_bits(x);
+    if (((bits >> 52) & 0x7ffULL) == 0x7ffULL) {
+        return 0.0;
+    }
+    if (x > 709.0) x = 709.0;
+    if (x < -709.0) x = -709.0;
+    constexpr double k_inv_ln2 = 1.442695040888963407359924681001892137;
+    constexpr double k_ln2 = 0.693147180559945309417232121458176568;
+    double kf = x * k_inv_ln2;
+    int k = (int)(kf >= 0.0 ? (kf + 0.5) : (kf - 0.5));
+    double r = x - (double)k * k_ln2;
+    double term = 1.0;
+    double sum = 1.0;
+    for (int n = 1; n <= 16; ++n) {
+        term *= r / (double)n;
+        sum += term;
+    }
+    unsigned __int64 scale_bits = (unsigned __int64)(k + 1023) << 52;
+    return sum * bits_to_double(scale_bits);
+}
+
+static __forceinline float real_constant_pool_zero() { return 0.0f; }
+static __forceinline float real_constant_pool_one() { return 1.0f; }
+static constexpr float k_real_hundredth_storage = 0.01f;
+
+// In freestanding codec mode (no engine TLS player_data array), preserve the exact
+// 4-bit absolute player slot index (0..15) across encode/decode round-trips.
+static __forceinline long player_index_from_absolute_player_index(long absolute_index) {
+    return absolute_index & 0xf;
+}
+
+// @source source/math/real_math.h|const float k_real_epsilon =|;
+// @source source/math/real_math.h|const float k_real_zero =|;
+// @source source/math/real_math.h|const float k_real_one =|;
+// @source source/math/real_math_types.h|union long_point3d|}
+;
+// @source source/math/real_math_types.h|union real_point2d|}
+;
+// @source source/math/real_math_types.h|union real_vector2d|}
+;
+// @source source/math/real_math_types.h|union real_vector3d|}
+;
+// @source source/math/real_math_types.h|union real_euler_angles2d|}
+;
+
+static constexpr real_vector3d k_zero_vector3d{{0.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_up_vector3d{{0.0f, 0.0f, 1.0f}};
+static const real_vector3d *const global_zero_vector3d = &k_zero_vector3d;
+static const real_vector3d *const global_up3d = &k_up_vector3d;
+
+// @source source/math/real_math.h|static __forceinline bool valid_real(float x)|}
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+// @source source/math/real_math.cpp|long quantize_real(float value, float min_value, float max_value, long size_in_bits, bool exact_midpoint,|}
+// @source source/math/real_math.cpp|float dequantize_real(long quantized, float min_value, float max_value, long size_in_bits, bool exact_midpoint)|}
+
+// @source source/game/player_types.h|struct s_player_input_pair|}
+;
+// @source source/units/unit_control.h|struct s_unit_weapon_set|}
+;
+// @source source/units/unit_control.h|struct s_aim_assist_targeting_result|}
+;
+// @source source/units/unit_control.h|static_assert(sizeof(s_unit_weapon_set) == 4|;
+// @source source/units/unit_control.h|static_assert(sizeof(s_aim_assist_targeting_result) == 0x24|;
+// @source source/game/player_interaction.h|struct s_player_interaction|}
+;
+// @source source/game/player_interaction.h|struct s_player_action_context|}
+;
+// @source source/game/player_interaction.h|static_assert(sizeof(s_player_interaction) == 8|;
+// @source source/game/player_interaction.h|static_assert(offsetof(s_player_interaction, object_index) == 4|;
+// @source source/game/player_interaction.h|static_assert(sizeof(s_player_action_context) == 12|;
+// @source source/game/player_interaction.h|static_assert(offsetof(s_player_action_context, melee_target_unit) == 8|;
+// @source source/simulation/player_action.h|struct player_action|}
+;
+// @source source/simulation/player_action.h|static_assert(sizeof(player_action) == 0x74|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, action_flags) == 0x34|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, zoom) == 0x3c|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, action_context) == 0x40|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, aim_assist) == 0x4c|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, velocity_exceeds_motion_tracker_threshold) == 0x70|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, target) == 0x14|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, move_vector) == 0x14|;
+// @source source/simulation/player_action.h|static_assert(offsetof(player_action, extra_input) == 0x20|;
+
+// @source source/memory/bitstream.h|static __forceinline unsigned long bitstream_strnlen(|}
+// @source source/memory/bitstream.h|extern "C" long bitstream_encode_unit_vector(|;
+// @source source/memory/bitstream.h|void bitstream_decode_unit_vector(|;
+// @source source/memory/bitstream.h|static inline unsigned __int64 bitstream_load_word(|}
+// @source source/memory/bitstream.h|static inline void bitstream_store_word(|}
+// @source source/memory/bitstream.h|static inline unsigned __int64 bitstream_shift_left(|}
+// @source source/memory/bitstream.h|static inline unsigned __int64 bitstream_shift_right(|}
+// @source source/memory/bitstream.h|struct s_bitstream_position|}
+;
+// @source source/memory/bitstream.h|class c_bitstream|}
+;
+// @source source/memory/bitstream.h|static __forceinline void bitstream_construct(|}
+// @source source/memory/bitstream.h|extern "C" unsigned __int64 bitstream_read_window_bits(|;
+// Layout assertions from source/memory/bitstream.h:308-310 (`||` cannot appear inside `// @source` `|` delimiters).
+static_assert(sizeof(void *) != 4 || ((sizeof(s_bitstream_position) == 24)), "bitstream_position_size_must_be_24");
+static_assert(sizeof(void *) != 4 || ((sizeof(c_bitstream) == 160)), "bitstream_size_must_be_160");
+static_assert(sizeof(void *) != 4 || offsetof(c_bitstream, m_current) == 0x18, "bitstream_current_offset");
+
+// @source source/memory/bitstream.cpp|static __forceinline bool bitstream_state_is_reading(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::begin_writing(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::finish_writing(|}
+// @source source/memory/bitstream.cpp|__forceinline void c_bitstream::write_logarithmic_quantized_real(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::write_vector(|}
+// @source source/memory/bitstream.cpp|__forceinline float c_bitstream::read_logarithmic_quantized_real(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::read_vector(|}
+// @source source/memory/bitstream.cpp|bool c_bitstream::compare_quantized_reals(|}
+// @source source/memory/bitstream.cpp|bool c_bitstream::compare_vectors(|}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmultichar"
+// @source source/memory/bitstream.cpp|void c_bitstream::reset(|}
+#pragma clang diagnostic pop
+
+// @source source/memory/bitstream.cpp|void c_bitstream::write_bits_internal(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::read_bits_internal(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::write_bit_internal(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::write_value_internal(unsigned long value, long size_in_bits)|}
+// @source source/memory/bitstream.cpp|void c_bitstream::write_value_internal(unsigned __int64 value, long size_in_bits)|}
+// @source source/memory/bitstream.cpp|unsigned long c_bitstream::read_value_internal(|}
+// @source source/memory/bitstream.cpp|bool c_bitstream::compare_logarithmic_quantized_reals(|}
+// @source source/memory/bitstream.cpp|extern "C" unsigned __int64 bitstream_read_window_bits(|}
+// @source source/memory/bitstream.cpp|long bitstream_encode_unit_vector(|}
+// @source source/memory/bitstream.cpp|static __forceinline void bitstream_copy_vector3d(|}
+// @source source/memory/bitstream.cpp|void bitstream_decode_unit_vector(|}
+// @source source/memory/bitstream.cpp|bool c_bitstream::compare_unit_vectors(|}
+// @source source/networking/network_game_definitions.cpp|bool c_bitstream::read_bit_internal()|}
+
+// @source source/game/aim_assist.h|__forceinline void aim_assist_targeting_clear(|}
+// @source source/game/aim_assist.cpp|void aim_assist_targeting_encode(|}
+
+// @source source/game/players.cpp|static __forceinline void clear_interaction(|}
+// @source source/game/players.cpp|static __forceinline void clear_action_context(|}
+// @source source/game/players.cpp|void player_action_clear(player_action *action)|}
+// @source source/game/players.cpp|bool players_test_targeting_bounds(|}
+// @source source/game/players.cpp|static __forceinline bool players_point2d_valid(|}
+// @source source/game/players.cpp|static __forceinline bool players_interaction_valid(|}
+// @source source/game/players.cpp|static __forceinline bool players_action_context_valid(|}
+// @source source/game/players.cpp|bool player_is_action_valid(player_action *action)|}
+
+// @source source/simulation/simulation_encoding.cpp|static const float k_simulation_encoding_lead_vector_minimum_magnitude =|;
+// @source source/simulation/simulation_encoding.cpp|static const float k_simulation_encoding_lead_vector_maximum_magnitude =|;
+// @source source/simulation/simulation_encoding.cpp|bool aim_assist_targeting_decode(|}
+// @source source/simulation/simulation_encoding.cpp|void player_action_encode(|}
+// @source source/simulation/simulation_encoding.cpp|bool player_action_decode(|}
+// @source source/simulation/simulation_encoding.cpp|bool player_action_compare(|}
+
+static constexpr int k_player_action_size = 0x74;
+static constexpr int k_max_wire_bytes = 36;
+static constexpr int k_stage_bytes = 64;
+
+// Enforce both Halo 3's player_is_action_valid and strict wire bit-width bounds so
+// quantize_real / write_value_internal can never trap or corrupt preceding bits.
+static bool wire_action_valid(const player_action *a) {
+    player_action copy = *a;
+    if (!player_is_action_valid(&copy)) return false;
+    if (copy.facing.yaw < 0.0f || copy.facing.yaw > 6.2831855f) return false;
+    if (copy.facing.pitch < -3.1415927f || copy.facing.pitch > 3.1415927f) return false;
+    if (copy.secondary < 0.0f || copy.secondary > 1.0f) return false;
+    if (copy.byte > 1) return false;
+    if (copy.map_editor_rotation_valid) {
+        if (!players_point2d_valid(&copy.extra)) return false;
+        if (copy.extra.x < -1.0f || copy.extra.x > 1.0f) return false;
+        if (copy.extra.y < -1.0f || copy.extra.y > 1.0f) return false;
+    }
+    if (copy.extra_short >= 4) return false;
+    if (copy.weapons.set_identifier < -1 || copy.weapons.set_identifier > 30) return false;
+    if (copy.zoom < -1 || copy.zoom > 2) return false;
+    if (copy.action_context.interaction.type != 0) {
+        unsigned short t = copy.action_context.interaction.type;
+        if (t == 4 || t == 5 || t == 8) {
+            if (copy.action_context.interaction.seat_index < 0 ||
+                copy.action_context.interaction.seat_index >= 64) {
+                return false;
+            }
+        } else if (t == 1 || t == 9) {
+            if (copy.action_context.interaction.weapon_flags >= 16) return false;
+        }
+    }
+    if (copy.aim_assist.flags >= 8) return false;
+    if ((copy.aim_assist.flags & 2) || copy.aim_assist.target_object_index != NONE) {
+        if (copy.aim_assist.flags & 4) {
+            const real_vector3d &lv = copy.aim_assist.lead_vector;
+            if (!valid_real(lv.i) || !valid_real(lv.j) || !valid_real(lv.k) ||
+                !valid_real(lv.i * lv.i + lv.j * lv.j + lv.k * lv.k)) {
+                return false;
+            }
+        }
+        if (copy.aim_assist.target_object_index != NONE) {
+            if (copy.aim_assist.model_target != NONE &&
+                (copy.aim_assist.model_target < 0 || copy.aim_assist.model_target >= 32)) {
+                return false;
+            }
+        }
+    }
+    if (copy.aim_assist.target_player_index != NONE) {
+        long abs_idx = DATUM_INDEX_TO_ABSOLUTE_INDEX(copy.aim_assist.target_player_index);
+        if (abs_idx < 0 || abs_idx >= 16) return false;
+    }
+    unsigned char vel_byte = 0;
+    memcpy(&vel_byte, &copy.velocity_exceeds_motion_tracker_threshold, 1);
+    if (vel_byte > 1) return false;
+    return true;
+}
+
+extern "C" void h3_player_action_clear(unsigned char *out_action_116) {
+    if (!out_action_116) return;
+    player_action action;
+    player_action_clear(&action);
+    memcpy(out_action_116, &action, k_player_action_size);
+}
+
+extern "C" int h3_player_action_is_source_valid(const unsigned char *action_116) {
+    if (!action_116) return 0;
+    player_action action;
+    memcpy(&action, action_116, k_player_action_size);
+    return player_is_action_valid(&action) ? 1 : 0;
+}
+
+extern "C" int h3_player_action_is_valid(const unsigned char *action_116) {
+    if (!action_116) return 0;
+    player_action action;
+    memcpy(&action, action_116, k_player_action_size);
+    return wire_action_valid(&action) ? 1 : 0;
+}
+
+// Returns encoded byte count (15..=36) on success, or negative error:
+//   -1 invalid pointers / cap, -2 invalid action, -3 out_cap too small, -4 bitstream error.
+extern "C" int h3_player_action_encode(const unsigned char *action_116,
+                                       unsigned char *out_buf,
+                                       int out_cap,
+                                       int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (!action_116 || !out_buf || out_cap < 0) return -1;
+    player_action action;
+    memcpy(&action, action_116, k_player_action_size);
+    if (!wire_action_valid(&action)) return -2;
+
+    alignas(8) unsigned char stage[k_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_stage_bytes);
+    stream.begin_writing(1);
+    player_action_encode(&stream, &action);
+    long bits_used = stream.get_space_used_in_bits();
+    stream.finish_writing(nullptr);
+    if (stream.error_occurred() || bits_used <= 0 || bits_used > k_max_wire_bytes * 8) {
+        return -4;
+    }
+    int bytes_used = (int)((bits_used + 7) / 8);
+    if (bytes_used > out_cap) return -3;
+    memcpy(out_buf, stage, (unsigned long)bytes_used);
+    if (out_bits) *out_bits = (int)bits_used;
+    return bytes_used;
+}
+
+// Returns consumed byte count (15..=36) on success, or negative error:
+//   -1 invalid pointers / empty input, -2 invalid decoded action,
+//   -3 truncated input, -4 bitstream error (including 'debg' magic header).
+extern "C" int h3_player_action_decode(const unsigned char *in_buf,
+                                       int in_len,
+                                       unsigned char *out_action_116,
+                                       int *out_bits) {
+    if (out_bits) *out_bits = 0;
+    if (out_action_116) {
+        player_action cleared;
+        player_action_clear(&cleared);
+        memcpy(out_action_116, &cleared, k_player_action_size);
+    }
+    if (!in_buf || !out_action_116 || in_len <= 0) return -1;
+
+    // Stage into an 8-byte aligned zeroed 64-byte buffer so c_bitstream always has
+    // full 64-bit word loads available (max action is 284 bits = 36 bytes <= 64 bytes),
+    // preventing uninitialized `size` in bitstream.cpp and bounding reads to <= 48 bytes.
+    alignas(8) unsigned char stage[k_stage_bytes];
+    memset(stage, 0, sizeof(stage));
+    int copy_len = in_len < 48 ? in_len : 48;
+    memcpy(stage, in_buf, (unsigned long)copy_len);
+
+    c_bitstream stream;
+    bitstream_construct(&stream, stage, k_stage_bytes);
+    stream.begin_reading();
+
+    player_action decoded;
+    bool ok = player_action_decode(&stream, &decoded);
+    long bits_used = stream.m_current.current_memory_bit_position;
+    stream.finish_reading();
+
+    if (stream.m_error_occurred) return -4;
+    long avail_bits = in_len >= k_stage_bytes ? (k_stage_bytes * 8) : ((long)in_len * 8);
+    if (bits_used <= 0 || bits_used > avail_bits) return -3;
+    if (!ok || !wire_action_valid(&decoded)) return -2;
+
+    memcpy(out_action_116, &decoded, k_player_action_size);
+    if (out_bits) *out_bits = (int)bits_used;
+    return (int)((bits_used + 7) / 8);
+}
+
+extern "C" int h3_player_action_compare(const unsigned char *action1_116,
+                                        unsigned char *action2_116) {
+    if (!action1_116 || !action2_116) return 0;
+    player_action a1, a2;
+    memcpy(&a1, action1_116, k_player_action_size);
+    memcpy(&a2, action2_116, k_player_action_size);
+    if (!wire_action_valid(&a1) || !wire_action_valid(&a2)) return 0;
+    bool eq = player_action_compare(&a1, &a2);
+    memcpy(action2_116, &a2, k_player_action_size);
+    return eq ? 1 : 0;
+}
+
+struct Scratch {
+    alignas(8) unsigned char action_a[k_player_action_size];
+    alignas(8) unsigned char action_b[k_player_action_size];
+    alignas(8) unsigned char wire[k_stage_bytes];
+    int bits;
+};
+static Scratch g_scratch;
+
+extern "C" unsigned char *h3_player_action_scratch_ptr() {
+    return reinterpret_cast<unsigned char *>(&g_scratch);
+}
+extern "C" void h3_player_action_clear_scratch() {
+    h3_player_action_clear(g_scratch.action_a);
+}
+extern "C" int h3_player_action_valid_scratch() {
+    return h3_player_action_is_valid(g_scratch.action_a);
+}
+extern "C" int h3_player_action_source_valid_scratch() {
+    return h3_player_action_is_source_valid(g_scratch.action_a);
+}
+extern "C" int h3_player_action_encode_scratch(int cap) {
+    int c = cap > k_stage_bytes ? k_stage_bytes : cap;
+    return h3_player_action_encode(g_scratch.action_a, g_scratch.wire, c, &g_scratch.bits);
+}
+extern "C" int h3_player_action_decode_scratch(int len) {
+    int n = len > k_stage_bytes ? k_stage_bytes : len;
+    return h3_player_action_decode(g_scratch.wire, n, g_scratch.action_b, &g_scratch.bits);
+}
+extern "C" int h3_player_action_compare_scratch() {
+    return h3_player_action_compare(g_scratch.action_a, g_scratch.action_b);
+}
+
+#pragma pop_macro("DATUM_INDEX_TO_ABSOLUTE_INDEX")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("XMemCpy")
+#pragma pop_macro("memcpy")
+#pragma pop_macro("memset")
+#pragma pop_macro("offsetof")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+} // namespace network_action
+
+static float normalize3d(network_action::real_vector3d *vector) {
+    return network_action::normalize3d(vector);
+}

@@ -1,0 +1,191 @@
+// Listener-local unit and CHUD sound hooks. Handles are per-user offsets into
+// the selected skin's sound block. WebAudio owns playback and the sample clock.
+#pragma push_macro("NONE")
+#undef NONE
+#define NONE (-1)
+namespace listener_audio {
+struct unit_datum {
+    struct { int current_weapon_index, player_index, zoom_level; float zoom_transition_timer; } unit;
+    struct { int definition_index; } object;
+};
+struct weapon_definition { int zoom_in_sound, zoom_out_sound, zoom_level_count; };
+struct s_player_information_definition { int zoom_level_count; };
+struct s_player_representation {
+    struct { int index; } binoculars_zoom_in_sound, binoculars_zoom_out_sound;
+};
+struct s_game_globals {
+    struct {
+        s_player_representation row;
+        int count() const { return 1; }
+        s_player_representation &operator[](int) { return row; }
+    } player_representations;
+    struct { s_player_information_definition *address; } player_information;
+};
+// The tag id and representation id are local indices. 1/2 route to the two
+// weapon tag references and 3/4 to the current representation's binoculars.
+struct Zoom {
+    weapon_definition weapon;
+    unit_datum active;
+    int requested, cue;
+    float scale;
+    s_player_information_definition info{1};
+    s_game_globals globals{{{{3},{4}}},{&info}};
+    s_game_globals *global_game_globals = &globals;
+    unit_datum *unit_get(long) { return &active; }
+    long unit_inventory_try_get_weapon(long, int i) { return i; }
+    bool weapon_is_zoomable(long) { return weapon.zoom_level_count != 0; }
+    long units_weapon_update_representation_index(long player) { return player; }
+    void *tag_get(long, long) { return &weapon; }
+    short units_weapon_update_get_zoom_level(long, unit_datum *) { return (short)requested; }
+    struct impulse {
+        Zoom *listener;
+        int index;
+        float value;
+        void submit_unattached_object_sound(long, long) {
+            listener->cue = index;
+            listener->scale = value;
+        }
+    };
+#define c_game_sound_impulse_parameters impulse
+#define parameters(id, value) parameters{this, (int)(id), value}
+// The reference helper is static at file scope. Bind the imported body to
+// this call's object table instead of process-wide mutable globals.
+#pragma push_macro("__forceinline")
+#undef __forceinline
+#define __forceinline inline
+#define static
+// @source source/units/units.cpp|static __forceinline void units_weapon_update_zoom_sound(long unit_index, unit_datum *unit)|}
+#undef static
+#pragma pop_macro("__forceinline")
+#undef parameters
+#undef c_game_sound_impulse_parameters
+    void step(long unit_index, unit_datum *unit) {
+// @source source/units/units.cpp|short zoom_level = units_weapon_update_get_zoom_level(unit_index, unit);|block
+    }
+};
+extern "C" int h3_listener_zoom(int previous, int desired, int levels, float *scale) {
+    Zoom z{};
+    z.weapon = {1, 2, levels};
+    z.active.unit.zoom_level = previous;
+    z.requested = desired;
+    z.step(0, &z.active);
+    *scale = z.scale;
+    return z.cue;
+}
+
+struct Shield {
+    int unit_index, player_index, user_index, state_flags;
+    float shield_vitality;
+    bool enabled;
+    struct Persistent { float m_last_shield_vitality; } x_persistent_user_data[1];
+    bool inl_cinematic_in_progress() { return false; }
+    bool game_engine_player_has_shield(long) const { return enabled; }
+    bool chud_game_skull_is_active(int) { return false; }
+    unsigned long get_sound_flags() {
+#define c_chud_manager Shield
+// @source source/interface/chud/chud.cpp|float low_shield_threshold = 0.25f;|long weapon_index = unit_inventory_get_weapon_or_none(
+        } // Remaining bits belong to weapon locking.
+        return flags;
+#undef c_chud_manager
+    }
+};
+struct chud_sound_reference {
+    unsigned long mask;
+    struct { unsigned long group_tag; long index; } sound;
+    float gain;
+};
+struct s_tag_block { int count; chud_sound_reference *address; };
+static chud_sound_reference *chud_sound_block_get_element(s_tag_block *b, int i) {return b->address+i;}
+static long start_loop(long id, long, float) { return id; }
+static long start_impulse(long id, float) { return id; }
+static void sound_stop_impulse(long) {}
+static void chud_unattached_looping_sound_stop(long) {}
+#define unattached_looping_sound_start listener_audio::start_loop
+#define unspatialized_impulse_sound_new listener_audio::start_impulse
+// @source source/interface/chud/chud.cpp|void chud_play_sound(long unused, long mask, s_tag_block *block, long *sounds, unsigned short *flags)|}
+#undef unattached_looping_sound_start
+#undef unspatialized_impulse_sound_new
+
+extern "C" int h3_listener_shields(float previous, float current, int active, int enabled, int damage_flags,
+                                     long *handles, unsigned short *latched) {
+    Shield shield{active ? 0 : -1, 0, 0, damage_flags, current, enabled!=0, {{previous}}};
+    // Spartan globals.chud_globals_definition skin[0].hud sounds, in tag
+    // order. The compiled masks correspond to get_sound_flags, *not* the
+    // unprocessed editing-tool bit numbers. The remaining rows are lock-ons.
+    chud_sound_reference rows[4] = {
+        {2, {'snd!',2}, 0}, {1, {'lsnd',1}, 0}, {4, {'lsnd',4}, 0}, {8, {'lsnd',8}, 0}
+    };
+    s_tag_block block{4,rows};
+    bool was_hit = handles[0] != NONE;
+    chud_play_sound(0, shield.get_sound_flags(), &block, handles, latched);
+    int result = 0;
+    for (int i=was_hit ? 1 : 0; i<4; ++i)
+        if (handles[i] != NONE) result |= handles[i];
+    return result;
+}
+static_assert(sizeof(long)==4);
+}
+#pragma pop_macro("NONE")
+
+// Source functions for weapon sound attachments. The host stores elapsed
+// charge ticks and the current firing tick. Rebuild the remaining timer and
+// give weapon_compute_function_value the same inputs as the native object.
+#pragma push_macro("PIN")
+#undef PIN
+#define PIN(a,b,c) ((a)<(b)?(b):((a)>(c)?(c):(a)))
+namespace attachment_audio {
+enum Function {
+    _string_id_primary_firing = 1, _string_id_overheated, _string_id_primary_charged,
+    _string_id_secondary_firing, _string_id_secondary_charged
+};
+struct s_weapon_trigger { int state, timer; };
+struct s_weapon_trigger_definition { float charging_time; };
+struct weapon_datum {
+    int definition_index, game_time_last_fired;
+    float heat;
+    struct { bool overheat; bool test(int) const {return overheat;} } weapon_flags;
+    struct { float rate_fraction; } barrels[2];
+    s_weapon_trigger triggers[2];
+};
+struct weapon_definition {
+    int trigger_count, barrel_count;
+    float heat_recovery_threshold;
+    s_weapon_trigger_definition triggers[2];
+};
+struct AudioWeapon {
+    weapon_datum instance;
+    weapon_definition tag;
+    struct Clock { int time; float tick_length; } clock;
+    Clock *game_time_globals = &clock;
+    weapon_datum *weapon_get(long) { return &instance; }
+    weapon_definition *weapon_definition_get(long) { return &tag; }
+    static constexpr float weapons_timer_real_zero = 0, weapons_timer_real_one = 1;
+// @source source/items/weapons.cpp|float weapon_trigger_get_charged_fraction(long object_index, short timer_index)|}
+// @source source/items/weapons.cpp|bool weapon_compute_function_value(long object_index, long function_name, long argument, float *value, bool *active,|case _string_id_ready:
+// @source source/items/weapons.cpp|case _string_id_overheated:|case _string_id_illumination:
+// @source source/items/weapons.cpp|case _string_id_primary_firing:|case _string_id_power:
+        default: result = false; break;
+        }
+        if (result) {
+// @source source/items/weapons.cpp|function_value = PIN(function_value, 0.0f, 1.0f);|return result;
+        return result;
+    }
+};
+extern "C" float h3_weapon_audio_scale(int which, int since_shot, float heat, int overheated, float recovery,
+                                      int charge, int duration, float seconds, float tick_length) {
+    AudioWeapon data{};
+    data.tag = {1,1,recovery,{{seconds},{0}}};
+    data.clock = {since_shot,tick_length};
+    data.instance.heat = heat;
+    data.instance.weapon_flags.overheat = overheated != 0;
+    // Both limits in sentinel_gun.weapon are 30 Hz (no wind-up or spin-down).
+    data.instance.barrels[0].rate_fraction = 1;
+    if (charge > 0 && duration > 0)
+        data.instance.triggers[0] = {charge >= duration ? 2 : 1,duration-charge};
+    float value = 0;
+    bool active = false, deterministic = true;
+    data.weapon_compute_function_value(0,which,0,&value,&active,&deterministic);
+    return active ? value : 0;
+}
+}
+#pragma pop_macro("PIN")

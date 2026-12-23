@@ -1,0 +1,504 @@
+// Compiled directly from the supplied Halo 3 source (units/vehicle_type_vtol.cpp,
+// units/vehicle_type_component.cpp, units/vehicle_utilities.cpp, units/units.cpp,
+// physics/havok_vehicle_physics.cpp). Only the object/tag stores, mapping curves,
+// and Havok rigid-body boundary are adapted per call. All persistent state lives
+// on the calling Vehicle, including in native tests.
+namespace vtol {
+using drive::physics_variable_speed;
+using drive::physics_variable_position;
+using drive::physics_variable_speed_update_seek;
+using drive::physics_variable_position_update_seek;
+using drive::dot_product3d;
+using drive::magnitude_squared3d;
+using drive::add_vectors3d;
+using drive::scale_vector3d;
+using drive::subtract_vectors3d;
+using drive::arctangent;
+using drive::atan2;
+using drive::pow;
+using drive::fabs;
+using drive::game_tick_length;
+using drive::global_up3d;
+using observer_projection::real_matrix3x3;
+using observer_projection::matrix3x3_transform_vector;
+using real_vector3d = ::real_vector3d;
+using real_vector2d = ::real_vector2d;
+
+extern "C" double h3_fmod(double, double);
+static double fmod(double x, double y) { return h3_fmod(x, y); }
+static float square_root(float x) { return sqrtf(x); }
+static double acos(double x) { return (double)h3_acos((float)x); }
+static __forceinline float real_pin(float v, float lo, float hi) { return PIN(v, lo, hi); }
+
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    float n[3];
+};
+struct real_euler_angles2d { float yaw, pitch; };
+struct real_quaternion { real_vector3d v; float w; };
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static constexpr real_vector3d k_zero3d{{{0.0f, 0.0f, 0.0f}}};
+static constexpr real_vector3d k_forward3d{{{1.0f, 0.0f, 0.0f}}};
+static constexpr real_vector3d k_left3d{{{0.0f, 1.0f, 0.0f}}};
+static constexpr real_vector3d k_down3d{{{0.0f, 0.0f, -1.0f}}};
+static constexpr auto global_zero_vector3d = &k_zero3d;
+static constexpr auto global_forward3d = &k_forward3d;
+static constexpr auto global_left3d = &k_left3d;
+static constexpr auto global_down3d = &k_down3d;
+
+static __forceinline void set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z;
+}
+static __forceinline void vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+}
+using ::point_from_line3d;
+static __forceinline real_point3d *point_from_line3d(const real_point3d *point, const real_vector3d *vector,
+                                                     float scale, real_point3d *result) {
+    result->x = point->x + vector->i * scale;
+    result->y = point->y + vector->j * scale;
+    result->z = point->z + vector->k * scale;
+    return result;
+}
+
+#define FLT_MAX __FLT_MAX__
+#define FLAG_TEST(x, b) (((x) & (1u << (b))) != 0)
+#define __assume(x) ((void)0)
+
+// @source source/math/real_math.cpp|float k_pi_global =|;
+// @source source/math/real_math.cpp|float k_two_pi_global =|;
+// @source source/math/real_math.h|const float k_real_half =|;
+// @source source/math/real_math.h|static __forceinline real_vector3d *negate_vector3d(|}
+// @source source/math/real_math.cpp|static __forceinline float real_math_arccosine_clamped(|}
+// @source source/math/real_math.cpp|float angle_between_vectors3d(|}
+// @source source/math/real_math.cpp|real_euler_angles2d *euler_angles2d_from_vector3d(|}
+// @source source/math/real_math.cpp|float normalize3d_with_default(|}
+// @source source/math/real_math.cpp|void quaternion_to_angle_and_vector(|}
+// @source source/math/matrix_math.cpp|const float k_literal_f3f800000 =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f00000000 =|;
+// @source source/math/matrix_math.cpp|real_quaternion *matrix3x3_rotation_to_quaternion(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_multiply(const real_matrix3x3 *a,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_transpose(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix3x3_inverse_transform_vector(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(|}
+// @source source/math/matrix_math_functions.h|inline void matrix4x3_from_point_and_vectors(|}
+
+using s_vehicle_steering_control_definition = drive::steering;
+using s_vehicle_turning_control_definition = drive::turning;
+struct vehicle_utilities_engine_input;
+struct render_model_definition;
+class c_animation_channel;
+struct s_havok_vehicle_physics_instance;
+struct c_animation_id {
+    short m_graph_index, m_animation_index;
+    void clear() { m_graph_index = -1; m_animation_index = -1; }
+    bool valid() const { return m_animation_index >= 0; }
+};
+static_assert(sizeof(c_animation_id) == 4);
+
+#define private public
+// @source source/units/vehicle_type_vtol.h|class c_vehicle_type_vtol|#endif
+#undef private
+static_assert(sizeof(c_vehicle_type_vtol) == 96);
+
+// @source source/units/vehicle_type_vtol.cpp|struct vehicle_type_vtol_definition|static __forceinline bool vehicle_type_vtol_driven_by_ai(
+static_assert(sizeof(vehicle_type_vtol_definition) == 116);
+
+enum {
+    NONE = -1,
+    _object_mask_vehicle = 2,
+    _vehicle_flag_3 = 3,
+    _string_id_engine_power = 0x23b,
+    _string_id_engine_power_left = 0x23c,
+    _string_id_engine_power_right = 0x23d,
+    _string_id_engine_rpm = 0x23e,
+    _string_id_gear_position = 0x4a3,
+    _string_id_gear_speed = 0x4a4,
+    _string_id_gear_power = 0x4a5,
+};
+
+struct s_seat_acceleration_entry {
+    float seconds;
+    float scale;
+};
+struct s_tag_block {
+    int count;
+    void *address;
+};
+struct vehicle_definition {
+    struct { const vehicle_type_vtol_definition *address; } vtol;
+    s_tag_block seat_accelerations;
+};
+struct Flags {
+    unsigned bits;
+    bool test(int i) const { return FLAG_TEST(bits, i); }
+    void set(int i, bool v) { bits = v ? (bits | (1u << i)) : (bits & ~(1u << i)); }
+};
+struct object_datum {
+    union { int definition_index; int definition; };
+    int parent_object_index;
+    unsigned damage_flags;
+    real_vector3d forward, up, angular_velocity, translational_velocity;
+};
+struct vehicle_datum {
+    object_datum object;
+    struct {
+        real_vector3d facing_vector, aiming_vector, throttle;
+        union {
+            float throttle_scale;
+            float seat_acceleration_fractions[2];
+        };
+        long driver_object_index;
+        long gunner_object_index;
+        long actor_index;
+        unsigned long control_flags;
+        unsigned long unit_flags;
+        short stun_ticks;
+    } unit;
+    struct {
+        Flags m_flags;
+    } vehicle;
+};
+using unit_datum = vehicle_datum;
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+struct s_havok_vehicle_physics_instance {
+    real_point3d center_of_mass;
+    float mass;
+    real_matrix4x3 world_matrix;
+    struct point_definition { struct { int count; } anti_gravity_points; } *definition;
+    struct { float strength; } *anti_gravity_points;
+};
+struct Clock {
+    float tick_length;
+    int ticks_per_second;
+    long time;
+};
+struct LinearSegment {
+    float domain_max, slope, intercept;
+};
+struct Params {
+    float turning[3];
+    float fields[23];
+    float powered_seat[2];
+    LinearSegment gear_speed[8];
+    LinearSegment gear_power[4];
+    int gear_speed_count;
+    int gear_power_count;
+};
+static_assert(sizeof(Params) == 264);
+
+struct Runtime {
+    vehicle_datum vehicle;
+    vehicle_datum driver;
+    vehicle_type_vtol_definition vtol_def;
+    s_seat_acceleration_entry seat_entry;
+    vehicle_definition def;
+    Clock clock;
+    real_matrix3x3 inverse_inertia;
+    real_point3d left_marker_world;
+    real_point3d right_marker_world;
+    float gravity;
+    const Params *params;
+    c_vehicle_type_vtol *controller;
+    void get_rigid_body_inverse_inertia_tensor(int, real_matrix3x3 *out) { *out = inverse_inertia; }
+};
+
+#ifdef __wasm__
+static Runtime *active;
+#else
+static thread_local Runtime *active;
+#endif
+
+static const Clock *tls_game_time_globals() { return &active->clock; }
+static float game_seconds_to_ticks_real(float seconds) {
+    return seconds * (float)active->clock.ticks_per_second;
+}
+static float global_gravity_get() { return active->gravity; }
+static vehicle_datum *object_get_and_verify_type(long index, long) {
+    return index == 1 ? &active->driver : &active->vehicle;
+}
+static const vehicle_definition *tag_get_vehi(long) { return &active->def; }
+static void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (char *)block->address + (unsigned long)index * size;
+}
+static void object_get_velocities(long, real_vector3d *linear, real_vector3d *angular) {
+    if (linear) *linear = active->vehicle.object.translational_velocity;
+    if (angular) *angular = active->vehicle.object.angular_velocity;
+}
+static void object_get_localized_velocities(long, real_vector3d *linear, real_vector3d *angular,
+                                            real_vector3d *linear_parent, real_vector3d *angular_parent) {
+    if (linear) *linear = active->vehicle.object.translational_velocity;
+    if (angular) *angular = active->vehicle.object.angular_velocity;
+    if (linear_parent) *linear_parent = k_zero3d;
+    if (angular_parent) *angular_parent = k_zero3d;
+}
+static void object_set_velocities(long, const real_vector3d *linear, const real_vector3d *angular) {
+    if (linear) active->vehicle.object.translational_velocity = *linear;
+    if (angular) active->vehicle.object.angular_velocity = *angular;
+}
+static long internal_object_get_markers_by_string_id(long, long marker_name, object_marker *out, long max_count, bool) {
+    if (max_count < 1) return 0;
+    if (marker_name == active->vtol_def.left_marker) {
+        out->matrix.position = active->left_marker_world;
+        return 1;
+    }
+    if (marker_name == active->vtol_def.right_marker) {
+        out->matrix.position = active->right_marker_world;
+        return 1;
+    }
+    return 0;
+}
+static float evaluate_linear_curve(const LinearSegment *segments, int count, float input) {
+    float value = input;
+    for (int i = 0; i < count; i++) {
+        if (input <= segments[i].domain_max) {
+            value = segments[i].slope * input + segments[i].intercept;
+            break;
+        }
+    }
+    return PIN(value, 0.0f, 1.0f);
+}
+static bool object_get_function_value(long vehicle_index, long function_name, long, float *out_value, bool *active_out) {
+    if (function_name == _string_id_gear_speed) {
+        float rpm = 0.0f;
+        bool rpm_active = false;
+        active->controller->compute_function_value(vehicle_index, _string_id_engine_rpm, &rpm, &rpm_active);
+        *out_value = evaluate_linear_curve(active->params->gear_speed, active->params->gear_speed_count, rpm);
+        if (active_out) *active_out = *out_value > 0.0f;
+        return *out_value > 0.0f;
+    }
+    if (function_name == _string_id_gear_power) {
+        float power = PIN(active->vehicle.unit.throttle_scale, 0.0f, 1.0f);
+        *out_value = evaluate_linear_curve(active->params->gear_power, active->params->gear_power_count, power);
+        if (active_out) *active_out = true;
+        return true;
+    }
+    *out_value = 0.0f;
+    if (active_out) *active_out = false;
+    return false;
+}
+
+// vehicle_update_control_classic with null speed slots (c_vehicle_type_vtol::update_control
+// passes forward_speed = 0 and left_speed = 0). Avoids cross-namespace calls into flight::active.
+static float vehicle_update_control_classic(long vehicle_index, const real_vector3d *forward, const real_vector3d *up,
+                                            float, float,
+                                            const s_vehicle_steering_control_definition *steering_control,
+                                            const s_vehicle_turning_control_definition *turning_control,
+                                            const physics_variable_speed *, const physics_variable_speed *,
+                                            bool reverse, bool, float *turn_position, float *, float *) {
+    vehicle_datum *vehicle = object_get_and_verify_type(vehicle_index, _object_mask_vehicle);
+    const float dt = game_tick_length();
+    float steering_angle = 0.0f;
+    vehicle->vehicle.m_flags.set(_vehicle_flag_3, (vehicle->unit.control_flags & 2) != 0);
+// @source source/units/vehicle_utilities.cpp|real_vector3d left;|if (forward_speed)
+// @source source/units/vehicle_utilities.cpp|if (steering_control)|}
+
+static void havok_vehicle_physics_update(long, s_havok_vehicle_physics_instance *instance, float, bool,
+                                         const real_vector3d *magic_force, const real_vector3d *magic_torque, int) {
+    auto *component = active;
+    real_vector3d force = *magic_force;
+    real_vector3d torque = *magic_torque;
+    auto &linear_velocity = component->vehicle.object.translational_velocity;
+    auto &angular_velocity = component->vehicle.object.angular_velocity;
+    float tick_length = game_tick_length();
+// @source source/physics/havok_vehicle_physics.cpp|real_vector3d linear_acceleration, angular_acceleration;|if (damping > 0.0f)
+}
+
+static bool update_seat_power(vehicle_datum *unit, const vehicle_definition *definition) {
+    bool changed = false;
+    {
+        for (long index = 0; index < definition->seat_accelerations.count; index++)
+        {
+// @source source/units/units.cpp|s_seat_acceleration_entry *acceleration =|bool unit_test_seat_entrance_markers(
+
+} // namespace vtol
+using vtol::object_set_velocities;
+namespace vtol {
+
+#define TAG_GET(group, type, index) (vtol::tag_get_vehi(index))
+
+// @source source/units/vehicle_type_vtol.cpp|static __forceinline bool vehicle_type_vtol_driven_by_ai(|}
+// @source source/units/vehicle_type_vtol.cpp|static __forceinline float vehicle_type_vtol_desired_acceleration(|}
+// @source source/units/vehicle_type_vtol.cpp|void c_vehicle_type_vtol::compute_throttle(|void c_vehicle_type_vtol::process_animation_channels(
+// @source source/units/vehicle_type_vtol.cpp|bool c_vehicle_type_vtol::compute_function_value(|}
+// @source source/units/vehicle_type_vtol.cpp|void c_vehicle_type_vtol::compute_engine_scales(|}
+// @source source/units/vehicle_type_vtol.cpp|#define VEHICLE_TYPE_VTOL_SIGN(x)|
+// @source source/units/vehicle_type_vtol.cpp|const float k_real_max =|;
+// @source source/units/vehicle_type_vtol.cpp|const float k_real_min =|;
+// @source source/units/vehicle_type_vtol.cpp|extern "C" float vehicle_type_vtol_compute_altitude_acceleration(|}
+// @source source/units/vehicle_type_vtol.cpp|extern "C" float vehicle_type_vtol_compute_damped_response(|}
+// @source source/units/vehicle_type_vtol.cpp|static const float k_vehicle_type_vtol_normalization_epsilon =|void c_vehicle_type_vtol::update_physics(
+// @source source/units/vehicle_type_vtol.cpp|void c_vehicle_type_vtol::update_physics(|}
+static __forceinline vehicle_datum *vehicle_type_component_get_object(long object_index) {
+    return object_get_and_verify_type(object_index, NONE);
+}
+// @source source/units/vehicle_type_component.cpp|__forceinline bool c_vehicle_type_vtol::kills_riders_at_terminal_velocity(|}
+// @source source/units/vehicle_type_component.cpp|__forceinline bool c_vehicle_type_vtol::should_override_deactivation(|}
+// @source source/units/vehicle_type_component.cpp|__forceinline void c_vehicle_type_vtol::update_control(|}
+
+#undef VEHICLE_TYPE_VTOL_SIGN
+#undef TAG_GET
+#undef __assume
+#undef FLAG_TEST
+#undef FLT_MAX
+
+struct State {
+    c_vehicle_type_vtol controller;
+    float seat_power[2];
+    unsigned tick;
+    unsigned flags;
+};
+struct Control {
+    real_matrix3x3 basis;
+    real_matrix3x3 inverse_inertia;
+    real_point3d position;
+    real_point3d center_of_mass;
+    real_point3d left_marker;
+    real_point3d right_marker;
+    real_vector3d facing;
+    real_vector3d aiming;
+    real_vector3d throttle;
+    real_vector3d velocity;
+    real_vector3d angular;
+    float mass;
+    float gravity;
+    float engine_left;
+    float engine_right;
+    float engine_power;
+    float engine_rpm;
+    float gear_position;
+    unsigned flags;
+    unsigned driver;
+    unsigned player;
+    unsigned active;
+};
+static_assert(sizeof(State) == 112);
+static_assert(sizeof(Control) == 224);
+
+extern "C" void h3_vtol(State *state, Control *io, const Params *params) {
+    Runtime runtime{};
+    auto *previous = active;
+    active = &runtime;
+
+    auto &def = runtime.vtol_def;
+    def.turning_control = {{params->turning[0], params->turning[1]}, params->turning[2]};
+    def.left_marker = 1;
+    def.right_marker = 2;
+    def.thrust_marker = 3;
+    def.lift_angle = params->fields[0];
+    def.lift_dead_angle = params->fields[1];
+    def.drop_angle = params->fields[2];
+    def.drop_dead_angle = params->fields[3];
+    def.altitude_range = params->fields[4];
+    def.active_altitude_range = params->fields[5];
+    def.minimum_acceleration = params->fields[6];
+    def.maximum_acceleration = params->fields[7];
+    def.turn_acceleration = params->fields[8];
+    def.turn_scale = params->fields[9];
+    def.damping = params->fields[10];
+    def.lateral_acceleration = params->fields[11];
+    def.forward_acceleration = params->fields[12];
+    def.marker_offset = params->fields[13];
+    def.drag = params->fields[14];
+    def.constant_drag = params->fields[15];
+    def.upright_exponent = params->fields[16];
+    def.upright_scale = params->fields[17];
+    def.upright_acceleration = params->fields[18];
+    def.maximum_lift_acceleration = params->fields[19];
+    def.maximum_lift_acceleration_boosted = params->fields[20];
+    def.minimum_lift_speed = params->fields[21];
+    def.maximum_lift_speed = params->fields[22];
+
+    runtime.seat_entry = {params->powered_seat[0], params->powered_seat[1]};
+    runtime.def.vtol.address = &runtime.vtol_def;
+    runtime.def.seat_accelerations = {
+        (params->powered_seat[0] > 0.0f || params->powered_seat[1] > 0.0f) ? 1 : 0,
+        &runtime.seat_entry,
+    };
+    runtime.clock = {1.0f / 30.0f, 30, (long)state->tick};
+    runtime.inverse_inertia = io->inverse_inertia;
+    runtime.left_marker_world = io->left_marker;
+    runtime.right_marker_world = io->right_marker;
+    runtime.gravity = io->gravity;
+    runtime.params = params;
+    runtime.controller = &state->controller;
+
+    auto &actor = runtime.vehicle;
+    actor.object.definition_index = 0;
+    actor.object.parent_object_index = NONE;
+    actor.object.damage_flags = 0;
+    actor.object.forward = io->basis.forward;
+    actor.object.up = io->basis.up;
+    actor.object.angular_velocity = io->angular;
+    actor.object.translational_velocity = io->velocity;
+    actor.unit.facing_vector = io->facing;
+    actor.unit.aiming_vector = io->aiming;
+    actor.unit.throttle = io->throttle;
+    actor.unit.seat_acceleration_fractions[0] = state->seat_power[0];
+    actor.unit.seat_acceleration_fractions[1] = state->seat_power[1];
+    actor.unit.driver_object_index = io->driver ? 1 : NONE;
+    actor.unit.gunner_object_index = io->driver ? 1 : NONE;
+    actor.unit.actor_index = NONE;
+    actor.unit.control_flags = io->flags;
+    actor.unit.unit_flags = 0;
+    actor.unit.stun_ticks = 0;
+    actor.vehicle.m_flags.bits = state->flags;
+
+    runtime.driver.unit.driver_object_index = NONE;
+    runtime.driver.unit.actor_index = io->player ? NONE : 0;
+
+    if (runtime.def.seat_accelerations.count > 0) {
+        update_seat_power(&actor, &runtime.def);
+    } else {
+        actor.unit.throttle_scale = io->driver ? 1.0f : 0.0f;
+    }
+
+    auto &controller = state->controller;
+    controller.update_control(0);
+
+    bool override_deactivation = controller.should_override_deactivation(0);
+    bool moving = magnitude_squared3d(&actor.object.translational_velocity) > 1e-6f ||
+                  magnitude_squared3d(&actor.object.angular_velocity) > 1e-6f;
+    if (override_deactivation || moving) {
+        s_havok_vehicle_physics_instance::point_definition contacts{{0}};
+        s_havok_vehicle_physics_instance instance{
+            io->center_of_mass,
+            io->mass,
+            {1.0f, {io->basis}, io->position},
+            &contacts,
+            nullptr,
+        };
+        controller.update_physics(0, &instance);
+    }
+
+    bool fn_active = false;
+    controller.compute_function_value(0, _string_id_engine_power_left, &io->engine_left, &fn_active);
+    controller.compute_function_value(0, _string_id_engine_power_right, &io->engine_right, &fn_active);
+    controller.compute_function_value(0, _string_id_engine_power, &io->engine_power, &fn_active);
+    controller.compute_function_value(0, _string_id_engine_rpm, &io->engine_rpm, &fn_active);
+    controller.compute_function_value(0, _string_id_gear_position, &io->gear_position, &fn_active);
+
+    io->velocity = actor.object.translational_velocity;
+    io->angular = actor.object.angular_velocity;
+    io->active = (override_deactivation || moving) ? 1u : 0u;
+    state->seat_power[0] = actor.unit.seat_acceleration_fractions[0];
+    state->seat_power[1] = actor.unit.seat_acceleration_fractions[1];
+    state->flags = actor.vehicle.m_flags.bits;
+    state->tick += 1u;
+
+    active = previous;
+}
+} // namespace vtol

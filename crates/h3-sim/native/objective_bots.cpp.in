@@ -1,0 +1,971 @@
+// Objective-specific multiplayer bot navigation goals for all 8 non-Slayer
+// Halo 3 engines, compiled directly from the supplied decompilation via
+// // @source imports of port/app/features/mp_bots.cpp and port/sdk/bots/*.
+//
+// Builds after objective_frame.cpp.in with no dependencies on other objective
+// modules. Zero static/global mutable state; persistent per-match memory is
+// caller-supplied (<= 65536 bytes, 16-byte aligned, no retained pointers).
+//
+// Imported routines:
+// - port/sdk/bots/navigation.h: bot_point, bot_waypoint, bot_spot_kind
+// - port/sdk/bots/mode_policy.h: ModePolicy, mode_policy, TargetPriorityInput,
+//   evaluate_target_priority_scale
+// - port/sdk/bots/behavior.h: Archetype, bot_archetype, SquadRole,
+//   meters_per_world_unit, mp_emp_range, mp_radar_range, radar_blip_visible,
+//   should_carrier_drop_to_fight, oddball_spot_safety_score,
+//   should_hide_flag_standoff, should_flag_juggle, should_hold_bomb_arming
+// - port/sdk/bots/team_mind.h: class TeamMind
+// - port/app/features/mp_bots.cpp: SquadCallout, SquadState, add_avoid,
+//   is_avoided, clear_avoids, distance, point, world, update_squads,
+//   players_are_enemies, players_are_allies, Ferry, carrier_destination,
+//   perimeter_offset, objective, ally_on_foot_near, CTF standoff & dropped
+//   objective grabber claim blocks, and carrier drop/juggle/interact gates.
+
+#pragma push_macro("NONE")
+#undef NONE
+
+namespace objective_bots {
+
+struct Goal {
+    int valid;
+    int interact;
+    int drop;
+    int target_player;
+    float point[3];
+};
+static_assert(sizeof(Goal) == 28, "objective_bots::Goal ABI size mismatch");
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+static inline float sinf(float x) { return h3_sin(x); }
+static inline float cosf(float x) { return h3_cos(x); }
+static inline float floorf(float x) { return __builtin_floorf(x); }
+
+static constexpr long NONE = -1;
+static constexpr bool campaign = false;
+static constexpr int k_default_difficulty = 2; // Heroic default from mp_bots.cpp::parse_difficulty()
+
+enum e_game_engine_type : int {
+    _game_engine_ctf = 1,
+    _game_engine_slayer = 2,
+    _game_engine_oddball = 3,
+    _game_engine_king = 4,
+    _game_engine_sandbox = 5,
+    _game_engine_vip = 6,
+    _game_engine_juggernaut = 7,
+    _game_engine_territories = 8,
+    _game_engine_assault = 9,
+    _game_engine_infection = 10,
+};
+
+enum e_game_team : int {
+    _game_team_none = -1,
+};
+
+enum e_multiplayer_team_designator : int {
+    _multiplayer_team_designator_none = 8,
+};
+
+enum e_vehicle_type : int {
+    _vehicle_type_human_jeep = 1,
+    _vehicle_type_alien_fighter = 4,
+    _vehicle_type_turret = 5,
+};
+
+enum e_unit_seat_flags : int {
+    _unit_seat_driver_bit = 0,
+    _unit_seat_gunner_bit = 1,
+};
+
+// @source port/sdk/bots/navigation.h|struct bot_point {|#if defined(_WIN32)
+// @source port/sdk/bots/navigation.h|enum bot_spot_kind {|extern "C" {
+
+using real_point3d = bot_point;
+struct real_vector3d {
+    float i, j, k;
+};
+
+namespace h3bots {
+// @source port/sdk/bots/mode_policy.h|struct ModePolicy {|} // namespace h3bots
+// @source port/sdk/bots/behavior.h|constexpr float meters_per_world_unit|inline bool emp_target(
+// @source port/sdk/bots/behavior.h|enum class Archetype|inline bool should_take_cover(
+// @source port/sdk/bots/behavior.h|inline bool should_carrier_drop_to_fight(|inline float priority_target_range_scale(
+// @source port/sdk/bots/behavior.h|constexpr float mp_radar_range|// Matador Anti-Splatter Dodge:
+// @source port/sdk/bots/behavior.h|inline bool should_hide_flag_standoff(|// Mid-duel crouch-dips
+// @source port/sdk/bots/behavior.h|inline bool should_hold_bomb_arming(|// Cover escape sprint discipline:
+// @source port/sdk/bots/team_mind.h|class TeamMind {|} // namespace h3bots
+
+struct WeaponProfileStub {
+    bool anti_tank() const { return false; }
+};
+struct weapon_definition_stub {};
+static inline WeaponProfileStub weapon_profile(const weapon_definition_stub *) { return {}; }
+} // namespace h3bots
+
+using weapon_definition = h3bots::weapon_definition_stub;
+
+// @source port/app/features/mp_bots.cpp|struct SquadCallout {|struct Brain {
+
+struct BotStats {
+    int slot;
+    int team;
+    long unit;
+    bot_point position;
+    bool objective;
+};
+
+struct Brain {
+    BotStats stats;
+    h3bots::SquadRole role;
+    long objective_item;
+    long avoid_objects[8];
+    int avoid_untils[8];
+    int flag_pickup_tick;
+    int juggle_tick;
+    bool was_carrying;
+};
+
+// @source port/app/features/mp_bots.cpp|void add_avoid(Brain &b, long id, int until) {|struct WedgedVehicle {
+
+struct State {
+    int initialized;
+    int last_tick;
+    SquadState squads[8];
+    h3bots::TeamMind team_minds[8];
+    Brain brains[16];
+};
+
+static_assert(sizeof(State) <= 65536, "objective_bots::State exceeds 65536-byte match budget");
+static_assert(alignof(State) <= 16, "objective_bots::State alignment exceeds 16 bytes");
+
+// @source port/app/features/mp_bots.cpp|float distance(bot_point a, bot_point b) {|bot_point origin(long object)
+
+// Transient per-call adapter types mirroring Halo 3 / mp_bots.cpp structs over match_io::Frame.
+struct player_datum {
+    int slot;
+    long unit_index;
+    unsigned flags;
+    unsigned long long player_identifier;
+    struct {
+        struct {
+            int team_index;
+        } host;
+    } configuration;
+};
+
+struct object_datum {
+    real_point3d position;
+    real_vector3d linear_velocity;
+    float body_vitality;
+    long parent_object_index;
+    int slot_or_item;
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        long parent_seat_index;
+        float secondary_trigger;
+        float primary_trigger;
+        float crouch_amount;
+        long weapon_object_indices[2];
+    } unit;
+};
+
+struct seat_datum {
+    bool test_flag(int) const { return false; }
+};
+
+struct s_multiplayer_weapon_tracker {
+    long weapon_index;
+    long carrier_unit_index;
+    long carrier_player_index;
+};
+
+struct c_area {
+    real_point3d center;
+    int zone_index;
+    void get_center(real_point3d *out) const { *out = center; }
+};
+
+struct c_area_set {
+    c_area entries[32];
+    int count;
+    int selected;
+    bool exist() const { return count > 0; }
+    c_area *begin() { return count > 0 ? &entries[0] : nullptr; }
+    c_area *find_selected_area() { return (selected >= 0 && selected < count) ? &entries[selected] : nullptr; }
+    c_area &operator[](int i) { return entries[i]; }
+};
+
+struct s_territory_data {
+    real_point3d center;
+    int team_designator;
+    int capturing_teams[8];
+    int capture_progress[8];
+    void get_center(real_point3d *out) const { *out = center; }
+};
+
+struct s_territories_globals {
+    s_territory_data areas[32];
+    long area_count;
+    int defending_team;
+    long get_area_count() const { return area_count; }
+    const s_territory_data &operator[](long i) const { return areas[i]; }
+};
+
+struct s_king_globals {
+    c_area_set areas;
+};
+
+struct s_vip_globals {
+    c_area_set destination_zones;
+};
+
+struct s_game_engine_globals {
+    s_king_globals king_data;
+    s_territories_globals territories_data;
+    s_vip_globals vip_data;
+    c_area_set team_areas[8];
+    unsigned bomb_weapon_flags[9];
+    s_king_globals &king() { return king_data; }
+    s_territories_globals &territories() { return territories_data; }
+    s_vip_globals &vip() { return vip_data; }
+    c_area_set *assault_team_areas() { return team_areas; }
+};
+
+struct s_game_globals {
+    struct {
+        int game_mode;
+        struct {
+            int engine_type;
+            bool teams_enabled;
+            bool has_teams() const { return teams_enabled; }
+        } game_variant;
+    } options;
+};
+
+struct s_game_time_globals {
+    int time;
+};
+
+struct s_data_iterator {
+    player_datum *data;
+    int count;
+    int cursor;
+    long index;
+};
+
+struct Context {
+    const match_io::Frame *io;
+    State *st;
+    SquadState (&squads)[8];
+    h3bots::TeamMind (&team_minds)[8];
+    Brain (&brains)[16];
+    unsigned roster;
+    unsigned local_bot_mask;
+    int difficulty;
+
+    s_game_globals game_globals_val;
+    s_game_time_globals game_time_val;
+    s_game_time_globals *game_time_globals;
+    s_game_engine_globals engine_globals_val;
+    s_game_engine_globals *game_engine_globals;
+
+    player_datum players[16];
+    int player_count;
+    unit_datum units[16];
+    object_datum item_objects[16];
+    s_multiplayer_weapon_tracker trackers[9];
+    bool tracker_valid[9];
+    int tracker_item_slot[9];
+
+    bot_point nav_spots[32];
+    int nav_spot_flags[32];
+    int nav_spot_count;
+
+    // Last enemy player index chosen by objective() for Goal.target_player tracking.
+    int resolved_target_player;
+
+    Context(const match_io::Frame *frame, State *state, unsigned bot_mask)
+        : io(frame),
+          st(state),
+          squads(state->squads),
+          team_minds(state->team_minds),
+          brains(state->brains),
+          roster(bot_mask),
+          local_bot_mask(0),
+          difficulty(k_default_difficulty),
+          game_globals_val{},
+          game_time_val{frame->tick},
+          game_time_globals(&game_time_val),
+          engine_globals_val{},
+          game_engine_globals(&engine_globals_val),
+          players{},
+          player_count(0),
+          units{},
+          item_objects{},
+          trackers{},
+          tracker_valid{},
+          tracker_item_slot{},
+          nav_spots{},
+          nav_spot_flags{},
+          nav_spot_count(0),
+          resolved_target_player(-1) {
+        build_snapshot();
+    }
+
+    int effective_team(int slot) const {
+        const match_io::Player &p = io->players[slot];
+        if (io->engine == _game_engine_infection)
+            return (p.role == 4 || p.role == 6) ? 1 : 0;
+        if (io->engine == _game_engine_juggernaut)
+            return (p.role == 3) ? 1 : 0;
+        if (p.force_team >= 0)
+            return p.force_team;
+        return p.team;
+    }
+
+    void build_snapshot() {
+        game_globals_val.options.game_mode = 2; // multiplayer
+        game_globals_val.options.game_variant.engine_type = io->engine;
+        game_globals_val.options.game_variant.teams_enabled = (io->teams != 0);
+
+        player_count = io->player_count;
+        if (player_count < 0) player_count = 0;
+        if (player_count > 16) player_count = 16;
+
+        for (int i = 0; i < 16; ++i) {
+            if (i < player_count) {
+                const match_io::Player &p = io->players[i];
+                int t = effective_team(i);
+                players[i].slot = i;
+                players[i].unit_index = p.alive ? i : NONE;
+                players[i].flags = p.alive ? 0u : 2u;
+                players[i].player_identifier = 0;
+                players[i].configuration.host.team_index = t;
+
+                units[i].object.position = {p.pos[0], p.pos[1], p.pos[2]};
+                units[i].object.linear_velocity = {p.velocity[0], p.velocity[1], p.velocity[2]};
+                units[i].object.body_vitality = p.alive ? 1.0f : 0.0f;
+                units[i].object.parent_object_index = NONE;
+                units[i].object.slot_or_item = i;
+
+                units[i].unit.parent_seat_index = p.vehicle ? 0 : NONE;
+                units[i].unit.secondary_trigger = 0.0f;
+                units[i].unit.primary_trigger = p.firing ? 1.0f : 0.0f;
+                units[i].unit.crouch_amount = 0.0f;
+                units[i].unit.weapon_object_indices[0] = NONE;
+                units[i].unit.weapon_object_indices[1] = NONE;
+
+                brains[i].stats.slot = i;
+                brains[i].stats.team = t;
+                brains[i].stats.unit = p.alive ? i : NONE;
+                brains[i].stats.position = {p.pos[0], p.pos[1], p.pos[2]};
+            } else {
+                players[i].slot = i;
+                players[i].unit_index = NONE;
+                players[i].flags = 2u;
+                brains[i].stats.slot = i;
+                brains[i].stats.team = -1;
+                brains[i].stats.unit = NONE;
+            }
+        }
+
+        // Build objective item objects (handles 16..31) and multiplayer weapon trackers (0..8).
+        for (int i = 0; i < 9; ++i) {
+            tracker_valid[i] = false;
+            tracker_item_slot[i] = -1;
+            engine_globals_val.bomb_weapon_flags[i] = 0u;
+        }
+        int oddball_idx = 0;
+        for (int k = 0; k < 16; ++k) {
+            const match_io::Item &it = io->items[k];
+            item_objects[k].position = {it.pos[0], it.pos[1], it.pos[2]};
+            item_objects[k].linear_velocity = {it.velocity[0], it.velocity[1], it.velocity[2]};
+            item_objects[k].body_vitality = (it.kind != 0 && it.state != 0) ? 1.0f : 0.0f;
+            item_objects[k].slot_or_item = k;
+            if (it.state == 2 && it.carrier >= 0 && it.carrier < player_count) {
+                item_objects[k].parent_object_index = it.carrier;
+            } else if (io->engine == _game_engine_ctf && it.state == 1) {
+                // In mp_bots.cpp, a home CTF flag is physically attached to its stand (parent != NONE).
+                item_objects[k].parent_object_index = (it.home >= 0) ? (32 + it.home) : 1000;
+            } else {
+                // Dropped flags, loose balls, and uncarried bombs have parent_object_index == NONE.
+                item_objects[k].parent_object_index = NONE;
+            }
+
+            if (it.kind == 0 || it.state == 0)
+                continue;
+
+            int tr_slot = -1;
+            if (io->engine == _game_engine_oddball) {
+                if (oddball_idx < 9)
+                    tr_slot = oddball_idx++;
+            } else if (io->engine == _game_engine_ctf || io->engine == _game_engine_assault) {
+                if (it.team >= 0 && it.team <= 8 && !tracker_valid[it.team])
+                    tr_slot = it.team;
+            }
+            if (tr_slot >= 0) {
+                tracker_valid[tr_slot] = true;
+                tracker_item_slot[tr_slot] = k;
+                trackers[tr_slot].weapon_index = 16 + k;
+                bool held = (it.state == 2 && it.carrier >= 0 && it.carrier < player_count);
+                trackers[tr_slot].carrier_unit_index = held ? it.carrier : NONE;
+                trackers[tr_slot].carrier_player_index = held ? it.carrier : NONE;
+                if (io->engine == _game_engine_assault && it.state == 4)
+                    engine_globals_val.bomb_weapon_flags[tr_slot] |= 4u;
+            }
+        }
+
+        // Build zone views from match_io::Frame::zones.
+        int zcount = io->zone_count;
+        if (zcount < 0) zcount = 0;
+        if (zcount > 32) zcount = 32;
+
+        engine_globals_val.king_data.areas.count = 0;
+        engine_globals_val.king_data.areas.selected = -1;
+        engine_globals_val.vip_data.destination_zones.count = 0;
+        engine_globals_val.vip_data.destination_zones.selected = -1;
+        engine_globals_val.territories_data.area_count = 0;
+        engine_globals_val.territories_data.defending_team =
+            (io->engine == _game_engine_territories && io->options[0] != 0) ? io->defending : NONE;
+        for (int t = 0; t < 8; ++t) {
+            engine_globals_val.team_areas[t].count = 0;
+            engine_globals_val.team_areas[t].selected = -1;
+        }
+
+        bool has_active_haven = false;
+        if (io->engine == _game_engine_infection) {
+            for (int z = 0; z < zcount; ++z) {
+                if (io->zones[z].kind == 19 && io->zones[z].active != 0) {
+                    has_active_haven = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 1: primary goal/hill/territory/destination/haven zones.
+        for (int z = 0; z < zcount; ++z) {
+            const match_io::Zone &zn = io->zones[z];
+            real_point3d c{zn.pos[0], zn.pos[1], zn.pos[2]};
+
+            if (io->engine == _game_engine_king && zn.kind == 18) {
+                auto &ka = engine_globals_val.king_data.areas;
+                int idx = ka.count++;
+                ka.entries[idx] = {c, z};
+                if (zn.active != 0 && ka.selected < 0)
+                    ka.selected = idx;
+                if (nav_spot_count < 32) {
+                    nav_spots[nav_spot_count] = c;
+                    nav_spot_flags[nav_spot_count] = bot_spot_tactical;
+                    ++nav_spot_count;
+                }
+            } else if (io->engine == _game_engine_territories && zn.kind == 20) {
+                auto &td = engine_globals_val.territories_data;
+                long idx = td.area_count++;
+                s_territory_data &a = td.areas[idx];
+                a.center = c;
+                a.team_designator = zn.owner;
+                for (int et = 0; et < 8; ++et) {
+                    bool contested_by = (zn.active == 2 || zn.progress > 0.0f) && et != zn.owner;
+                    a.capturing_teams[et] = contested_by ? 1 : 0;
+                    a.capture_progress[et] = contested_by ? (int)(zn.progress * 100.0f + 0.5f) : 0;
+                }
+            } else if (io->engine == _game_engine_vip && zn.kind == 22 && zn.active != 0) {
+                auto &va = engine_globals_val.vip_data.destination_zones;
+                int idx = va.count++;
+                va.entries[idx] = {c, z};
+                if (va.selected < 0)
+                    va.selected = idx;
+            } else if ((io->engine == _game_engine_ctf || io->engine == _game_engine_assault) && zn.kind == 17) {
+                if ((unsigned)zn.team < 8) {
+                    auto &ta = engine_globals_val.team_areas[zn.team];
+                    if (ta.count < 32) {
+                        int idx = ta.count++;
+                        ta.entries[idx] = {c, z};
+                        if (zn.active != 0 && ta.selected < 0)
+                            ta.selected = idx;
+                    }
+                }
+            } else if (io->engine == _game_engine_infection && zn.kind == 19) {
+                if (!has_active_haven || zn.active != 0) {
+                    if (nav_spot_count < 32) {
+                        nav_spots[nav_spot_count] = c;
+                        nav_spot_flags[nav_spot_count] = bot_spot_vantage;
+                        ++nav_spot_count;
+                    }
+                }
+            } else if (io->engine == _game_engine_oddball && zn.kind == 14) {
+                if (nav_spot_count < 32) {
+                    nav_spots[nav_spot_count] = c;
+                    nav_spot_flags[nav_spot_count] = bot_spot_power;
+                    ++nav_spot_count;
+                }
+            }
+        }
+
+        // Fallback for CTF maps whose flag return point is colocated with kind==15 flag spawn.
+        if (io->engine == _game_engine_ctf) {
+            for (int z = 0; z < zcount; ++z) {
+                const match_io::Zone &zn = io->zones[z];
+                if (zn.kind == 15 && (unsigned)zn.team < 8 && engine_globals_val.team_areas[zn.team].count == 0) {
+                    real_point3d c{zn.pos[0], zn.pos[1], zn.pos[2]};
+                    engine_globals_val.team_areas[zn.team].entries[0] = {c, z};
+                    engine_globals_val.team_areas[zn.team].count = 1;
+                    engine_globals_val.team_areas[zn.team].selected = 0;
+                }
+            }
+        }
+    }
+
+    // Adapter methods required by imported mp_bots.cpp routines.
+    s_game_globals *tls_game_globals() { return &game_globals_val; }
+    const s_game_globals *tls_game_globals() const { return &game_globals_val; }
+    bool game_engine_has_teams() const { return io->teams != 0; }
+    bool game_engine_in_round() const { return !io->initialize && !io->round_over; }
+
+    player_datum *tls_player_data() { return players; }
+    void data_iterator_begin(s_data_iterator *it, player_datum *base) const {
+        it->data = base;
+        it->count = player_count;
+        it->cursor = 0;
+        it->index = NONE;
+    }
+    player_datum *data_iterator_next(s_data_iterator *it) const {
+        if (it->cursor >= it->count)
+            return nullptr;
+        it->index = it->cursor;
+        return &it->data[it->cursor++];
+    }
+
+    player_datum *player_get(long idx) {
+        return (idx >= 0 && idx < player_count) ? &players[idx] : nullptr;
+    }
+    const player_datum *player_get(long idx) const {
+        return (idx >= 0 && idx < player_count) ? &players[idx] : nullptr;
+    }
+
+    const object_datum *bot_get_object_datum(long id) const {
+        if (id >= 0 && id < player_count)
+            return io->players[id].alive ? &units[id].object : nullptr;
+        if (id >= 16 && id < 32) {
+            int k = (int)(id - 16);
+            return (io->items[k].kind != 0 && io->items[k].state != 0) ? &item_objects[k] : nullptr;
+        }
+        return nullptr;
+    }
+
+    bot_point origin(long object) const {
+        const object_datum *o = bot_get_object_datum(object);
+        return o ? point(o->position) : bot_point{};
+    }
+
+    // No collision raycast service in match_io::Frame; return 0 so Oddball/Infection
+    // perception honestly relies on 25m motion tracker, gunfire, and close scent.
+    float clearance(bot_point, bot_point, long, long = NONE) const { return 0.0f; }
+
+    // No navmesh projection / roam service in match_io::Frame; parent bots.rs projects goals.
+    bool bot_nav_project(bot_point, float, bot_point *) const { return false; }
+    bool bot_nav_roam(unsigned, bot_point *) const { return false; }
+    int bot_nav_spot_count() const { return nav_spot_count; }
+    bool bot_nav_spot(int index, bot_point *out, int *kind) const {
+        if (index < 0 || index >= nav_spot_count)
+            return false;
+        *out = nav_spots[index];
+        if (kind) *kind = nav_spot_flags[index];
+        return true;
+    }
+
+    bool bot_identifier(unsigned long long) const { return false; }
+    const seat_datum *unit_get_current_seat(long) const { return nullptr; }
+    int vehicle_get_type(long) const { return 0; }
+    bool has_free_passenger_seat(long) const { return false; }
+    const weapon_definition *weapon_info(long) const { return nullptr; }
+    bool usable_weapon(long, const weapon_definition *) const { return false; }
+
+    bool player_is_zombie(long idx) const {
+        return (idx >= 0 && idx < player_count) &&
+               (io->players[idx].role == 4 || io->players[idx].role == 6);
+    }
+    bool player_is_juggernaut(long idx) const {
+        return (idx >= 0 && idx < player_count) && (io->players[idx].role == 3);
+    }
+    bool player_is_vip(long idx, void *) const {
+        return (idx >= 0 && idx < player_count) && (io->players[idx].role == 2);
+    }
+
+    bool unit_carrying_objective(const unit_datum &u) const {
+        int slot = u.object.slot_or_item;
+        if (slot < 0 || slot >= player_count)
+            return false;
+        if (io->players[slot].role == 1)
+            return true;
+        for (int k = 0; k < 16; ++k) {
+            if (io->items[k].kind != 0 && io->items[k].state == 2 && io->items[k].carrier == slot)
+                return true;
+        }
+        return false;
+    }
+
+    bool game_engine_team_is_enemy(e_game_team a, e_game_team b) const {
+        if (io->engine == _game_engine_infection || io->engine == _game_engine_juggernaut || io->teams)
+            return a != b;
+        return true;
+    }
+
+    int game_engine_team_index_to_team_designator(e_game_team t) const { return (int)t; }
+    e_game_team game_engine_team_designator_to_team_index(e_multiplayer_team_designator d) const {
+        return (e_game_team)d;
+    }
+
+    bool game_engine_is_team_active(e_game_team t) const {
+        for (int i = 0; i < player_count; ++i) {
+            if (effective_team(i) == (int)t)
+                return true;
+        }
+        return false;
+    }
+
+    s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get(short i) {
+        return (i >= 0 && i <= 8 && tracker_valid[i]) ? &trackers[i] : nullptr;
+    }
+
+    e_multiplayer_team_designator assault_find_bomb_placed_post_team_designator(long weapon_obj, c_area **area) {
+        *area = nullptr;
+        const object_datum *o = bot_get_object_datum(weapon_obj);
+        if (!o)
+            return _multiplayer_team_designator_none;
+        bot_point bp = point(o->position);
+        float best_d = 1e9f;
+        int best_team = _multiplayer_team_designator_none;
+        c_area *best_area = nullptr;
+        for (int t = 0; t < 8; ++t) {
+            auto &ta = engine_globals_val.team_areas[t];
+            for (int j = 0; j < ta.count; ++j) {
+                float d = distance(bp, ta.entries[j].center);
+                if (d < best_d) {
+                    best_d = d;
+                    best_team = t;
+                    best_area = &ta.entries[j];
+                }
+            }
+        }
+        *area = best_area;
+        return (e_multiplayer_team_designator)best_team;
+    }
+
+    h3bots::TeamMind *team_mind_for(int team) {
+        if (!tls_game_globals() || tls_game_globals()->options.game_mode != 2)
+            return nullptr;
+        if (tls_game_globals()->options.game_variant.engine_type == _game_engine_infection)
+            return &team_minds[0];
+        if (!tls_game_globals()->options.game_variant.has_teams())
+            return nullptr;
+        return (unsigned)team < 8 ? &team_minds[team] : nullptr;
+    }
+
+    void update_squads(int tick) {
+        bool teams = tls_game_globals()->options.game_variant.has_teams();
+        int mode = tls_game_globals()->options.game_variant.engine_type;
+        for (int t = 0; t < 8; ++t) {
+// @source port/app/features/mp_bots.cpp|squads[t].carrier_unit = NONE;|// RTS Commander: issue persistent multi-bot plays
+        }
+    }
+// @source port/app/features/mp_bots.cpp|    if (game_engine_globals && game_engine_in_round() && mode == _game_engine_territories) {|bool players_are_enemies(
+
+// @source port/app/features/mp_bots.cpp|bool players_are_enemies(const player_datum &a, const player_datum &b) {|bool is_invincible_platform(
+
+// @source port/app/features/mp_bots.cpp|struct Ferry {|bool ally_on_foot_near(
+
+// @source port/app/features/mp_bots.cpp|bool objective(const player_datum &me,|const weapon_definition *weapon_info(long w) {
+
+// @source port/app/features/mp_bots.cpp|bool ally_on_foot_near(const player_datum &me, bot_point target, float radius) {|}
+
+    int infer_target_player(const player_datum &me, int mode, const bot_point &goal, long obj_item) {
+        if (obj_item != NONE)
+            return -1;
+        // Match goal against alive enemy player positions for player-targeted objective behaviors
+        // (Juggernaut hunt, VIP assassination, enemy carrier intercept, Infection zombie hunt).
+        if (mode == _game_engine_juggernaut) {
+            for (int i = 0; i < player_count; ++i) {
+                if (i != me.slot && io->players[i].alive && player_is_juggernaut(i))
+                    return i;
+            }
+            return -1;
+        }
+        if (mode == _game_engine_vip && !player_is_vip(me.slot, nullptr)) {
+            int best_vip = -1;
+            float best_d = 1e9f;
+            for (int i = 0; i < player_count; ++i) {
+                if (i != me.slot && io->players[i].alive && player_is_vip(i, nullptr) &&
+                    players_are_enemies(me, players[i])) {
+                    float d = distance(origin(i), goal);
+                    if (d < 0.05f && d < best_d) {
+                        best_d = d;
+                        best_vip = i;
+                    }
+                }
+            }
+            return best_vip;
+        }
+        if (mode == _game_engine_infection && player_is_zombie(me.slot)) {
+            // Only target survivors the zombie actually detected (never leak undetected survivors
+            // during haven sweep!). Zombie may flank target_s by up to 4.5 WU laterally.
+            bot_point here = origin(me.slot);
+            int best_s = -1;
+            float best_d = 5.0f;
+            for (int i = 0; i < player_count; ++i) {
+                if (i != me.slot && io->players[i].alive && players_are_enemies(me, players[i])) {
+                    bot_point pt = origin(i);
+                    float dh = distance(here, pt);
+                    const match_io::Player &ep = io->players[i];
+                    float sp2 = ep.velocity[0] * ep.velocity[0] + ep.velocity[1] * ep.velocity[1];
+                    bool detected = dh < 9.5f ||
+                                    h3bots::radar_blip_visible(dh, 0.0f, sp2, ep.firing ? 1.0f : 0.0f) ||
+                                    (ep.firing && dh < 32.f);
+                    if (!detected)
+                        continue;
+                    float d = distance(pt, goal);
+                    if (d < best_d) {
+                        best_d = d;
+                        best_s = i;
+                    }
+                }
+            }
+            return best_s;
+        }
+        if (mode == _game_engine_ctf || mode == _game_engine_assault || mode == _game_engine_oddball) {
+            for (int k = 0; k < 16; ++k) {
+                const match_io::Item &it = io->items[k];
+                if (it.kind != 0 && it.state == 2 && it.carrier >= 0 && it.carrier < player_count &&
+                    it.carrier != me.slot && io->players[it.carrier].alive &&
+                    players_are_enemies(me, players[it.carrier])) {
+                    if (distance(origin(it.carrier), goal) < 0.05f)
+                        return it.carrier;
+                }
+            }
+        }
+        return -1;
+    }
+
+    void step_bot(int slot, Goal &out_goal) {
+        const match_io::Player &mp = io->players[slot];
+        if (!mp.alive)
+            return;
+
+        player_datum &me = players[slot];
+        Brain &b = brains[slot];
+        auto &s = b.stats;
+        const int tick = io->tick;
+        const int eng_mode = io->engine;
+        const bool is_oddball = (eng_mode == _game_engine_oddball);
+        const bot_point here = {mp.pos[0], mp.pos[1], mp.pos[2]};
+        const long parent = NONE;
+        const bool in_vehicle = (mp.vehicle != 0);
+        const bool carrying = unit_carrying_objective(units[slot]);
+
+        bot_point destination = {};
+        Ferry ferry = {NONE, {}, NONE, false};
+        float trip = -1.0f;
+        s.objective = objective(me, b, here, parent, destination, b.objective_item, ferry);
+        if (s.objective)
+            trip = distance(here, destination);
+
+        if (carrying && !b.was_carrying)
+            b.flag_pickup_tick = tick;
+        b.was_carrying = carrying;
+
+        // Detect closest perceived enemy via radar / gunfire for drop/juggle gates.
+        bool fight = false;
+        float enemy_range = 1e9f;
+        for (int i = 0; i < player_count; ++i) {
+            if (i == slot || !io->players[i].alive || !players_are_enemies(me, players[i]))
+                continue;
+            const match_io::Player &ep = io->players[i];
+            float d = distance(here, {ep.pos[0], ep.pos[1], ep.pos[2]});
+            float sp2 = ep.velocity[0] * ep.velocity[0] + ep.velocity[1] * ep.velocity[1];
+            bool known = h3bots::radar_blip_visible(d, 0.0f, sp2, ep.firing ? 1.0f : 0.0f) ||
+                         (ep.firing && d <= 20.0f);
+            if (known && d < enemy_range) {
+                enemy_range = d;
+                if (d < 16.0f)
+                    fight = true;
+            }
+        }
+
+        // Carrier drop / juggle gates (mp_bots.cpp lines 4654-4681).
+        // Shield/damage fields are absent from match_io::Player, so eff_shields=1, taking_fire=false.
+        bool arming_bomb = !campaign && h3bots::should_hold_bomb_arming(eng_mode == _game_engine_assault, carrying, trip);
+        bool want_drop = false;
+        long carried_obj = NONE;
+        if (carrying) {
+            for (int k = 0; k < 16; ++k) {
+                if (io->items[k].kind != 0 && io->items[k].state == 2 && io->items[k].carrier == slot) {
+                    carried_obj = 16 + k;
+                    break;
+                }
+            }
+        }
+        if (!campaign && carrying && !arming_bomb) {
+            const bool taking_fire = false;
+            const float eff_shields = 1.0f;
+            bool escort_near = game_engine_has_teams() && ally_on_foot_near(me, here, 9.5f);
+            bool fresh_pickup = (tick - b.flag_pickup_tick) < 45 && eff_shields >= .45f;
+            if (!fresh_pickup &&
+                h3bots::should_carrier_drop_to_fight(carrying, in_vehicle, fight, taking_fire,
+                                                     eff_shields, enemy_range, trip, escort_near,
+                                                     is_oddball, game_engine_has_teams())) {
+                want_drop = true;
+                add_avoid(b, carried_obj, tick + 120);
+            } else if (eng_mode == _game_engine_ctf && tick >= b.juggle_tick &&
+                       h3bots::should_flag_juggle(carrying, in_vehicle, difficulty, fight, trip,
+                                                  tick - b.flag_pickup_tick)) {
+                want_drop = true;
+                b.juggle_tick = tick + 60;
+                add_avoid(b, carried_obj, tick + 6);
+            }
+        }
+
+        // CTF base standoff & single dropped-objective grabber claim (mp_bots.cpp lines 5251-5266).
+        bot_point goal = destination;
+        bool has_objective = s.objective;
+        auto *tm_self = team_mind_for(s.team);
+        struct { long interest; } interest_guard{NONE};
+        (void)interest_guard;
+        // Bind b.interest via local shadow in a small adapter struct not needed: add interest field?
+        // Instead evaluate the exact @source blocks with a local b_ref.
+        struct InterestBridge {
+            long objective_item;
+            long interest;
+        } ib{b.objective_item, NONE};
+        {
+            auto &b_orig = b;
+            (void)b_orig;
+            auto &b = ib;
+// @source port/app/features/mp_bots.cpp|if (tm_self && has_objective && s.objective && carrying && eng_mode == _game_engine_ctf &&|bot_point launch, landing;
+        }
+
+        // Interact gate for objective item pickup / planted bomb disarm (mp_bots.cpp lines 3139-3156).
+        bool want_interact = false;
+        if (!in_vehicle) {
+            for (int k = 0; k < 16; ++k) {
+                const match_io::Item &it = io->items[k];
+                if (it.kind == 0 || it.state == 0 || it.state == 2)
+                    continue;
+                long id = 16 + k;
+                bool touching = (it.touching & (1u << slot)) != 0;
+                bool eligible = (it.eligible & (1u << slot)) != 0;
+                bool hold_off = is_avoided(b, id, tick);
+                if (it.state == 4 && eng_mode == _game_engine_assault && id == b.objective_item) {
+                    // Disarming enemy bomb planted at our post.
+                    if (!hold_off && (touching || distance(here, goal) < 2.2f)) {
+                        want_interact = true;
+                        break;
+                    }
+                } else if ((it.state == 1 || it.state == 3) && touching && eligible && !hold_off) {
+                    if (id == b.objective_item || !s.objective) {
+                        want_interact = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (s.objective) {
+            out_goal.valid = 1;
+            out_goal.point[0] = goal.x;
+            out_goal.point[1] = goal.y;
+            out_goal.point[2] = goal.z;
+            out_goal.target_player = infer_target_player(me, eng_mode, goal, b.objective_item);
+        }
+        out_goal.interact = want_interact ? 1 : 0;
+        out_goal.drop = want_drop ? 1 : 0;
+    }
+};
+
+static inline void reset_state(State *st) {
+    __builtin_memset(st, 0, sizeof(State));
+    for (int t = 0; t < 8; ++t) {
+        st->team_minds[t].reset();
+        st->squads[t].carrier_unit = NONE;
+        st->squads[t].enemy_carrier_unit = NONE;
+        st->squads[t].ferry_vehicle = NONE;
+        st->squads[t].ferry_driver_unit = NONE;
+    }
+    for (int i = 0; i < 16; ++i) {
+        st->brains[i].stats.slot = i;
+        st->brains[i].stats.unit = NONE;
+        st->brains[i].objective_item = NONE;
+        clear_avoids(st->brains[i]);
+    }
+    st->initialized = 1;
+}
+
+// mp_bots.cpp final stop gate, after the route follower/obstacle avoidance.
+extern "C" void h3_bot_objective_stop(const Goal* goal,const float* pos,int is_retreating,float* fwd,float* side) {
+    struct {bool objective;} s{goal->valid!=0};
+    struct {bot_point goal;} b{{goal->point[0],goal->point[1],goal->point[2]}};
+    struct {struct {float x,y;} move;} a{{*fwd,*side}};
+    bool retreat=is_retreating!=0;
+    bot_point here{pos[0],pos[1],pos[2]};
+// @source port/app/features/mp_bots.cpp|if (s.objective && distance(here, b.goal) < .4f && !retreat) {|block
+    *fwd=a.move.x;
+    *side=a.move.y;
+}
+
+} // namespace objective_bots
+
+extern "C" void h3_objective_bots(const match_io::Frame *io, void *memory, unsigned bot_mask,
+                                  objective_bots::Goal *out) {
+    if (!out)
+        return;
+    for (int i = 0; i < 16; ++i) {
+        out[i].valid = 0;
+        out[i].interact = 0;
+        out[i].drop = 0;
+        out[i].target_player = -1;
+        out[i].point[0] = 0.0f;
+        out[i].point[1] = 0.0f;
+        out[i].point[2] = 0.0f;
+    }
+    if (!io || !memory)
+        return;
+
+    auto *st = reinterpret_cast<objective_bots::State *>(memory);
+    if (io->initialize || !st->initialized) {
+        objective_bots::reset_state(st);
+        if (io->initialize)
+            return;
+    }
+
+    // Only the 8 non-Slayer objective engines produce objective goals.
+    switch (io->engine) {
+    case objective_bots::_game_engine_ctf:
+    case objective_bots::_game_engine_oddball:
+    case objective_bots::_game_engine_king:
+    case objective_bots::_game_engine_vip:
+    case objective_bots::_game_engine_juggernaut:
+    case objective_bots::_game_engine_territories:
+    case objective_bots::_game_engine_assault:
+    case objective_bots::_game_engine_infection:
+        break;
+    default:
+        return;
+    }
+
+    objective_bots::Context ctx(io, st, bot_mask);
+    ctx.update_squads(io->tick);
+    st->last_tick = io->tick;
+
+    int count = io->player_count;
+    if (count < 0) count = 0;
+    if (count > 16) count = 16;
+    for (int i = 0; i < count; ++i) {
+        if ((bot_mask & (1u << i)) == 0)
+            continue;
+        ctx.step_bot(i, out[i]);
+    }
+}
+
+#pragma pop_macro("NONE")

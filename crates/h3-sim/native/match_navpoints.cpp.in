@@ -1,0 +1,620 @@
+// The simulation owns object identities, player views and zone membership.
+// The original controllers decide which navpoints each screen can see.
+// No pointers into a game or user buffer survive h3_nav_update.
+#pragma push_macro("global_tag_instances")
+#pragma push_macro("sqrtf")
+#pragma push_macro("__fsqrts")
+#undef global_tag_instances
+#undef sqrtf
+#undef __fsqrts
+#pragma push_macro("NONE")
+#pragma push_macro("PIN")
+#pragma push_macro("TLS_GAME_TIME_GLOBALS")
+#pragma push_macro("teams_in_hill_from_players_in_hill")
+#undef NONE
+#undef PIN
+#undef TLS_GAME_TIME_GLOBALS
+#undef teams_in_hill_from_players_in_hill
+#define NONE (-1)
+#define PIN(v,a,b) ((v)<(a)?(a):((v)>(b)?(b):(v)))
+namespace match_nav {
+struct real_point3d { float x,y,z; };
+union real_vector3d { struct {float i,j,k;};float n[3]; };
+struct ViewPlayer {
+    real_point3d head;
+    int vehicle,waypoint;
+    float camo;
+    int change_tick,activity;
+    unsigned short tag[4];
+};
+struct Camera{ real_point3d position;real_vector3d forward; };
+struct View {
+    int viewer,tick,target,playing;
+    Camera camera;
+    float minimum,maximum,territory_offset;
+    ViewPlayer players[16];
+};
+static_assert(sizeof(ViewPlayer)==40);
+static_assert(sizeof(View)==692);
+struct player_datum{
+    struct {
+        struct { int team_index; wchar_t name[17]; } host;
+        struct { struct {wchar_t service_tag[4];} appearance; } client;
+    } configuration;
+    int unit_index,dead_unit_index;
+    struct Traits{
+        int marker;
+        const Traits* get_appearance_traits()const{return this;}
+        int get_waypoint_setting()const{return marker;}
+    } traits;
+};
+struct s_game_engine_player_waypoint{long state;int active,ticks;real_point3d position;};
+struct unit_datum {
+    struct { struct {int target_object_index,target_player_index;} targeting;
+             float active_camouflage;int type_change_time; } unit;
+};
+struct item_datum{int owner_relation,unit_object_index;struct{real_point3d bounding_center;}object;};
+struct s_multiplayer_weapon_tracker {int id,weapon_index,carrier_player_index;};
+struct s_multiplayer_object_boundary_geometry_data{
+    struct {real_point3d position;}matrix;
+    int type,index;float height;
+};
+struct c_area {
+    int m_object_index;
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    void get_center(real_point3d *out)const{*out=m_boundary_geometry.matrix.position;}
+    long get_object_index()const{return m_object_index;}
+};
+using c_destination_zone=c_area;
+template <typename T,int N>struct c_area_set{
+    T areas[N]; int count; T* selected;
+    T *begin(){return areas;}
+    T *end(){return areas+count;}
+    T *find_selected_area(){return selected;}
+};
+struct s_territory_data:c_area{int team_designator,flags;};
+struct s_game_engine_globals{
+    s_game_engine_player_waypoint player_waypoints[16];
+    int game_engine_index;
+    int team_mapping[9],defensive_team,assault_variant_flags;
+    c_area_set<c_area,3> goal_areas[9];
+    auto assault_team_areas(){return goal_areas;}
+    int bomb_weapon_flags[9],bytes_f834[9],bomb_reset_timers[9];
+    struct { c_area_set<c_area,1> safe_havens; } infection;
+    struct { c_area_set<c_area,1> areas;unsigned short players_in_hill; } hill;
+    auto &king(){return hill;}
+    struct { c_area_set<c_area,1> destination_zones; } vip_data;
+    auto &vip(){return vip_data;}
+    c_area_set<s_territory_data,8> territories;
+};
+using game_engine_infection_engine_globals=s_game_engine_globals;
+enum { _waypoint_allies=2, _waypoint_everyone=3, _game_team_none=-1, k_maximum_teams=8,
+       _multiplayer_team_designator_none=-1, _multiplayer_team_designator_invalid=-1 };
+using e_game_team=long;using e_multiplayer_team_designator=long;
+struct Time{long time,ticks_per_second;};
+using game_time_globals_definition=Time;
+struct c_chud_navpoint_manager;
+struct Context{
+    View const* view;
+    const match_io::Frame *frame;
+    player_datum players[16];
+    unit_datum units[16];
+    item_datum items[16];
+    s_multiplayer_weapon_tracker trackers[16];
+    s_game_engine_globals state;
+    struct { char* data; } roster;
+    struct {long player_indices[4];} mapping;
+    Time timer;
+    c_chud_navpoint_manager *list;
+    struct { int m_bomb_fuse_time; } variant;
+};
+#if defined(__wasm__)
+static Context *ctx;
+#else
+static thread_local Context *ctx;
+#endif
+static Time *tls_game_time_globals(){return &ctx->timer;}
+#define TLS_GAME_TIME_GLOBALS tls_game_time_globals()
+static long game_time_get(){return ctx->timer.time;}
+static float game_tick_length(){return 1.f/ctx->timer.ticks_per_second;}
+static bool game_engine_in_round(){return ctx->view->playing;}
+static s_game_engine_globals *tls_game_engine_globals(){return &ctx->state;}
+static auto tls_player_mapping_globals(){return &ctx->mapping;}
+static long player_index_from_user_index_render(long){return ctx->view->viewer;}
+static auto tls_player_data(){return &ctx->roster;}
+static auto player_get(void *,long i){return &ctx->players[i];}
+static auto default_player_get(long i){return player_get(nullptr,i);}
+static void *datum_try_and_get_absolute(void *a,long i){return player_get(a,i);}
+static auto object_get(long i){return &ctx->units[i];}
+static auto default_object_get(long i){return object_get(i);}
+static void unit_get_head_position(long i,real_point3d *out){*out=ctx->view->players[i].head;}
+static const real_vector3d up_value{0,0,1},*global_up3d=&up_value;
+static void default_point_from_line3d(real_point3d *p,const real_vector3d *v,float t,real_point3d *out){
+    *out={p->x+v->i*t,p->y+v->j*t,p->z+v->k*t};
+}
+static bool default_voice_lifecycle_in_game(){return false;}
+static bool voice_player_is_talking(unsigned short){return false;}
+static long default_game_time_get(){return game_time_get();}
+static long default_game_seconds_integer_to_ticks(long n){return n*ctx->timer.ticks_per_second;}
+struct c_player_in_game_iterator{
+    int i;
+    void begin(){i=-1;}
+    bool next(){return ++i<ctx->frame->player_count;}
+    int get_index()const{return i;}
+    player_datum *get_datum()const{return default_player_get(i);}
+};
+struct c_player_with_unit_iterator:c_player_in_game_iterator{
+    bool next(){while(c_player_in_game_iterator::next())if(get_datum()->unit_index>=0)return true;return false;}
+};
+static void ustrnzcpy(wchar_t *out,const wchar_t *s,int n){
+    int i=0;for(;i<n-1 && s[i];++i) out[i]=s[i];out[i]=0;
+}
+static void ustrnzcpy_inline(wchar_t *out,const wchar_t *s,int n){ustrnzcpy(out,s,n);}
+template<int N> struct c_static_wchar_string{
+    wchar_t buf[N];
+    wchar_t* get_buffer(){return buf;}
+    const wchar_t* get_string(){return buf;}
+    void copy_to(wchar_t *out,int n)const{ustrnzcpy(out,buf,n);}
+    void print(const wchar_t *,int v) {
+        unsigned n=v<0?-unsigned(v):unsigned(v);int i=0;
+        if(v<0)buf[i++]=L'-';
+        int start=i;do{buf[i++]=wchar_t(L'0'+n%10);n/=10;}while(n && i<N-1);
+        for(int a=start,b=i-1;a<b;++a,--b){auto c=buf[a];buf[a]=buf[b];buf[b]=c;} buf[i]=0;
+    }
+};
+struct s_chud_navpoint{
+    int object_index,type,icon,state;
+    unsigned flags;
+    float scale;
+    wchar_t name[4];
+    real_point3d position;
+};
+static void players_chud_submit_navpoint(long,s_chud_navpoint *);
+struct DataRef { void submit_navpoint(s_chud_navpoint *p){players_chud_submit_navpoint(0,p);} };
+struct Sink {DataRef m_navpoint_manager;};
+static Sink *chud_persistent_user_data(){static Sink s;return &s;}
+static bool player_is_vip(long p,int){return ctx->frame->players[p].role==2;}
+static bool player_is_juggernaut(long p){return ctx->frame->players[p].role==3;}
+static bool player_is_zombie(long p){int r=ctx->frame->players[p].role;return r==4 || r==6;}
+static auto game_engine_multiplayer_weapon_get(short id) -> const s_multiplayer_weapon_tracker*{
+    return id>=0 && id<16 && ctx->frame->items[id].state ? ctx->trackers+id:nullptr;
+}
+static long game_engine_get_carried_multiplayer_weapon_index(long p,long type){
+    for (int i=0;i<16;++i) {
+        const auto &it=ctx->frame->items[i];
+        if(it.state==2&&it.carrier==p&&(it.kind==2 ? 2:1)==type)return ctx->trackers[i].weapon_index;
+    }
+    return -1;
+}
+struct c_game_engine {
+    virtual bool team_is_enemy(e_game_team team,e_game_team other_team)const;
+    bool should_draw_nav_point(long,long)const;
+    virtual bool build_player_nav_point(long,long,long,bool,s_chud_navpoint*)const;
+    virtual void submit_nav_points(long,long)const;
+};
+// Use the role-aware game team relationship already produced by the engine.
+// @source source/game/game_engine_default.cpp|bool c_game_engine::team_is_enemy(e_game_team team, e_game_team other_team) const|}
+struct PlayerView:c_game_engine {
+    bool team_is_enemy(long a,long b)const override{
+        const auto &me=ctx->frame->players[ctx->view->viewer];
+        return me.enemies==-1||b<0||b>=16?c_game_engine::team_is_enemy(a,b):((me.enemies>>b)&1)!=0;
+    }
+};
+// Both functions dispatch the virtual helper on each active engine.
+// @source source/game/game_engine_default.cpp|bool c_game_engine::should_draw_nav_point(long user_index, long player_index) const|}
+// @source source/game/game_engine_default.cpp|bool c_game_engine::build_player_nav_point(long user_index, long player_index, long target_player_index,|}
+// @source source/game/players.cpp|void c_game_engine::submit_nav_points(long user_index, long target_player_index) const|}
+#define H3_NAV_ENGINE(Name) struct c_##Name##_engine:PlayerView { \
+    void submit_nav_points(long,long)const override;
+#define H3_NAV_BADGE(Name) H3_NAV_ENGINE(Name) \
+    bool build_player_nav_point(long,long,long,bool,s_chud_navpoint*)const override; };
+H3_NAV_BADGE(assault)
+H3_NAV_BADGE(ctf)
+H3_NAV_BADGE(oddball)
+H3_NAV_BADGE(vip)
+H3_NAV_BADGE(juggernaut)
+H3_NAV_ENGINE(territories) };
+H3_NAV_ENGINE(king) };
+H3_NAV_ENGINE(infection) };
+#undef H3_NAV_ENGINE
+#undef H3_NAV_BADGE
+
+static auto ctf_player_get(long i){return default_player_get(i);}
+static auto assault_player_get(long i){return default_player_get(i);}
+static auto juggernaut_player_get(long i){return default_player_get(i);}
+static auto territories_player_datum_get(long i){return default_player_get(i);}
+static long ctf_object_get_ultimate_parent(long i) {
+    int id=ctx->view->players[i].vehicle;
+    return id<0?i:16+id;
+}
+static auto ctf_globals_get(){return &ctx->state;}
+static auto assault_shared_globals(){return &ctx->state;}
+static auto get_juggernaut_spawn_state(){return &ctx->state.hill;}
+static auto territories_globals(){return &ctx->state.territories;}
+static bool side_switch_ctf(){return ctx->frame->options[2]==1;}
+static bool assault_side_switch(){return ctx->frame->options[1]==1;}
+static bool assault_neutral_flag(){return ctx->frame->options[1]==2;}
+static bool assault_player_has_bomb(long i){return game_engine_get_carried_multiplayer_weapon_index(i,1)!=NONE;}
+// The simulation exports zone.owner after mapping designators for this round.
+static long game_engine_team_index_to_team_designator(long i){return i;}
+static bool game_engine_is_team_active(long i) {
+    for (int p=0;p<ctx->frame->player_count;++p) if(ctx->frame->players[p].team==i)return true;
+    return false;
+}
+static int ctf_player_index_from_user_index(long i){return player_index_from_user_index_render(i);}
+static int vip_player_index_from_user_index(long i){return player_index_from_user_index_render(i);}
+static int juggernaut_player_index_from_user_index(long i){return player_index_from_user_index_render(i);}
+static int king_nav_player_index(long i){return player_index_from_user_index_render(i);}
+static int assault_navpoint_player_from_user(long i){return player_index_from_user_index_render(i);}
+static auto ctf_object_get(long i){return ctx->items+(i-16);}
+static auto oddball_nav_object_get(long i){return ctf_object_get(i);}
+static auto ctf_chud_submit_navpoint(long i,s_chud_navpoint *p){players_chud_submit_navpoint(i,p);}
+static auto assault_chud_submit_navpoint(long i,s_chud_navpoint *p){players_chud_submit_navpoint(i,p);}
+// These three routines use an unsalted destination ordinal. Player datums
+// have a salt in the engine, while our packed roster uses small slot indices.
+// Keep the two ranges disjoint before the manager does its persistent ID lookup.
+static void destination_submit(long i,const s_chud_navpoint *p){
+    auto destination=*p;
+    destination.object_index+=64;
+    players_chud_submit_navpoint(i,&destination);
+}
+static auto territories_chud_submit_navpoint(long i,s_chud_navpoint *p){destination_submit(i,p);}
+static auto juggernaut_chud_submit_navpoint(long i,s_chud_navpoint *p){destination_submit(i,p);}
+static auto vip_chud_submit_navpoint(long i,s_chud_navpoint *p){destination_submit(i,p);}
+static void object_get_origin(long i,real_point3d* result){*result=ctf_object_get(i)->object.bounding_center;}
+static bool point_in_multiplayer_object_boundary(const real_point3d *p,const s_multiplayer_object_boundary_geometry_data *b) {
+    // A planted bomb is attached to exactly one of these goal posts.
+    auto i=((const c_area *)b)->m_boundary_geometry.index;
+    for(int k=0;k<9;k++)if(ctx->frame->planted_zones[k]==i && ctx->frame->items[k].state==4){
+        auto pos=ctx->frame->items[k].pos;
+        if(pos[0]==p->x && pos[1]==p->y && pos[2]==p->z)return true;
+    }
+    return false;
+}
+static int assault_find_bomb_placed_post_team_designator(long weapon,c_area**){
+    int z=ctx->frame->planted_zones[weapon-16];
+    return z>=0 && z<ctx->frame->zone_count ? ctx->frame->zones[z].owner : -1;
+}
+#define g_assault_variant (&ctx->variant)
+// @source source/game/game_engine_assault.cpp|static __forceinline bool assault_weapon_tracker_dropped(const s_multiplayer_weapon_tracker *tracker)|}
+// @source source/game/game_engine_assault.cpp|static __forceinline bool assault_bomb_armed(const s_game_engine_globals *globals, long bomb_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool ctf_player_has_flag(long player_index)|}
+// @source source/game/game_engine_ctf.cpp|bool player_is_helping_flag_carrier(long player_index)|}
+// @source source/game/game_engine_ctf.cpp|extern "C" bool game_engine_ctf_team_has_flag_carrier(long team_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_item_get_position_even_if_in_inventory(long item_index,|}
+// @source source/game/game_engine_ctf.cpp|bool ctf_engine_build_flag_nav_point(s_chud_navpoint *navpoint, long object_index, bool carried, bool at_home,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void ctf_engine_build_goal_nav_point(s_chud_navpoint *navpoint, long object_index, bool has_flag,|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::build_player_nav_point(long user_index, long player_index, long target_player_index, bool target,|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::submit_nav_points(long user_index, long target_player_index) const|}
+// @source source/game/game_engine_assault.cpp|bool c_assault_engine::build_player_nav_point(long user_index, long player_index, long target_player_index, bool target,|}
+// @source source/game/game_engine_assault.cpp|void c_assault_engine::submit_nav_points(long user_index, long target_player_index) const|}
+#undef g_assault_variant
+// @source source/game/game_engine_oddball.cpp|bool c_oddball_engine::build_player_nav_point(long user_index, long player_index, long target_player_index, bool target,|}
+// @source source/game/game_engine_oddball.cpp|void c_oddball_engine::submit_nav_points(long user_index, long player_index) const|}
+// @source source/game/game_engine_vip.cpp|void c_vip_engine::submit_nav_points(long user_index, long target_player_index) const|}
+// @source source/game/game_engine_vip.cpp|bool c_vip_engine::build_player_nav_point(long user_index, long player_index, long target_player_index, bool target,|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::submit_nav_points(long user_index, long target_player_index) const|}
+// @source source/game/game_engine_juggernaut.cpp|bool c_juggernaut_engine::build_player_nav_point(long user_index, long player_index, long target_player_index,|}
+// @source source/interface/chud/chud_navpoints.cpp|void c_infection_engine::submit_nav_points(long user_index, long target_player_index) const|}
+#define player_data tls_player_data()
+static bool player_in_multiplayer_object_boundary(long p,const s_multiplayer_object_boundary_geometry_data* b) {
+    int index=((const c_area*)b)->m_boundary_geometry.index;
+    return (ctx->frame->zones[index].inside>>p)&1;
+}
+static long count_bits(unsigned short n){return __builtin_popcount(n);}
+// @source source/game/game_engine_king.cpp|unsigned short teams_in_hill_from_players_in_hill(unsigned short players_in_hill)|}
+// @source source/game/game_engine_king.cpp|static __forceinline float king_nav_height(const c_area *area)|}
+// @source source/game/game_engine_king.cpp|static __forceinline void king_nav_center(const c_area *area, real_point3d *point)|}
+#define teams_in_hill_from_players_in_hill match_nav::teams_in_hill_from_players_in_hill
+// @source source/game/game_engine_king.cpp|void c_king_engine::submit_nav_points(long user_index, long player_index) const|}
+#undef teams_in_hill_from_players_in_hill
+#undef player_data
+struct territories_global_definition{long globals_index;};
+struct territories_globals_tag{
+    struct Runtime{struct Multiplayer{float territory_navpoint_offset;}*multiplayer;} *runtime;
+};
+struct Tag{void* definition;};
+static int datum_index_to_absolute_index(int i){return i&65535;}
+// @source source/game/game_engine_territories.cpp|float blink(float minimum, float maximum, float frequency)|}
+// @source source/game/game_engine_territories.cpp|static const float k_territories_navpoint_frequency|static __forceinline void territories_navpoint_point_from_line
+static void territories_navpoint_get_center(const c_area* area,real_point3d *center) {
+    territories_globals_tag::Runtime::Multiplayer values{ctx->view->territory_offset};
+    territories_globals_tag::Runtime active{&values};
+    territories_globals_tag tag{&active};
+    territories_global_definition def{0};
+    Tag global_tag_instances[]={{&tag}};
+    auto *global_game_globals=&def;
+// @source source/game/game_engine_territories.cpp|*center = area->m_boundary_geometry.matrix.position;|static __forceinline void territories_chud_submit_navpoint
+// @source source/game/game_engine_territories.cpp|void c_territories_engine::submit_nav_points(long user_index, long target_player_index) const|}
+
+// The persistent portion has no pointers. Browser glyphs use UTF-16. Keep
+// compiler-native wchar_t here so the two imported structs overlay on both ABIs.
+struct c_chud_navpoint_manager{
+    struct s_managed_navpoint {
+        long id,arrow_index,icon_index,color_type;
+        unsigned long flags;
+        float alpha; wchar_t text[4]; real_point3d position;
+        bool valid;long time; float scale;
+        long state,count;float progress;
+    };
+    static_assert(__builtin_offsetof(s_managed_navpoint,valid)==sizeof(s_chud_navpoint));
+    s_managed_navpoint navpoints[20];
+    long selected_player_index;
+    wchar_t text[17];
+    float text_progress,text_width;
+    long selected_index;
+    float distance_progress;
+    wchar_t distance_text[10];
+    float distance_width,distance_index;
+    void submit_navpoint(s_chud_navpoint *p);
+    long determine_distanced_navpoint(long user_index);
+    void update(long user_index);
+    static unsigned long get_managed_navpoint_arrow_color(s_managed_navpoint *);
+    static unsigned long get_managed_navpoint_text_color(s_managed_navpoint *);
+    void submit_scripted_navpoints(long){} // no campaign scripting
+    float distance_m;
+};
+static_assert(sizeof(c_chud_navpoint_manager)<=2048);
+static void players_chud_submit_navpoint(long,s_chud_navpoint *p){
+    ctx->list->submit_navpoint(p);
+}
+static void memcpy(void *a,const void*b,unsigned long n){ __builtin_memcpy(a,b,n); }
+static const Camera *observer_get_camera(long){return &ctx->view->camera;}
+static const float k_pi_global=3.1415927f,k_real_zero=0.f,k_real_one=1.f,k_real_epsilon=0.0001f;
+static float fabsf(float x){return __builtin_fabsf(x);}
+static float sqrtf(float x){return __builtin_sqrtf(x);}
+static float __fsqrts(float x){return __builtin_sqrtf(x);}
+static float real_pin(float v,float a,float b){return PIN(v,a,b);}
+extern "C" float h3_acos(float);
+static float acosf(float x){return h3_acos(x);}
+static double acos(double x){return h3_acos((float)x);}
+static float dot_product3d(const real_vector3d *a,const real_vector3d *b){return a->i*b->i+a->j*b->j+a->k*b->k;}
+static float magnitude_squared3d(const real_vector3d *a){return dot_product3d(a,a);}
+static real_vector3d *vector_from_points3d(const real_point3d *a,const real_point3d *b,real_vector3d *v){
+    *v={b->x-a->x,b->y-a->y,b->z-a->z};return v;
+}
+static float distance3d(const real_point3d *a,const real_point3d *b){real_vector3d d;return sqrtf(magnitude_squared3d(vector_from_points3d(a,b,&d)));}
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+// @source source/math/real_math.cpp|static __forceinline float real_math_arccosine_clamped(float x)|}
+// @source source/math/real_math.cpp|float angle_between_vectors3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/interface/chud/chud_navpoints.cpp|void c_chud_navpoint_manager::submit_navpoint(s_chud_navpoint *navpoint)|}
+// @source source/interface/chud/chud_navpoints.cpp|long c_chud_navpoint_manager::determine_distanced_navpoint(long user_index)|}
+
+struct chud_table_row {float navpoint_minimum_scale,navpoint_maximum_scale;};
+struct Adapter{
+    struct {long game_mode;}options;
+    struct {Camera result;}blocks[1];
+    chud_table_row rows[1];
+    const c_game_engine *engines[11];
+};
+#if defined(__wasm__)
+static Adapter *adapter;
+#else
+static thread_local Adapter *adapter;
+#endif
+#define g_observer_globals adapter
+#define game_engines adapter->engines
+#define chud_globals adapter
+static auto tls_game_globals(){return adapter;}
+static auto current_game_engine(){return adapter->engines[ctx->frame->engine];}
+static long chud_get_user_skin_index(long){return 0;}
+static long player_aim_assist_get_player_under_crosshair(long){return ctx->view->target;}
+static void chud_navpoint_manager_submit_player_navpoints(c_chud_navpoint_manager*,long,long){}
+template<class T>static T* datum_get(void* a,long i){return player_get(a,i);}
+static const wchar_t *k_two_string_format=L"%s%s", *k_minus_sign_string=L"-";
+// CHUD's UTF and glyph rasterization live in the web font pack. The update
+// controller only tests nonempty width. The actual widths are measured at draw.
+static float chud_draw_get_string_width(long,const wchar_t *s){return *s?1.f:0.f;}
+static void usnzprintf(wchar_t *out,int n,const wchar_t *,const wchar_t *name,const wchar_t *){
+    ustrnzcpy(out,name,n);
+}
+static void usnzprintf(wchar_t *out,int,const wchar_t *,double meters){
+    ctx->list->distance_m=(float)meters;out[0]=L'0';out[1]=0;
+}
+// @source source/interface/chud/chud_navpoints.cpp|void c_chud_navpoint_manager::update(long user_index)|}
+#undef chud_globals
+#undef g_observer_globals
+#undef game_engines
+
+struct Skin{int skin_index;};
+static Skin g_chud_draw_globals{};
+static unsigned long chud_draw_get_skin_color(long,long index){return (unsigned long)index;}
+// @source source/interface/chud/chud_draw.cpp|unsigned long c_chud_navpoint_manager::get_managed_navpoint_arrow_color(s_managed_navpoint *navpoint)|}
+// @source source/interface/chud/chud_draw.cpp|unsigned long c_chud_navpoint_manager::get_managed_navpoint_text_color(s_managed_navpoint *navpoint)|}
+struct Output {
+    int id,arrow,icon,arrow_color,text_color,show_arrow;
+    float alpha,scale,distance_m,distance_progress,selected_progress;
+    real_point3d point;
+    unsigned short label[4];
+};
+static_assert(sizeof(Output)==64);
+static void area_from_zone(c_area *a,const match_io::Zone &z,int i){
+    a->m_object_index=32+i;
+    auto &g=a->m_boundary_geometry;
+    g.matrix.position={z.pos[0],z.pos[1],z.pos[2]};
+    g.type=z.shape;g.index=i;g.height=z.positive_height;
+}
+static void bind(Context &c,const match_io::Frame &io,const View& v) {
+    c.view=&v;c.frame=&io;c.timer={v.tick,30};
+    c.roster.data=(char*)c.players;c.mapping.player_indices[0]=v.viewer;
+    for(int i=0;i<io.player_count;i++) {
+        auto &p=c.players[i];const auto &row=v.players[i];
+        p.unit_index=io.players[i].alive?i:NONE;
+        p.dead_unit_index=!io.players[i].alive && row.change_tick>=0?i:NONE;
+        p.configuration.host.team_index=io.players[i].team;
+        p.configuration.host.name[0]=L' '; // name is looked up by stable roster slot in the HUD
+        p.traits.marker=row.waypoint;
+        for(int j=0;j<4;j++)p.configuration.client.appearance.service_tag[j]=row.tag[j];
+        c.units[i].unit={ {NONE,NONE},row.camo,row.change_tick };
+        c.state.player_waypoints[i].state=row.activity;
+    }
+    c.state.game_engine_index=io.engine;
+    c.state.defensive_team=io.defending;
+    c.state.assault_variant_flags=io.options[1];
+    c.variant.m_bomb_fuse_time=io.options[8];
+    for(int i=0;i<16;i++) {
+        auto &it=io.items[i];
+        c.trackers[i]={i,16+i,it.carrier};
+        c.items[i]={it.state==2,it.carrier,{{it.pos[0],it.pos[1],it.pos[2]}}};
+        if(i<9){
+            c.state.bomb_weapon_flags[i]=it.state==4?4:0;
+            c.state.bomb_reset_timers[i]=io.bomb_reset_timers[i];
+            c.state.bytes_f834[i]=it.state==3;
+            c.state.team_mapping[i]=i;
+        }
+    }
+    for(int i=0;i<io.zone_count;++i){
+        auto &z=io.zones[i];
+        if(!z.active)continue;
+        if(z.kind==17 && z.owner>=0 && z.owner<9) {
+            auto &goals=c.state.goal_areas[z.owner];
+            if(goals.count<3)area_from_zone(goals.areas+goals.count++,z,i);
+        }
+        if(z.kind==18||z.kind==19||z.kind==22||z.kind==23){
+            auto &set=z.kind==19?c.state.infection.safe_havens:
+                      z.kind==22?c.state.vip_data.destination_zones:c.state.hill.areas;
+            set.count=1;set.selected=set.areas;
+            area_from_zone(set.selected,z,i);
+            c.state.hill.players_in_hill=(unsigned short)z.inside;
+        }
+    }
+    for(int i=0;i<io.territory_count && i<8;i++){
+        int z=io.territories[i][0];
+        if(z<0||z>=io.zone_count)continue;
+        auto &areas=c.state.territories;auto &t=areas.areas[areas.count++];
+        t.flags=io.territories[i][1];t.team_designator=io.zones[z].owner<0?8:io.zones[z].owner;
+        area_from_zone(&t,io.zones[z],z);
+    }
+}
+extern "C" int h3_nav_update(const match_io::Frame *io,const View *v,c_chud_navpoint_manager *m,int reset,Output *out) {
+    if(!io||!v||!m||!out||io->engine<1||io->engine>10||v->viewer<0||v->viewer>=io->player_count||
+      io->player_count>16||io->zone_count>32||v->target>=io->player_count||v->target<-1)return 0;
+    if(reset){
+        *m={};m->selected_player_index=NONE;m->selected_index=NONE;m->distance_index=-1.f;
+    }
+    Context c{};bind(c,*io,*v);c.list=m;ctx=&c;
+    c_ctf_engine ctf; c_oddball_engine ball; c_king_engine hill; c_assault_engine assault;
+    c_vip_engine vip; c_juggernaut_engine jugg; c_territories_engine terr; c_infection_engine inf;
+    PlayerView slayer;
+    Adapter active{{2},{{v->camera}},{{v->minimum,v->maximum}},
+        {nullptr,&ctf,&slayer,&ball,&hill,nullptr,&vip,&jugg,&terr,&assault,&inf}};
+    adapter=&active;
+    m->update(0);
+    adapter=nullptr;ctx=nullptr;
+    int count=0;
+    for(int i=0;i<20;i++) {
+        auto *navpoint=&m->navpoints[i]; if(!navpoint->valid)continue;
+        auto &o=out[count++];
+        o.id=navpoint->id;o.point=navpoint->position;
+        o.arrow=navpoint->arrow_index;o.icon=navpoint->icon_index;
+        o.arrow_color=(int)m->get_managed_navpoint_arrow_color(navpoint);
+        o.text_color=(int)m->get_managed_navpoint_text_color(navpoint);
+        o.alpha=navpoint->alpha*navpoint->progress;o.scale=navpoint->scale;
+        o.distance_m=m->distance_m;
+        o.distance_progress=m->distance_index==i?m->distance_progress:0;
+        o.selected_progress=m->selected_index==i?m->text_progress:0;
+        o.show_arrow=(navpoint->flags&1)!=0||navpoint->state!=NONE; // chud_draw_navpoints, one screen
+        for(int j=0;j<4;j++)o.label[j]=(unsigned short)navpoint->text[j];
+    }
+    return count;
+}
+} // namespace match_nav
+#pragma pop_macro("teams_in_hill_from_players_in_hill")
+#pragma pop_macro("TLS_GAME_TIME_GLOBALS")
+#pragma pop_macro("PIN")
+#pragma pop_macro("NONE")
+
+// CHUD world-to-screen tracker. The Canvas overlay is already in display
+// pixels so keep the coordinates just before the inverse curved-HUD pass.
+#pragma push_macro("__assume")
+#undef __assume
+#define __assume(x) ((void)0)
+namespace match_nav {
+extern "C" float h3_sin(float),h3_cos(float),h3_atan2(float,float);
+static float arctangent(float y,float x){return h3_atan2(y,x);}
+static float cosine(float x){return h3_cos(x);}
+static float sine(float x){return h3_sin(x);}
+static double cos(double x){return cosine((float)x);}
+static double fabs(double x){return __builtin_fabs(x);}
+struct real_euler_angles2d{float yaw,pitch;};
+const float k_player_control_half_turn=k_pi_global,k_player_control_full_turn=k_pi_global*2.f;
+// @source source/math/real_math.cpp|real_vector3d *vector3d_from_euler_angles2d(real_vector3d *vector, const real_euler_angles2d *angles)|}
+// @source source/math/real_math.cpp|real_euler_angles2d *euler_angles2d_from_vector3d(real_euler_angles2d *angles, const real_vector3d *vector)|}
+// @source source/interface/chud/chud.cpp|float g_chud_turn_yaw_wrap =|static __forceinline unsigned long chud_random_value
+struct real_point2d {float x,y;};
+struct rectangle2d{short x0,y0,x1,y1;};
+struct render_camera {
+    real_point3d position;
+    real_vector3d forward;
+    float near_clip;
+    rectangle2d window_pixel_bounds,display_pixel_bounds;
+};
+struct render_projection{
+    const float *world_to_view;
+    float projection_matrix[4][4];
+};
+static void set_real_point2d(real_point2d *p,float x,float y){*p={x,y};}
+static bool chud_draw_real_is_finite(float x){return __builtin_isfinite(x);}
+// @source source/interface/chud/chud_draw.cpp|extern "C" bool chud_draw_try_and_get_screen_point(const render_camera *camera, const render_projection *projection,|}
+struct c_player_view{
+    render_camera rasterizer_camera;
+    render_projection rasterizer_projection;
+    int view_index;
+    static c_player_view *get_current();
+};
+struct c_chud_point_tracker{
+    bool m_valid,m_behind;
+    real_point3d m_world_position;
+    float m_turn_direction,m_offscreen_amount;
+    real_point2d m_screen_position,m_position;
+};
+#if defined(__wasm__)
+static c_player_view *active_view;
+#else
+static thread_local c_player_view *active_view;
+#endif
+c_player_view *c_player_view::get_current(){return active_view;}
+static real_euler_angles2d *chud_draw_view_reference_get(long){return nullptr;}
+static const float g_tiled_render_x_offset=0,g_tiled_render_y_offset=0,g_tiled_render_x_scale=1,g_tiled_render_y_scale=1;
+static void matrix4x3_transform_vector(const float **m,real_vector3d *v,real_vector3d *p){
+    // The renderer passes a column-major WebGL observer view.
+    const auto *a=*m;
+    *p={a[0]*v->i+a[4]*v->j+a[8]*v->k,a[1]*v->i+a[5]*v->j+a[9]*v->k,a[2]*v->i+a[6]*v->j+a[10]*v->k};
+}
+static void chud_draw_screen_point_to_virtual(real_point2d *,short,short){}
+struct s_chud_draw_globals{float width,height;};
+struct c_curved_hud_test{void inverse_transform(real_point2d *,float *,float *){}}; // unused for a flat overlay
+#define g_chud_draw_globals flat
+static s_chud_draw_globals flat{};
+// @source source/interface/chud/chud_draw.cpp|extern "C" void chud_point_tracker_update_screen_position(c_chud_point_tracker *tracker, float maximum_distance)|}
+#undef g_chud_draw_globals
+extern "C" void h3_nav_project(float *buf,int count){
+    if(count<0||count>20)return;
+    c_player_view v{};active_view=&v;
+    auto &cam=v.rasterizer_camera;
+    cam.position={buf[16],buf[17],buf[18]};
+    cam.forward={-buf[2],-buf[6],-buf[10]};
+    cam.near_clip=buf[19];
+    cam.window_pixel_bounds={0,0,(short)buf[20],(short)buf[21]};
+    cam.display_pixel_bounds=cam.window_pixel_bounds;
+    auto &proj=v.rasterizer_projection;
+    proj.world_to_view=buf;
+    proj.projection_matrix[0][0]=buf[22];proj.projection_matrix[1][1]=buf[23];
+    for (int i=0;i<count;i++){
+        auto row=buf+24+i*8;
+        c_chud_point_tracker t{};
+        t.m_valid=true;t.m_turn_direction=row[3];
+        t.m_world_position={row[0],row[1],row[2]};
+        // chud_draw_navpoints prepares arrow-bearing labels within the
+        // original 80% ellipse and leaves other icons at projected depth.
+        chud_point_tracker_update_screen_position(&t,row[4]!=0?0.8f:0.0f);
+        row[3]=t.m_turn_direction;row[5]=t.m_screen_position.x;row[6]=t.m_screen_position.y;
+        row[7]=t.m_offscreen_amount;
+    }
+    active_view=nullptr;
+}
+} // namespace match_nav
+#pragma pop_macro("__assume")
+#pragma pop_macro("__fsqrts")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("global_tag_instances")

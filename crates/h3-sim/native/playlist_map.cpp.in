@@ -1,0 +1,161 @@
+// MCC hopper placement streams. The packed quota field in MCC is a scenario
+// palette (class, row) instead of the cache's tag index. The web host supplies
+// that palette along with the selected scenario only.
+namespace network_action {
+#pragma push_macro("fabsf")
+#pragma push_macro("memcpy")
+#pragma push_macro("memset")
+#undef fabsf
+#undef memcpy
+#undef memset
+#define fabsf __builtin_fabsf
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+static double sin(double angle) { return h3_sin((float)angle); }
+static double cos(double angle) { return h3_cos((float)angle); }
+// @source source/memory/bitstream.cpp|const float k_bitstream_pi =|;
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(const real_vector3d *a,|}
+// @source source/memory/bitstream.cpp|void c_bitstream::axes_compute_reference_internal(|}
+// @source source/memory/bitstream.cpp|static __forceinline real_vector3d *bitstream_rotate_vector(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::angle_to_axes_internal(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::read_string_wchar(|}
+// @source source/memory/bitstream.cpp|void c_bitstream::read_axes(|}
+// @source source/math/real_math_types.h|union real_point3d|}
+;
+struct real_bounds { float lower,upper; };
+// @source source/math/real_math_types.h|union real_rectangle3d|}
+;
+// @source source/math/real_math.cpp|void dequantize_real_point3d(|}
+// Map streams always pass their own bounds to simulation_read_quantized_position.
+static void simulation_encoding_get_world_bounds(real_rectangle3d *) { __builtin_trap(); }
+// @source source/simulation/simulation_encoding.cpp|void simulation_read_quantized_position(|}
+
+namespace playlist {
+using e_object_type = int;
+using e_game_engine_type = int;
+struct s_saved_game_item_metadata_packed {
+    unsigned __int64 unique_id,author_id,size_in_bytes,date,game_id;
+    unsigned short name[16],campaign_insertion_point;
+    char description[128],author[16];
+    int file_type,length_seconds,campaign_id,map_id,game_engine_type,campaign_difficulty;
+    bool author_is_online;
+};
+// @source source/saved_games/saved_game_files.cpp|void saved_game_files_decode_metadata(|}
+// @source source/game/map_variant.h|enum e_variant_object_placement_flags|}
+;
+// @source source/game/map_variant_object_properties_types.h|enum e_scenario_game_engine|struct s_variant_multiplayer_object_properties_definition
+template<class E,class T,int N> struct c_flags {
+    T bits;
+    void clear() { bits = 0; }
+    void set_unsafe(T b) { bits = b; }
+    bool test(E b) const { return (bits & (1u << b)) != 0; }
+    bool is_empty() const { return bits == 0; }
+    void set(E b, bool on) { bits = on ? bits | (1u << b) : bits & ~(1u << b); }
+};
+template<class E,class T,int L,int H> using c_enum = T;
+// @source source/game/map_variant_object_properties_types.h|struct s_variant_multiplayer_object_properties_definition|}
+;
+struct c_object_identifier {
+    long m_unique_id;
+    short m_origin_bsp_index;
+    char m_type;
+    signed char m_source;
+// @source source/objects/object_types.h|__forceinline void clear()|block
+};
+// @source source/game/map_variant.h|struct s_variant_object_datum|}
+;
+// @source source/items/items.cpp|void variant_object_datum_initialize(s_variant_object_datum *datum)|}
+// @source source/items/items.cpp|s_variant_object_datum::s_variant_object_datum()|}
+// @source source/game/map_variant.h|struct s_variant_quota|}
+;
+static_assert(sizeof(c_object_identifier)==8 && sizeof(s_variant_quota)==12 &&
+    sizeof(s_variant_multiplayer_object_properties_definition)==24);
+struct c_map_variant {
+    s_saved_game_item_metadata_packed m_metadata;
+    short m_version, m_number_of_scenario_objects, m_number_of_variant_objects, m_number_of_placeable_object_quotas;
+    int m_original_map_signature_hash, map_id, m_game_engine_subtype;
+    bool m_built_in;
+    real_rectangle3d m_bounds;
+    float m_maximum_budget,m_spent_budget;
+    s_variant_object_datum objects[640];
+    short object_type_start[14];
+    s_variant_quota quotas[256];
+};
+static unsigned long byte_swap_long(unsigned long word) { return __builtin_bswap32(word); }
+// @source source/scenario/scenario_map_variant.cpp|static __forceinline void scenario_map_variant_swap_long(|void c_map_variant::encode(
+// @source source/scenario/scenario_map_variant.cpp|static __forceinline void scenario_map_variant_read_small_raw_data(|}
+#define simulation_read_quantized_position network_action::simulation_read_quantized_position
+// @source source/scenario/scenario_map_variant.cpp|extern "C" unsigned char map_variant_decode(c_map_variant *map_variant, c_bitstream *packet)|}
+#undef simulation_read_quantized_position
+
+// network_session_interface.cpp::map_variant_is_valid checks the Xbox cache
+// signature and version 12. The installed MCC hopper uses version 13. Check
+// its map id, version, section counts, byte length and palette at this boundary.
+using s_map_variant_validation = c_map_variant;
+static bool map_variant_is_valid(const c_map_variant *v) { return v->m_version == 13 && v->map_id != -1; }
+// @source source/scenario/scenario_map_variant.cpp|bool map_variant_can_create_scenario_object(c_map_variant|}
+
+struct Placement {
+    int source, palette;
+    float position[3], forward[3], up[3];
+    int flags, engines, spawn_rate, spare_clips, team;
+};
+static_assert(sizeof(Placement)==64);
+extern "C" int h3_playlist_decode(const unsigned char *bytes, int size, int map_id,
+                                    int vehicles, int weapons, int equipment, Placement *out) {
+    // Fully stage the stream including a guard for the bit reader's last
+    // word. Even a malformed maximum-length 640-slot decode fits in 32 KiB.
+    alignas(8) unsigned char scratch[32768] = {};
+    if (!bytes || !out || size < 1 || size > 32760) return -1;
+    memcpy(scratch, bytes, size);
+    c_bitstream packet;
+    bitstream_construct(&packet, scratch, sizeof(scratch));
+    packet.begin_reading();
+    c_map_variant v{};
+    bool decoded = map_variant_decode(&v, &packet);
+    long bits = packet.m_current.current_memory_bit_position;
+    packet.finish_reading();
+    if (!decoded || packet.m_error_occurred || (bits+7)/8 != size ||
+        !map_variant_is_valid(&v) || v.map_id != map_id ||
+        v.m_number_of_scenario_objects > v.m_number_of_variant_objects) return -2;
+    int first_equipment = vehicles + weapons;
+    int first_scenery = first_equipment + equipment;
+    if (v.object_type_start[1] != 0 || v.object_type_start[2] != vehicles ||
+        v.object_type_start[3] != first_equipment || v.object_type_start[6] != first_scenery ||
+        first_scenery > v.m_number_of_scenario_objects) return -3;
+    int n = 0;
+    for (int j=0; j<v.m_number_of_variant_objects; ++j) {
+        const auto &slot = v.objects[j];
+        bool scenario = j < v.m_number_of_scenario_objects;
+        if (scenario) {
+            if (j >= first_scenery) continue;
+            int type = j < vehicles ? 1 : j < first_equipment ? 2 : 3;
+            if (!map_variant_can_create_scenario_object(&v,type,j-v.object_type_start[type],nullptr)) continue;
+        } else if (!slot.flags.test(_variant_object_placement_occupied_slot_bit) ||
+                   slot.flags.test(_variant_object_placement_scenario_object_removed_bit)) continue;
+        auto &row = out[n++];
+        row = {};
+        row.source = scenario ? j : -1;
+        row.palette = -1;
+        // register_scenario_object keeps the scenario transform for unedited slots.
+        if (scenario && !slot.flags.test(_variant_object_placement_edited_bit)) continue;
+        if (slot.quota_index < 0 || slot.quota_index >= v.m_number_of_placeable_object_quotas) return -4;
+        row.palette = v.quotas[slot.quota_index].object_definition_index;
+        if (row.palette < 0 || slot.flags.test(_variant_object_placement_spawn_relative_bit)) return -5;
+        memcpy(row.position,&slot.position,12);
+        memcpy(row.forward,&slot.forward,12);
+        memcpy(row.up,&slot.up,12);
+        row.flags = slot.properties.placement_flags.bits;
+        row.engines = slot.properties.game_engine_flags.bits;
+        row.spawn_rate = slot.properties.spawn_rate;
+        row.spare_clips = slot.properties.spare_clips;
+        row.team = slot.properties.team_designator;
+    }
+    return n;
+}
+} // namespace playlist
+#pragma pop_macro("memset")
+#pragma pop_macro("memcpy")
+#pragma pop_macro("fabsf")
+} // namespace network_action

@@ -1,0 +1,182 @@
+// Unattached surface impulses: game_sound.cpp::unattached_impulse_sound_new
+// sets object_index to NONE. Web Audio owns the actual buffers and clocks.
+// The same-tag voices are the only candidates for sound_channel_summary_build.
+namespace impulse_audio {
+#pragma push_macro("MAX")
+#undef MAX
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+static float fabs(float x) { return __builtin_fabsf(x); }
+struct s_sound_transmission_transform {
+    float silence_distance, attack_distance, minimum_distance, maximum_distance;
+};
+// @source source/sound/sound_manager.cpp|float normalize_and_clamp_linear(float lower, float upper, float value, bool reverse)|}
+// @source source/sound/sound_math.cpp|float calculate_simple_distance_attenuation(float minimum_distance, float maximum_distance, float distance)|}
+static inline float
+// @source source/sound/sound_manager.cpp|sound_manager_calculate_fancy_distance_attenuation(const s_sound_transmission_transform *transform, float distance)|}
+#pragma pop_macro("MAX")
+
+extern "C" float h3_impulse_distance(float silence, float attack, float minimum, float maximum, float distance) {
+    const s_sound_transmission_transform t{silence,attack,minimum,maximum};
+    return sound_manager_calculate_fancy_distance_attenuation(&t,distance);
+}
+
+// @source source/sound/sound_channel_summary_types.h|struct sound_channel_summary|};
+};
+struct sound_class_definition { short maximum_sounds_per_tag, maximum_sounds_per_object; long preemption_time; };
+struct s_cache_file_sound_definition { short sound_class, platform_index, playback_index, scale_index; };
+struct callbacks { bool (*compare_proc)(long, void *, long, void *); };
+struct sound_datum {
+    long start_time, priority, object_index, definition_index;
+    const struct callbacks *callbacks;
+    void *event_parameters;
+};
+struct sound_channel_datum { long sound_index; unsigned char channel_type; };
+struct s_codec { unsigned char encoding; };
+struct s_gestalt { s_codec codecs[1]; };
+struct sound_globals { long time; short channel_count; };
+enum stop_reason { _sound_event_stop_reason_too_many_same_attached_to_object, _sound_event_stop_reason_too_many_same_playing };
+
+#pragma push_macro("TAG_GET")
+#undef TAG_GET
+#define TAG_GET(group, type, index) (&tag)
+struct VoiceSet {
+    sound_class_definition cls;
+    s_cache_file_sound_definition tag;
+    sound_datum sounds[17];
+    sound_channel_datum channels[16];
+    sound_globals globals;
+    sound_globals *g_sound_manager_globals;
+    static constexpr s_gestalt k_gestalt{};
+    struct GestaltView { const s_gestalt *data; };
+    static constexpr GestaltView g_sound_cache_file_gestalt{&k_gestalt};
+    sound_datum *sound_manager_sound_get(long i) {return &sounds[i];}
+    sound_channel_datum *channel_get(long i) {return &channels[i];}
+    const sound_class_definition *inl_sound_class_get(short) {return &cls;}
+// @source source/sound/sound_manager.cpp|short sound_find_like_channel(long sound_index, short *channel_indices, short channel_count)|}
+    // The host has already grouped all voices of this tag and codec.
+// @source source/sound/sound_manager.cpp|static __forceinline bool sound_manager_sound_valid_for_channel(const s_cache_file_sound_definition *definition,|}
+// @source source/sound/sound_manager.cpp|void sound_channel_summary_build(sound_channel_summary *out_summary, long sound_index)|}
+    long select(long sound_index) {
+        stop_reason value;
+        auto *reason = &value;
+        sound_channel_summary summary;
+        sound_channel_summary_build(&summary, sound_index);
+// @source source/sound/sound_manager.cpp|if (summary.like_sound_started_this_tick)|channel_index = sound_find_preemption_channel
+        return globals.channel_count;
+    }
+};
+#pragma pop_macro("TAG_GET")
+
+// Ages are milliseconds on the Web Audio clock. Absolute time cancels in
+// sound_find_like_channel. All voices have the same priority and no object.
+extern "C" long h3_impulse_choose(const int *ages, int count, int limit, int preemption) {
+    if (!ages || count < 0 || count > 16 || limit < 1 || limit > 16 || preemption < 0) return -1;
+    VoiceSet set{};
+    set.cls = {(short)limit, 16, preemption};
+    set.globals.channel_count = (short)count;
+    set.g_sound_manager_globals = &set.globals;
+    for (int i = 0; i <= count; ++i) {
+        set.sounds[i].object_index = -1;
+        if (i < count) {
+            set.channels[i].sound_index = i;
+            set.sounds[i].start_time = -ages[i];
+        }
+    }
+    return set.select(count);
+}
+
+// The browser supplies the same per-listener random stream across the
+// material and embedded effect parts of one event. Never advance game RNG.
+namespace playback {
+extern "C" double h3_impulse_exp(double);
+extern "C" double h3_impulse_log10(double);
+static double exp(double v) { return h3_impulse_exp(v); }
+static double log10(double v) { return h3_impulse_log10(v); }
+static float sqrtf(float v) { return __builtin_sqrtf(v); }
+struct real_decibel {
+    float value;
+// @source source/sound/game_sound_definitions.h|float to_real() const|static_assert(sizeof(real_decibel)
+// @source source/sound/game_sound_definitions.cpp|static inline bool is_negative_gain(|real_decibel real_gain_to_decibels
+// @source source/sound/game_sound_definitions.cpp|real_decibel pin_gain_db(real_decibel gain_db)|}
+// @source source/sound/game_sound_definitions.cpp|real_decibel real_gain_to_decibels(float gain)|}
+// @source source/sound/sound_manager.cpp|enum e_sound_manager_gain_scale_type|enum e_sound_fade_mode
+// @source source/sound/sound_manager.cpp|static inline float sound_manager_real_decibels_to_gain(|}
+// @source source/sound/sound_manager.cpp|static __forceinline real_decibel sound_manager_real_decibel_interpolate(e_sound_manager_gain_scale_type|}
+// @source source/sound/sound_manager.cpp|static __forceinline real_decibel sound_manager_real_decibel_interpolate_linear(real_decibel|}
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(|}
+// @source source/math/random_math.h|static inline unsigned short random_seed_high_half(|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, float lower,|}
+// @source source/sound/sound_manager.cpp|static __forceinline float sound_manager_real_random(unsigned long *seed)|}
+#pragma push_macro("offsetof")
+#undef offsetof
+#define offsetof(type,member) __builtin_offsetof(type,member)
+// @source source/sound/sound_cache_file_gestalt.h|struct s_sound_override_playback_location|struct s_sound_gestalt_pitch_parameters
+#pragma pop_macro("offsetof")
+// @source source/sound/sound_manager.cpp|static const real_decibel k_sound_manager_zero_gain_db =|;
+// @source source/sound/sound_manager.cpp|static __forceinline float sound_manager_scale_value(float value,|}
+
+struct Sample {
+    unsigned long seed;
+    s_sound_playback_parameters parameters;
+    s_sound_scale_modifiers scale_modifiers[1];
+    unsigned long *get_local_random_seed_address() { return &seed; }
+    const Sample *sound_manager_impulse_gate_gestalt_get() const { return this; }
+    const s_sound_playback_parameters *playback_parameters = &parameters;
+    const s_sound_playback_parameters *sound_manager_definition_get_impulse_playback(const s_cache_file_sound_definition *) {
+        return &parameters;
+    }
+    const s_sound_scale_modifiers *sound_manager_definition_get_scale_modifiers(const s_cache_file_sound_definition *) {
+        return scale_modifiers;
+    }
+    real_decibel sound_manager_sound_definition_get_scale_gain_upper_bound(const s_cache_file_sound_definition *) {
+        return scale_modifiers[0].gain_upper;
+    }
+    real_decibel sound_manager_sound_definition_get_scale_gain_lower_bound(const s_cache_file_sound_definition *) {
+        return scale_modifiers[0].gain_lower;
+    }
+    // The browser has one Web Audio master bus. Apply its gain only there.
+    real_decibel sound_manager_master_gain_db(short) { return k_sound_manager_zero_gain_db; }
+// @source source/sound/sound_manager.cpp|real_decibel sound_definition_random_gain_db(const s_cache_file_sound_definition|}
+// @source source/sound/sound_manager.cpp|float sound_definition_random_pitch(const s_cache_file_sound_definition|}
+// @source source/sound/sound_manager.cpp|float sound_manager_definition_map_pitch(const s_cache_file_sound_definition|}
+// @source source/sound/sound_manager.cpp|inline real_decibel sound_definition_map_gain_db(const s_cache_file_sound_definition|}
+
+    bool audible(const s_cache_file_sound_definition *definition, float scale_value) {
+        struct { float volume; } data{scale_value};
+        const auto *source = &data;
+        // sound_definition_can_start_new_impulse_sound. The surrounding
+        // sound activation, distance and channel gates are handled separately.
+// @source source/sound/sound_manager.cpp|random_seed_next(get_local_random_seed_address());|if (random > threshold)
+        return random > threshold;
+    }
+};
+
+extern "C" unsigned h3_impulse_sample(
+    unsigned seed, float volume, float skip, float db, float variation,
+    float low, float high, int pitch_low, int pitch_high, int cents_low, int cents_high,
+    float *result
+) {
+    Sample sample{};
+    sample.seed = seed;
+    auto &p = sample.parameters;
+    p.gain = skip;
+    p.gain_base = {db};
+    p.gain_variance = {variation};
+    p.pitch_lower = (short)pitch_low;
+    p.pitch_upper = (short)pitch_high;
+    // Cache validation rejects non-unit skip modifiers for this bank.
+    sample.scale_modifiers[0] = {{low}, {high}, {(short)cents_low, (short)cents_high}, {1.f}, {1.f}};
+    s_cache_file_sound_definition def{};
+    bool audible = sample.audible(&def, volume);
+    result[0] = 0;
+    result[1] = 0;
+    if (audible) {
+        real_decibel gain = sample.sound_definition_random_gain_db(&def);
+        real_decibel db_out = gain + sample.sound_definition_map_gain_db(&def, k_sound_manager_zero_gain_db, volume);
+        result[0] = sound_manager_real_decibels_to_gain(db_out);
+        result[1] = sample.sound_manager_definition_map_pitch(&def, sample.sound_definition_random_pitch(&def), volume);
+    }
+    return (unsigned)sample.seed;
+}
+} // namespace playback
+} // namespace impulse_audio

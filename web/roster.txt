@@ -1,0 +1,16 @@
+Player
+Bot 01
+Bot 02
+Bot 03
+Bot 04
+Bot 05
+Bot 06
+Bot 07
+Bot 08
+Bot 09
+Bot 10
+Bot 11
+Bot 12
+Bot 13
+Bot 14
+Bot 15

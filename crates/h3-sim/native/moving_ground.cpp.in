@@ -1,0 +1,94 @@
+// hkpCharacterProxy isn't exported by the browser Havok library. Feed the
+// standing contact and the current rigid-body pose into the same ground-mode
+// adapter as a native mover. The host resolves the resulting capsule sweep.
+namespace moving_ground {
+using seat_root_bridge::real_point3d;
+using seat_root_bridge::real_vector3d;
+using seat_root_bridge::real_matrix4x3;
+using seat_root_bridge::real_matrix3x3;
+using seat_root_bridge::matrix4x3_compute_product;
+using seat_root_bridge::matrix4x3_inverse;
+struct c_havok_component {
+    real_matrix4x3 matrix;
+    real_point3d center;
+    real_vector3d linear,angular;
+    static constexpr int m_object_postion_controlling_rigid_body_index=0;
+    struct Bodies {static constexpr int m_size=1;} m_rigid_bodies;
+    void get_rigid_body_transform(long,real_matrix4x3 *m)const{*m=matrix;}
+    // Scalar equivalent of the VMX swizzles in havok_component.cpp:955.
+    void get_rigid_body_linear_velocity_at_point(long,real_vector3d *v,const real_point3d *p)const{
+        float x=p->x-center.x, y=p->y-center.y, z=p->z-center.z;
+        v->i=linear.i+(angular.j*z-angular.k*y);
+        v->j=linear.j+(angular.k*x-angular.i*z);
+        v->k=linear.k+(angular.i*y-angular.j*x);
+    }
+};
+;
+struct Host {
+    c_havok_component *body;
+    c_havok_component *havok_component_get(long){return body;}
+// @source source/physics/havok_utilities.cpp|bool calculate_localized_physics_space_linear_velocity(|}
+};
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+extern "C" void h3_ground_from_mover(c_havok_component *body, const real_matrix4x3 *previous,
+                      const real_point3d *point, real_vector3d *origin, real_vector3d *velocity,
+                      int m_update_count, real_matrix3x3 *rotation_out) {
+    Host host{body};
+    real_matrix4x3 next;
+    real_matrix3x3 rotation;
+    real_vector3d external_velocity=*velocity,localized_velocity_delta,ground_velocity;
+    bool localized=host.calculate_localized_physics_space_linear_velocity(
+        0,-1,point,previous,&next,origin,&ground_velocity,&localized_velocity_delta,&rotation);
+    if (localized) {
+// @source source/physics/character_physics_mode_ground.cpp|subtract_vectors3d(&external_velocity, &ground_velocity, &external_velocity);|;
+// @source source/physics/character_physics_mode_ground.cpp|if (localized && m_update_count > 1)|;
+        *velocity=external_velocity;
+        *rotation_out=rotation;
+    }
+}
+extern "C" void h3_ground_to_world(real_vector3d *v,const real_vector3d *base) {
+    struct Result {real_vector3d velocity;} r{*v};
+    auto *output=&r;
+    real_vector3d ground_velocity=*base;
+// @source source/physics/character_physics_mode_ground.cpp|add_vectors3d(&output->velocity, &ground_velocity, &output->velocity);|;
+    *v=output->velocity;
+}
+}
+
+// scenario_map_variant.cpp::map_variant_set_object_parent records the
+// relative transform. The fixed child follows parent node 0. The matrix
+// layout here uses a positive local offset throughout, equivalent to storing
+// the negated offset and subtracting it in map_variant_get_object_transform.
+namespace moving_ground {
+extern "C" void h3_parent_bind(const real_matrix4x3 *parent, const real_matrix4x3 *child,
+                               real_matrix4x3 *local) {
+    real_matrix4x3 inv;
+    matrix4x3_inverse(parent, &inv);
+    matrix4x3_compute_product(&inv, child, local);
+}
+extern "C" void h3_parent_pose(const c_havok_component *body, const real_matrix4x3 *local,
+                               real_matrix4x3 *pose, real_vector3d *velocity) {
+    matrix4x3_compute_product(&body->matrix, local, pose);
+    body->get_rigid_body_linear_velocity_at_point(0, velocity, &pose->position);
+}
+}
+
+namespace moving_ground {
+// World-space shift of the contact between consecutive rigid poses. The
+// Web proxy solver operates on static triangles during a sweep, so take
+// the sweep in the new contact frame, with relative velocity.
+extern "C" void h3_ground_carry(const real_matrix4x3 *previous, const real_matrix4x3 *current,
+                               real_point3d *point) {
+    struct Mover { real_matrix4x3 previous_transform,transform,delta; };
+    Mover storage{*previous,*current,{}};
+    auto *m = &storage;
+    real_matrix4x3 inverse;
+// @source source/objects/object_early_movers.cpp|matrix4x3_inverse(&m->previous_transform, &inverse);|normalize3d(&m->delta.rotation.forward)
+    auto *mover=m;
+    real_matrix4x3 world=*previous,moved;
+    world.position=*point;
+// @source source/objects/object_early_movers.cpp|matrix4x3_compute_product(&mover->delta, &world, &moved);|;
+    *point=moved.position;
+}
+}

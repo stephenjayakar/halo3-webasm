@@ -1,0 +1,9 @@
+{
+  "name": "Halo 3",
+  "short_name": "Halo 3",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#060e12",
+  "theme_color": "#060e12"
+}

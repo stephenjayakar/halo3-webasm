@@ -1,0 +1,1776 @@
+// Direct @source port of Halo 3 impact particle runtime, emitter initialization,
+// function curve evaluation, movement physics/collider controllers, and effect
+// orientation vectors. Isolated in namespace impact_particles_bridge so it
+// compiles both inside crates/h3-sim/build.rs and standalone in tests.
+
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+#ifndef CLAMP
+#define CLAMP(v, lo, hi) MIN(MAX((v), (lo)), (hi))
+#endif
+#ifndef PIN
+#define PIN(v, lo, hi) MIN(MAX((v), (lo)), (hi))
+#endif
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef fabs
+#define fabs __builtin_fabs
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+#ifndef __fsel
+#define __fsel(test, positive, negative) ((test) >= 0 ? (positive) : (negative))
+#endif
+#ifndef NONE
+#define NONE (-1)
+#endif
+#ifndef FLAG
+#define FLAG(b) (1u << (b))
+#endif
+#ifndef TEST_BIT
+#define TEST_BIT(flags, bit) (((flags) & (1u << (bit))) != 0)
+#endif
+#ifndef SET_BIT
+#define SET_BIT(flags, bit, val) do { if (val) (flags) |= (1u << (bit)); else (flags) &= ~(1u << (bit)); } while (0)
+#endif
+#ifndef UNREACHABLE
+#define UNREACHABLE() do {} while (0)
+#endif
+#ifndef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(i) ((unsigned short)(i))
+#endif
+#ifndef NULL
+#define NULL nullptr
+#endif
+
+extern "C" {
+float h3_ip_sinf(float x);
+float h3_ip_cosf(float x);
+float h3_ip_atan2f(float y, float x);
+float h3_ip_asinf(float x);
+float h3_ip_acosf(float x);
+float h3_ip_powf(float x, float y);
+float h3_ip_logf(float x);
+float h3_ip_expf(float x);
+float h3_ip_floorf(float x);
+float h3_ip_fmodf(float x, float y);
+}
+
+namespace impact_particles_bridge {
+
+using byte = unsigned char;
+using real = float;
+using uint8_t = unsigned char;
+using uint16_t = unsigned short;
+using uint32_t = unsigned int;
+using int16_t = short;
+using int32_t = int;
+
+static __forceinline float sine(float x) { return h3_ip_sinf(x); }
+static __forceinline float cosine(float x) { return h3_ip_cosf(x); }
+static __forceinline double sin(double x) { return (double)h3_ip_sinf((float)x); }
+static __forceinline double cos(double x) { return (double)h3_ip_cosf((float)x); }
+static __forceinline double atan2(double y, double x) { return (double)h3_ip_atan2f((float)y, (float)x); }
+static __forceinline double asin(double x) { return (double)h3_ip_asinf((float)x); }
+static __forceinline double acos(double x) { return (double)h3_ip_acosf((float)x); }
+static __forceinline float power(float x, float y) { return h3_ip_powf(x, y); }
+static __forceinline double floor(double x) { return (double)h3_ip_floorf((float)x); }
+static __forceinline double fmod(double x, double y) { return (double)h3_ip_fmodf((float)x, (float)y); }
+
+static __forceinline long long __fctidz(double x) { return (long long)x; }
+static __forceinline double __fcfid(long long x) { return (double)x; }
+static __forceinline unsigned long _rotl(unsigned long v, int shift) {
+    unsigned int s = ((unsigned int)shift) & 31u;
+    unsigned int u = (unsigned int)v;
+    return s == 0 ? (unsigned long)u : (unsigned long)((u << s) | (u >> (32u - s)));
+}
+static __forceinline void memset_local(void *dst, int val, unsigned long n) {
+    unsigned char *p = (unsigned char *)dst;
+    for (unsigned long i = 0; i < n; ++i) p[i] = (unsigned char)val;
+}
+#define memset memset_local
+
+// Basic Halo 3 math types (matching source/math/real_math_types.h).
+struct real_point2d { float x, y; };
+struct real_vector2d { float i, j; };
+union real_point3d {
+    struct { float x, y, z; };
+    float n[3];
+};
+union real_vector3d {
+    struct { float i, j, k; };
+    float n[3];
+};
+struct real_vector4d { float x, y, z, w; };
+struct real_rgb_color { float red, green, blue; };
+struct real_argb_color { float alpha; real_rgb_color rgb; };
+struct real_plane3d { real_vector3d n; float d; };
+struct real_matrix3x3 { real_vector3d forward, left, up; };
+struct real_matrix4x3 {
+    float scale;
+    real_matrix3x3 rotation;
+    real_point3d position;
+};
+
+static constexpr float k_real_epsilon = 0.0001f;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float k_real_tenth = 0.1f;
+static constexpr float k_real_half = 0.5f;
+static constexpr float k_one = 1.0f;
+static constexpr float k_half = 0.5f;
+static constexpr float k_quarter = 0.25f;
+static constexpr float k_three_quarters = 0.75f;
+static constexpr float k_degrees_to_radians = 0.017453292519943295f;
+static constexpr float k_effects_common_epsilon = 0.0001f;
+static constexpr float k_literal_f3f800000 = 1.0f;
+static constexpr float k_literal_f00000000 = 0.0f;
+static constexpr float k_random_word_normalization = 1.0f / 65535.0f;
+
+// @source source/physics/physics_constants.cpp|static const float k_default_gravity =|;
+
+static constexpr real_point2d k_origin2d = {0.0f, 0.0f};
+static constexpr real_point3d k_origin3d = {{0.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_zero_vec3 = {{0.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_up3d = {{0.0f, 0.0f, 1.0f}};
+static constexpr real_vector3d k_down3d = {{0.0f, 0.0f, -1.0f}};
+static constexpr real_matrix4x3 k_identity4x3 = {
+    1.0f, {{{1.0f, 0.0f, 0.0f}}, {{0.0f, 1.0f, 0.0f}}, {{0.0f, 0.0f, 1.0f}}}, {{0.0f, 0.0f, 0.0f}}
+};
+static const real_point2d *const global_origin2d = &k_origin2d;
+static const real_point3d *const global_origin3d = &k_origin3d;
+static const real_vector3d *const global_zero_vector3d = &k_zero_vec3;
+static const real_vector3d *const global_up3d = &k_up3d;
+static const real_vector3d *const global_down3d = &k_down3d;
+static const real_matrix4x3 *const global_identity4x3 = &k_identity4x3;
+
+enum { _real_argb_white = 0 };
+static constexpr real_argb_color global_real_argb_colors[1] = {{1.0f, {1.0f, 1.0f, 1.0f}}};
+static __forceinline const real_argb_color *function_get_default_white_color() {
+    return &global_real_argb_colors[0];
+}
+
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline float dot_product4d(const real_vector4d *a, const real_vector4d *b) {
+    return a->x * b->x + a->y * b->y + a->z * b->z + a->w * b->w;
+}
+static __forceinline float magnitude3d(const real_vector3d *v) {
+    return sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+}
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *a, float s, real_vector3d *r) {
+    r->i = a->i * s; r->j = a->j * s; r->k = a->k * s;
+    return r;
+}
+static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    r->i = a->i - b->i; r->j = a->j - b->j; r->k = a->k - b->k;
+    return r;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k;
+    return r;
+}
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z;
+    return p;
+}
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv; v->k *= inv;
+    return len;
+}
+static __forceinline float normalize3d_with_default(real_vector3d *v, const real_vector3d *def) {
+    float len = normalize3d(v);
+    if (len == 0.0f) *v = *def;
+    return len;
+}
+static __forceinline float interpolate_linear(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+static __forceinline real_point3d *real_math_interpolate_points(const real_point3d *a, const real_point3d *b, float t, real_point3d *out) {
+    out->x = a->x + (b->x - a->x) * t;
+    out->y = a->y + (b->y - a->y) * t;
+    out->z = a->z + (b->z - a->z) * t;
+    return out;
+}
+static __forceinline real_vector3d *matrix3x3_transform_vector(const real_matrix3x3 *m, const real_vector3d *v, real_vector3d *out) {
+    float x = v->i, y = v->j, z = v->k;
+    out->i = x * m->forward.i + y * m->left.i + z * m->up.i;
+    out->j = x * m->forward.j + y * m->left.j + z * m->up.j;
+    out->k = x * m->forward.k + y * m->left.k + z * m->up.k;
+    return out;
+}
+static __forceinline void matrix3x3_multiply(const real_matrix3x3 *a, const real_matrix3x3 *b, real_matrix3x3 *out) {
+    real_matrix3x3 r;
+    matrix3x3_transform_vector(a, &b->forward, &r.forward);
+    matrix3x3_transform_vector(a, &b->left, &r.left);
+    matrix3x3_transform_vector(a, &b->up, &r.up);
+    *out = r;
+}
+static __forceinline void matrix3x3_rotation_from_angles(real_matrix3x3 *m, float yaw, float pitch, float roll) {
+    float cy = cosine(yaw), sy = sine(yaw);
+    float cp = cosine(pitch), sp = sine(pitch);
+    float cr = cosine(roll), sr = sine(roll);
+    m->forward = {{cy * cp, sy * cp, sp}};
+    m->left = {{-sy * cr + cy * sp * sr, cy * cr + sy * sp * sr, -cp * sr}};
+    m->up = {{-sy * sr - cy * sp * cr, cy * sr - sy * sp * cr, cp * cr}};
+}
+
+// @source source/math/real_math.cpp|real_vector3d *perpendicular3d(|}
+// @source source/math/real_math.cpp|void component_vectors_from_normal3d(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(|}
+
+// Random direction table and RNG from source/math/random_math.{cpp,h,range.h}.
+// @source source/math/random_math.cpp|const real_vector3d k_random_direction_table[1026] =|;
+static const real_vector3d *const global_random_directions = k_random_direction_table;
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(|}
+// @source source/math/random_math.h|static inline unsigned short random_seed_high_half(|}
+// @source source/effects/particle_random.h|static __forceinline float particle_random_range(|}
+// @source source/math/random_math_range.h|static __forceinline unsigned short _random(|}
+// @source source/math/random_math_range.h|static __forceinline short _random_range(|}
+// @source source/math/random_math_range.h|static __forceinline real_vector3d *_random_direction3d(|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, const char *file,|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, float lower,|}
+
+// Periodic and transition lookup tables from source/math/periodic_functions.cpp.
+// @source source/math/periodic_functions.cpp|unsigned char k_transition_function_tables[8][1024] =|;
+// @source source/math/periodic_functions.cpp|unsigned char k_periodic_function_tables[12][1024] =|;
+// @source source/math/periodic_functions.cpp|const float k_byte_scale =|;
+// @source source/math/periodic_functions.cpp|float transition_function_evaluate(|}
+// @source source/math/periodic_functions.cpp|float periodic_function_evaluate(|}
+
+// Halo 3 c_function_definition & compact curve evaluators.
+struct s_tag_data {
+    long size;
+    const void *address;
+};
+
+class c_function_definition {
+public:
+    enum e_function_type {
+        _function_type_identity = 0,
+        _function_type_constant = 1,
+        _function_type_transition = 2,
+        _function_type_periodic = 3,
+        _function_type_linear = 4,
+        _function_type_linear_key = 5,
+        _function_type_multi_linear_key = 6,
+        _function_type_spline = 7,
+        _function_type_multi_part = 8,
+        _function_type_exponent = 9,
+        _function_type_spline2 = 10,
+    };
+    float evaluate_scalar(float input, float range) const;
+    float evaluate_legacy(float input, float range) const;
+    float map_to_output_range_legacy(float value) const;
+    unsigned long map_to_color_range_legacy(float value) const;
+    void map_to_color_range_legacy(float value, real_rgb_color *out_color) const;
+    __forceinline float exclude_value(float value) const;
+    __forceinline float unexclude_value(float value) const;
+    s_tag_data m_data;
+};
+
+// Little-endian channel layout matching H3EK PC pixel32 (0xAARRGGBB = [B,G,R,A]).
+union pixel32 {
+    unsigned int value;
+    struct {
+        unsigned char blue, green, red, alpha;
+    } channels;
+};
+
+// @source source/math/function_definition_types.h|struct s_function_definition_internal|}
+;
+// @source source/math/function_definition_types.h|class c_exponent_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_linear_key_function|}
+;
+// @source source/math/function_definition_types.h|class c_multi_part_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_multi_part_function_iterator|}
+;
+// @source source/math/function_definition_types.h|class c_spline_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_spline2_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_transition_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_linear_function_compact|}
+;
+// @source source/math/function_definitions.cpp|class c_periodic_function_compact|}
+;
+// @source source/math/function_definitions.cpp|__forceinline float c_function_definition::exclude_value(|}
+// @source source/math/function_definitions.cpp|__forceinline float c_function_definition::unexclude_value(|}
+// @source source/math/function_definitions.cpp|__forceinline long c_multi_part_function_compact::get_size_in_bytes(|}
+// @source source/math/function_definitions.cpp|static __forceinline unsigned long function_definitions_blend_pixel32s(|}
+// @source source/math/function_definitions.cpp|float c_function_definition::evaluate_scalar(|}
+// @source source/math/function_definitions.cpp|float c_function_definition::evaluate_legacy(|}
+// @source source/math/function_definitions.cpp|inline float c_multi_part_function_compact::evaluate(|}
+// @source source/math/function_definitions.cpp|float c_function_definition::map_to_output_range_legacy(|}
+// @source source/math/function_definitions.cpp|static __forceinline void function_definitions_pixel32_to_real_rgb_color(|}
+// @source source/math/function_definitions.cpp|void c_function_definition::map_to_color_range_legacy(float value, real_rgb_color *out_color)|}
+// @source source/math/function_definitions.cpp|unsigned long c_function_definition::map_to_color_range_legacy(float value)|}
+// @source source/math/function_definitions.cpp|inline float c_spline2_function_compact::evaluate(|}
+// @source source/math/function_definitions.cpp|inline float c_exponent_function_compact::evaluate(|}
+// @source source/math/function_definitions.cpp|inline float c_linear_key_function::evaluate(|}
+// @source source/math/function_definitions.cpp|inline c_multi_part_function_compact *|}
+
+// Effect common orientation vectors from source/effects/effects.cpp.
+enum {
+    _string_id_normal = 0,
+    _string_id_forward = 1,
+    _string_id_backward = 2,
+    _string_id_reflection = 3,
+    _string_id_gravity = 4,
+    _string_id_up = 5,
+    _string_id_water_surface = 6,
+};
+struct s_effect_vector {
+    real_point3d point;
+    real_vector3d vector;
+    long marker_name;
+};
+struct s_water_physics_test_sphere_result {
+    float depth;
+    struct { real_vector3d normal; } surface_plane;
+};
+static __forceinline bool water_physics_test_sphere(bool, const real_point3d *, float, s_water_physics_test_sphere_result *) {
+    return false;
+}
+// @source source/effects/effects.cpp|static __forceinline float effects_common_dot(|}
+// @source source/effects/effects.cpp|static __forceinline real_vector3d *effects_common_reflect(|}
+// @source source/effects/effects.cpp|static __forceinline float effects_common_normalize(|}
+// @source source/effects/effects.cpp|static __forceinline real_point3d *effects_common_point_from_line(|}
+// @source source/effects/effects.cpp|void build_common_effect_vectors(|}
+
+// Build exact Halo 3 orientation matrix from a unit vector + surface plane lift
+// (source/effects/effects.cpp::effect_marker_list_get_marker).
+static void build_location_matrix(real_matrix4x3 *out, const real_point3d *pt, const real_vector3d *dir, const real_plane3d *plane) {
+    real_point3d position = *pt;
+    real_vector3d normal = *dir;
+    normalize3d_with_default(&normal, global_up3d);
+    real_vector3d up;
+    perpendicular3d(&normal, &up);
+    normalize3d(&up);
+    if (plane) {
+        float dist = position.x * plane->n.i + position.y * plane->n.j + position.z * plane->n.k - plane->d;
+        if (!(dist >= 0.000244140625f)) {
+            float push = 0.000244140625f - dist;
+            position.x += plane->n.i * push;
+            position.y += plane->n.j * push;
+            position.z += plane->n.k * push;
+        }
+    }
+    matrix4x3_rotation_from_vectors(out, &normal, &up);
+    out->position = position;
+}
+
+// Halo 3 particle states (source/effects/particle_states.h & particle_states.cpp).
+// @source source/effects/particle_states.h|enum e_particle_state|}
+;
+// @source source/effects/particle_states.h|const unsigned long k_particle_states_mask =|;
+// @source source/effects/particle_states.h|const unsigned long k_system_states_mask =|;
+// @source source/effects/particle_states.h|const unsigned long k_location_states_mask =|;
+
+// Runtime pack binary record layouts (exact match with tools/impact_particles.py).
+struct PackProperty {
+    uint8_t input;
+    uint8_t range;
+    uint8_t modifier;
+    uint8_t modifier_input;
+    uint8_t flags;
+    uint8_t pad[3];
+    uint32_t fn_offset;
+    uint32_t fn_size;
+    float constant_val;
+};
+static_assert(sizeof(PackProperty) == 20, "PackProperty size");
+
+struct PackController {
+    uint32_t type;
+    uint32_t flags;
+    uint32_t param_count;
+    PackProperty params[3];
+};
+static_assert(sizeof(PackController) == 72, "PackController size");
+
+struct PackEmitter {
+    uint8_t emission_shape;
+    uint8_t flags;
+    uint8_t particle_axis;
+    uint8_t particle_reference_axis;
+    float uv_scroll[2];
+    float offset_start[3];
+    float offset_end[3];
+    float dir_start[3];
+    float dir_end[3];
+    float accel_start[3];
+    float accel_end[3];
+    uint32_t movement_flags;
+    uint32_t controller_first;
+    uint32_t controller_count;
+    PackProperty emitter_offset;
+    PackProperty emitter_direction;
+    PackProperty self_acceleration;
+    PackProperty emission_radius;
+    PackProperty emission_angle;
+    PackProperty emission_axis_angle;
+    PackProperty starting_count;
+    PackProperty max_count;
+    PackProperty emission_rate;
+    PackProperty lifespan;
+    PackProperty initial_velocity;
+    PackProperty rotation;
+    PackProperty angular_velocity;
+    PackProperty size;
+    PackProperty scale;
+    PackProperty tint;
+    PackProperty alpha;
+    PackProperty alpha_black_point;
+};
+static_assert(sizeof(PackEmitter) == 456, "PackEmitter size");
+
+struct PackParticle {
+    uint32_t main_flags;
+    uint32_t appearance_flags;
+    uint32_t animation_flags;
+    uint8_t billboard_style;
+    uint8_t albedo_opt;
+    uint8_t blend_mode;
+    uint8_t black_point_opt;
+    uint8_t frame_blend_opt;
+    uint8_t self_illum_opt;
+    int16_t first_seq;
+    uint16_t seq_count;
+    uint8_t pad_align[2];
+    float center_offset[2];
+    float self_illum_color[3];
+    PackProperty aspect_ratio;
+    PackProperty color;
+    PackProperty intensity;
+    PackProperty alpha;
+    PackProperty frame_index;
+    PackProperty animation_rate;
+    PackProperty palette_animation;
+};
+static_assert(sizeof(PackParticle) == 184, "PackParticle size");
+
+struct PackParticleSystem {
+    uint32_t particle_index;
+    uint8_t location_kind;
+    uint8_t coordinate_system;
+    uint8_t camera_mode;
+    uint8_t pad;
+    uint32_t ps_flags;
+    uint32_t emitter_first;
+    uint32_t emitter_count;
+    float fade[6];
+};
+static_assert(sizeof(PackParticleSystem) == 44, "PackParticleSystem size");
+
+struct PackEvent {
+    struct { float lower, upper; } delay_bounds, duration_bounds;
+    uint32_t ps_first;
+    uint32_t ps_count;
+    float skip_fraction;
+};
+static_assert(sizeof(PackEvent) == 28, "PackEvent size");
+
+namespace particle_event {
+using effect_event_definition = PackEvent;
+struct s_effect_definition {
+    struct { long count; const PackEvent *address; } events;
+};
+struct effect_datum {
+    const s_effect_definition *definition_index;
+    unsigned long *seed;
+};
+static unsigned long *effect_get_random_seed_address(bool, const effect_datum *effect) {
+    return effect->seed;
+}
+#pragma push_macro("TAG_GET")
+#undef TAG_GET
+#define TAG_GET(g, t, d) (d)
+static float effect_real_random_range(const char *, bool deterministic, const effect_datum *effect,
+                                      float minimum, float maximum) {
+    unsigned long *seed = effect_get_random_seed_address(deterministic, effect);
+// @source source/effects/effects.cpp|return _real_random_range(seed, minimum, maximum);|}
+// @source source/effects/effects.cpp|static __forceinline bool effect_should_skip_event(|}
+#pragma pop_macro("TAG_GET")
+struct Bounds { float duration; };
+static float sample_delay(const effect_event_definition *event_definition, const effect_datum *effect) {
+    Bounds result, *event=&result;
+// @source source/effects/effects.cpp|if (event_definition->delay_bounds.lower == event_definition->delay_bounds.upper)|if (event->duration == 0.0f)
+    return event->duration;
+}
+static float sample_duration(const effect_event_definition *event_definition, const effect_datum *effect) {
+    Bounds result, *event=&result;
+// @source source/effects/effects.cpp|if (event_definition->duration_bounds.lower == event_definition->duration_bounds.upper)|if (event->flags.test(_event_stale_bit))
+    return event->duration;
+}
+}
+
+struct PackEffect {
+    uint32_t path_offset;
+    uint32_t path_len;
+    uint32_t flags;
+    uint32_t event_first;
+    uint32_t event_count;
+};
+static_assert(sizeof(PackEffect) == 20, "PackEffect size");
+
+struct PackView {
+    const PackEffect *effects;
+    uint32_t effect_count;
+    const PackEvent *events;
+    uint32_t event_count;
+    const PackParticleSystem *ps;
+    uint32_t ps_count;
+    const PackEmitter *emitters;
+    uint32_t emitter_count;
+    const PackController *controllers;
+    uint32_t controller_count;
+    const PackParticle *particles;
+    uint32_t particle_count;
+    const uint8_t *fn_blobs;
+    uint32_t fn_blob_len;
+};
+
+// Runtime editable property wrapper binding PackProperty to Halo 3's c_editable_property_base.
+class c_particle_state_list;
+
+class c_editable_property_base {
+public:
+    unsigned char m_input;
+    unsigned char m_range;
+    unsigned char m_modifier;
+    unsigned char m_modifier_input;
+    c_function_definition m_function;
+    float m_constant;
+    unsigned char m_flags;
+
+    static __forceinline c_editable_property_base from_pack(const PackProperty &p, const uint8_t *blobs, uint32_t blob_len) {
+        c_editable_property_base out{};
+        out.m_input = p.input;
+        out.m_range = p.range;
+        out.m_modifier = p.modifier;
+        out.m_modifier_input = p.modifier_input;
+        out.m_constant = p.constant_val;
+        out.m_flags = p.flags;
+        if (p.fn_offset != 0xFFFFFFFFu && p.fn_size > 0 && p.fn_offset + p.fn_size <= blob_len) {
+            out.m_function.m_data.size = (long)p.fn_size;
+            out.m_function.m_data.address = blobs + p.fn_offset;
+        } else {
+            out.m_function.m_data.size = 0;
+            out.m_function.m_data.address = nullptr;
+        }
+        return out;
+    }
+
+    template <class T> float evaluate(const T *states) const;
+    __forceinline bool is_constant_over_time() const { return (m_flags & 0x80) != 0; }
+    static __forceinline bool property_value_is_initialized(const void *v) { return *(const int32_t *)v != -1; }
+    void evaluate_color(const c_particle_state_list *states, real_rgb_color *out) const;
+};
+
+// Forward declarations for Halo 3 particle runtime classes.
+class c_particle;
+class c_particle_emitter;
+class c_particle_location;
+class c_particle_system;
+
+struct s_particle_system_runtime {
+    float age;
+    float duration;
+    float random_values[4];
+    unsigned long random_seed;
+    real_matrix4x3 location_matrix;
+    real_plane3d impact_plane;
+    uint32_t ps_def_index;
+    uint32_t particle_def_index;
+    uint8_t coordinate_system;
+    uint8_t active;
+    uint8_t pulsed;
+    uint8_t alive;
+};
+
+class c_particle {
+public:
+    struct s_property_values {
+        float m_manual_rotation;
+        float m_animation_rate;
+        real_vector3d m_self_acceleration;
+    };
+    unsigned short m_flags;
+    long m_next_index;
+    float m_age;
+    float m_inverse_lifespan;
+    float m_correlation_1;
+    unsigned short m_random_seed[8];
+    union {
+        real_point3d m_position;
+        real_vector3d m_position_vector;
+    };
+    real_vector3d m_velocity;
+    float m_rotational_velocity;
+    float m_random_offset;
+    real_argb_color m_color;
+    real_vector3d m_axis;
+    s_property_values m_property_values;
+    float m_anim_phase;
+    uint32_t m_emitter_slot;
+
+    __forceinline bool get_run_physics() const { return !(m_flags & 0x48) && m_age <= 1.0f; }
+};
+
+class c_particle_location {
+public:
+    unsigned char state;
+    float m_lod_amount;
+    float m_random_seed;
+    real_matrix4x3 m_matrix;
+    __forceinline float get_lod_amount() const { return m_lod_amount; }
+    __forceinline float get_random_seed() const { return m_random_seed; }
+    __forceinline const real_matrix4x3 *get_matrix() const { return &m_matrix; }
+};
+
+class c_particle_system {
+public:
+    float m_age;
+    float m_random_values[4];
+    mutable unsigned long m_random_seed;
+    float m_effect_scale_a;
+    float m_effect_scale_b;
+    long m_effect_index;
+    long m_breakable_surface_event_index;
+    uint32_t m_particle_def_index;
+    const PackParticle *m_particle_pack;
+    real_argb_color m_lightmap_tint;
+    const uint8_t *m_fn_blobs;
+    uint32_t m_fn_blob_len;
+    unsigned long m_flags;
+
+    __forceinline float get_age() const { return m_age; }
+    __forceinline float get_random_seed(long i) const { return m_random_values[i]; }
+    __forceinline float get_exported_function(long i) const { return i == 0 ? m_effect_scale_a : m_effect_scale_b; }
+    __forceinline long get_effect_index() const { return m_effect_index; }
+    __forceinline unsigned short internal_random() const { return _random(&m_random_seed, "", "", 0); }
+    __forceinline float real_internal_random_range(float lo, float hi) const {
+        return _real_random_range(&m_random_seed, "", "", 0, lo, hi);
+    }
+    __forceinline void internal_random_direction3d(real_vector3d *dir) const {
+        _random_direction3d(&m_random_seed, "", "", 0, dir);
+    }
+    __forceinline bool get_particle_is_particle_model() const {
+        return (m_particle_pack->appearance_flags & 0x8000u) != 0;
+    }
+    __forceinline bool get_particle_dies_on_structure_collision() const {
+        return (m_particle_pack->main_flags & 2u) != 0;
+    }
+    __forceinline bool get_particle_dies_on_media_collision() const {
+        return (m_particle_pack->main_flags & 4u) != 0;
+    }
+    __forceinline const c_particle_system *get_particle_definition() const { return this; }
+    void initialize_particle(const c_particle_state_list *state_list, c_particle *particle) const;
+};
+
+struct s_game_time_stub {
+    long time;
+    float tick_length;
+    long ticks_per_second;
+};
+static __forceinline long game_time_get() { return 0; }
+static __forceinline long game_tick_rate() { return 30; }
+static __forceinline float game_tick_length() { return 1.0f / 30.0f; }
+
+class c_particle_state_list {
+public:
+    real m_state_values[k_total_particle_states];
+    unsigned long m_used_states;
+    unsigned long m_flags;
+    const c_particle_system *m_particle_system;
+    const c_particle_location *m_particle_location;
+    const c_particle *m_particle;
+
+    c_particle_state_list() :
+        m_used_states(0xFFFFFFFFu), m_flags(1u << _particle_states_zero),
+        m_particle_system(nullptr), m_particle_location(nullptr), m_particle(nullptr) {
+        for (int i = 0; i < k_total_particle_states; ++i) m_state_values[i] = 0.0f;
+    }
+    __forceinline real get_state_value(long state) const {
+        return (state >= 0 && state < k_total_particle_states) ? m_state_values[state] : 0.0f;
+    }
+    void update_states_internal(unsigned long states);
+    __forceinline void update_states(unsigned long mask) {
+        unsigned long states = m_used_states & ~m_flags & mask;
+        if (states) {
+            update_states_internal(states);
+            m_flags |= states;
+        }
+    }
+    __forceinline void set_particle_system(const c_particle_system *sys) {
+        m_particle_system = sys;
+        m_flags &= ~0x06107302u;
+        update_states(0x06107302u);
+    }
+    __forceinline void set_particle_location(const c_particle_location *loc) {
+        m_particle_location = loc;
+        m_flags &= ~k_location_states_mask;
+        update_states(k_location_states_mask);
+    }
+    __forceinline void set_particle(const c_particle *p) {
+        m_particle = p;
+        m_flags &= ~k_particle_states_mask;
+        update_states(k_particle_states_mask);
+    }
+};
+
+// @source source/effects/particle_states.cpp|void c_particle_state_list::update_states_internal(|}
+
+// @source source/effects/particle_system_definitions.cpp|static __forceinline bool particle_system_definitions_is_constant(|}
+// @source source/effects/particle_system_definitions.cpp|template <> float c_editable_property_base::evaluate<c_particle_state_list>(|}
+
+void c_editable_property_base::evaluate_color(const c_particle_state_list *states, real_rgb_color *out) const {
+    if (!m_function.m_data.address || m_function.m_data.size <= 0) {
+        out->red = out->green = out->blue = 1.0f;
+        return;
+    }
+    float input = states->get_state_value(m_input);
+    float range = states->get_state_value(m_range);
+    float v = m_function.evaluate_legacy(input, range);
+    m_function.map_to_color_range_legacy(v, out);
+}
+
+// c_effect_lightprobe's fallback when no dynamic sample is available.
+// The platform provides the current map's default SH (order 0) from the
+// same scenario lighting pack as the object renderer.
+struct s_geometry_sample { float red[1], green[1], blue[1]; };
+struct LightSampler {
+    s_geometry_sample sample;
+    const s_geometry_sample *effect_get_geometry_sample(long) { return &sample; }
+    static float log(float v) { return h3_ip_logf(v); }
+    static float logf(float v) { return h3_ip_logf(v); }
+    static float exp(float v) { return h3_ip_expf(v); }
+    static constexpr float k_effects_minimum_intensity = 0.0001f;
+// @source source/effects/effects.cpp|const real_argb_color effect_get_lightmap_tint(long lightprobe_index)|}
+};
+
+struct c_particle_definition {
+    c_editable_property_base m_animation_rate;
+    unsigned flags2;
+    unsigned long *local_seed;
+    real_argb_color tint;
+    unsigned long *get_local_random_seed_address() const { return local_seed; }
+    real_argb_color effect_get_lightmap_tint(long) const { return tint; }
+    const real_rgb_color *effect_get_diffuse_tint(long) const {
+        return &global_real_argb_colors[_real_argb_white].rgb;
+    }
+// @source source/effects/particle_definitions.h|__forceinline bool get_particle_tint_from_lightmap() const|
+// @source source/effects/particle_definitions.h|__forceinline bool get_particle_tint_from_diffuse_texture() const|
+    void evaluate_animation_rate_if_not_constant_over_time(const c_particle_state_list *, float *) const;
+    void initialize_particle(const c_particle_state_list *, c_particle *, long) const;
+};
+inline void
+// @source source/effects/particle_emitter.cpp|c_particle_definition::evaluate_animation_rate_if_not_constant_over_time(|}
+// @source source/effects/particle_emitter.cpp|void c_particle_definition::initialize_particle(|}
+
+void c_particle_system::initialize_particle(const c_particle_state_list *state_list, c_particle *particle) const {
+    c_particle_definition definition{
+        c_editable_property_base::from_pack(m_particle_pack->animation_rate, m_fn_blobs, m_fn_blob_len),
+        m_particle_pack->appearance_flags, &m_random_seed, m_lightmap_tint
+    };
+    definition.initialize_particle(state_list, particle, NONE);
+}
+
+// Adapter for c_particle_emitter_definition::initialize_particle from particle_system_definitions.cpp.
+class c_particle_emitter_definition;
+struct RuntimePool;
+struct PulseCount { unsigned short count; };
+static const PulseCount *particle_emitter_gpu_get(const PulseCount &count) { return &count; }
+// Locations and particle lists in this host are already resolved. Keep
+// tag pointers on the stack while pulsing. No cross-world TLS.
+static constexpr int g_particle_location_data_array=0;
+template<class T> const T *datum_get(int, const T *resolved) { return resolved; }
+template<class T> class c_editable_property_type_base : public c_editable_property_base {
+public:
+    T m_start, m_end;
+    const T interpolate(float t) const;
+};
+template<> class c_editable_property_type_base<real_vector3d> : public c_editable_property_base {
+public:
+    real_vector3d m_start, m_end;
+    const real_vector3d interpolate(float t) const;
+};
+template<> class c_editable_property_type_base<real_point3d> : public c_editable_property_base {
+public:
+    real_point3d m_start, m_end;
+// @source source/effects/editable_property.h|const real_point3d interpolate(float t) const|block
+};
+template<class T> class c_editable_property;
+// @source source/effects/editable_property.h|template <> class c_editable_property<real_point3d> :|}
+;
+// @source source/effects/editable_property.h|template <> class c_editable_property<real_vector3d> :|}
+;
+// @source source/effects/particle_emitter.cpp|const real_vector3d c_editable_property_type_base<real_vector3d>::interpolate(|}
+// @source source/effects/particle_emitter.cpp|static __forceinline float particle_emitter_spawn_random_range(|}
+
+struct s_emitter_property_values {
+    float starting_count, emission_rate, max_count;
+    float particle_lifespan;
+    float emission_angle;
+    float emission_radius;
+    float emission_axis_angle;
+    float particle_velocity;
+    float particle_angular_velocity;
+    union { real_point3d emitter_offset; real_vector3d emitter_offset_vector; };
+    real_vector3d emitter_direction;
+};
+
+class c_particle_emitter {
+public:
+    const c_particle_location *m_location_index;
+    PulseCount m_gpu_index;
+    float calc_matrix(const c_particle_emitter_definition *, const c_particle_system *, const c_particle_state_list *);
+    void spawn_particle(c_particle_state_list *, c_particle_system *, const c_particle_emitter_definition *,
+                        const real_point3d &, float, float, float);
+// @source source/effects/particle_emitter.h|void set_matrix_initialized(bool initialized)|block
+    s_emitter_property_values m_property_values;
+    real_matrix4x3 m_matrix;
+    float m_accumulated_count;
+    unsigned short m_flags;
+    unsigned short m_count;
+    long m_particle_index;
+    __forceinline s_emitter_property_values *get_property_values() { return &m_property_values; }
+};
+
+static __forceinline const real_point2d *effect_get_impact_size(long) { return global_origin2d; }
+static __forceinline void breakable_surfaces_get_particle_emission(long, real_point3d *, real_vector3d *) {}
+
+class c_particle_emitter_definition {
+public:
+    enum e_emission_shape {
+        _emission_shape_sprayer = 0,
+        _emission_shape_disc,
+        _emission_shape_globe,
+        _emission_shape_implode,
+        _emission_shape_tube,
+        _emission_shape_halo,
+        _emission_shape_impact_contour,
+        _emission_shape_impact_area,
+        _emission_shape_debris,
+        _emission_shape_line,
+        _emission_shape_breakable_surface,
+        k_number_of_emission_shapes
+    };
+    enum e_particle_axis {
+        _particle_axis_emitter = 0,
+        _particle_axis_random_cone,
+        _particle_axis_random_disc,
+        _particle_axis_random_direction,
+        k_number_of_particle_axes
+    };
+    unsigned char m_emission_shape;
+    unsigned char m_particle_axis;
+    unsigned char m_particle_reference_axis;
+    c_editable_property_base m_particle_lifespan;
+    c_editable_property_base m_emission_angle;
+    c_editable_property_base m_emission_radius;
+    c_editable_property_base m_emission_axis_angle;
+    c_editable_property_base m_particle_velocity;
+    c_editable_property_base m_particle_angular_velocity;
+    RuntimePool *pool;
+    unsigned char m_coordinate_system;
+    c_editable_property_base m_starting_count, m_emission_rate, m_max_count;
+    c_editable_property<real_point3d> m_emitter_offset;
+    c_editable_property<real_vector3d> m_emitter_direction;
+// @source source/effects/particle_emitter_definitions.h|const real_point3d evaluate_emitter_offset(|block
+// @source source/effects/particle_emitter_definitions.h|const real_vector3d evaluate_emitter_direction(|block
+// @source source/effects/particle_emitter_definitions.h|void evaluate_emitter_offset_if_not_constant_over_time(|block
+// @source source/effects/particle_emitter_definitions.h|void evaluate_emitter_direction_if_not_constant_over_time(|block
+
+
+    void initialize_particle(const c_particle_state_list *state_list, c_particle *particle,
+                             c_particle_emitter *particle_emitter,
+                             const c_particle_system *particle_system) const;
+};
+
+// @source source/effects/particle_system_definitions.cpp|void c_particle_emitter_definition::initialize_particle(|}
+
+// Exact physics & collider movement controllers adapted from
+// source/effects/particle_movement_definitions.cpp (preserving equations, constants, and flags).
+static void update_particles_physics_step(const PackController &ctrl, const PackView &pack,
+                                          const c_particle_system *sys, const c_particle_location *loc,
+                                          c_particle *particles, long first_idx, float dt) {
+    c_editable_property_base props[3];
+    for (int i = 0; i < 3; ++i) {
+        props[i] = c_editable_property_base::from_pack(ctrl.params[i], pack.fn_blobs, pack.fn_blob_len);
+    }
+    c_particle_state_list state_list;
+    state_list.set_particle_system(sys);
+    state_list.set_particle_location(loc);
+    long idx = first_idx;
+    while (idx != -1) {
+        c_particle *particle = &particles[idx];
+        idx = particle->m_next_index;
+        if (particle->get_run_physics()) {
+            state_list.set_particle(particle);
+            float p0 = props[0].evaluate(&state_list);
+            float p1 = props[1].evaluate(&state_list);
+            float p2 = props[2].evaluate(&state_list);
+            // Exact equations from c_particle_controller::update_particles_physics:
+            float drag = MIN(MAX(p1 * dt, 0.0f), 1.0f);
+            float rotational_drag = MIN(MAX(p2 * dt, 0.0f), 1.0f);
+            particle->m_velocity.k -= k_default_gravity * p0 * dt;
+            scale_vector3d(&particle->m_velocity, 1.0f - drag, &particle->m_velocity);
+            particle->m_rotational_velocity *= 1.0f - rotational_drag;
+        }
+    }
+}
+
+static void update_particles_collider_step(const PackController &ctrl, const PackView &pack,
+                                           const c_particle_system *sys, const c_particle_location *loc,
+                                           const real_plane3d &plane,
+                                           c_particle *particles, long first_idx, float dt) {
+    c_editable_property_base props[2];
+    for (int i = 0; i < 2; ++i) {
+        props[i] = c_editable_property_base::from_pack(ctrl.params[i], pack.fn_blobs, pack.fn_blob_len);
+    }
+    c_particle_state_list state_list;
+    state_list.set_particle_system(sys);
+    state_list.set_particle_location(loc);
+    long idx = first_idx;
+    while (idx != -1) {
+        c_particle *particle = &particles[idx];
+        idx = particle->m_next_index;
+        if (!particle->get_run_physics()) continue;
+        if (!(particle->m_flags & 7u)) {
+            real_vector3d delta = {{dt * particle->m_velocity.i, dt * particle->m_velocity.j, dt * particle->m_velocity.k}};
+            float d0 = particle->m_position.x * plane.n.i + particle->m_position.y * plane.n.j + particle->m_position.z * plane.n.k - plane.d;
+            float vn = delta.i * plane.n.i + delta.j * plane.n.j + delta.k * plane.n.k;
+            bool hit = false;
+            float frac = 1.0f;
+            if (vn < -1e-6f && d0 >= -0.02f) {
+                frac = d0 / (-vn);
+                if (frac >= 0.0f && frac < 1.0f) hit = true;
+            }
+            if (hit) {
+                state_list.set_particle(particle);
+                float p0 = props[0].evaluate(&state_list);
+                float p1 = props[1].evaluate(&state_list);
+                // Exact bounce equations from c_particle_controller::update_particles_collider:
+                float elasticity = 1.0f - p0;
+                float friction = p1;
+                real_vector3d parallel, perpendicular;
+                component_vectors_from_normal3d(&particle->m_velocity, &plane.n, &parallel, &perpendicular);
+                real_point3d hit_pt = {{
+                    particle->m_position.x + delta.i * frac,
+                    particle->m_position.y + delta.j * frac,
+                    particle->m_position.z + delta.k * frac
+                }};
+                particle->m_position.x = hit_pt.x + plane.n.i * 0.005f;
+                particle->m_position.y = hit_pt.y + plane.n.j * 0.005f;
+                particle->m_position.z = hit_pt.z + plane.n.k * 0.005f;
+                particle->m_velocity.i = perpendicular.i * elasticity - parallel.i * friction;
+                particle->m_velocity.j = perpendicular.j * elasticity - parallel.j * friction;
+                particle->m_velocity.k = perpendicular.k * elasticity - parallel.k * friction;
+                particle->m_rotational_velocity *= elasticity;
+                SET_BIT(particle->m_flags, 7, plane.n.k > 0.8f);
+                if (sys->get_particle_dies_on_structure_collision()) {
+                    particle->m_flags |= FLAG(3);
+                }
+                particle->m_flags = (unsigned short)((particle->m_flags & ~7u) | 1u);
+            } else {
+                particle->m_flags = (unsigned short)((particle->m_flags & ~7u) | 1u);
+                particle->m_flags &= (unsigned short)~FLAG(4);
+            }
+        }
+        particle->m_flags = (unsigned short)((particle->m_flags & ~7u) | ((particle->m_flags - 1u) & 7u));
+    }
+}
+
+// Runtime pool capacities (sized for smooth 60fps firefights with bounded memory).
+static constexpr int MAX_EFFECTS = 96;
+static constexpr int MAX_EMITTERS = 512;
+static constexpr int MAX_PARTICLES = 4096;
+static constexpr int RENDER_STRIDE = 24;
+
+struct ParticlePose {
+    unsigned id, effect_index;
+    real_matrix4x3 matrix;
+    float scale_a, scale_b;
+    int loop_start, start;
+    unsigned tick;
+};
+struct ActiveEmitter {
+    unsigned parent, parent_effect, last_pulse_tick;
+    bool following, repeat;
+    uint8_t active;
+    uint8_t pulsed;
+    uint8_t coordinate_system;
+    uint8_t pad;
+    uint32_t system_index;
+    uint32_t emitter_def_index;
+    uint32_t particle_def_index;
+    uint32_t ps_flags;
+    float event_delay;
+    float event_duration;
+    float event_time;
+    uint8_t event_started;
+    uint8_t event_finished;
+    uint8_t pad2[2];
+    c_particle_system sys;
+    c_particle_location loc;
+    c_particle_emitter emitter;
+    real_plane3d impact_plane;
+    real_vector3d location_up;
+};
+
+namespace attached_model {
+struct c_particle_system_definition {
+    unsigned short flags;
+    float near_cutoff_distance, near_fade_range, near_fade_scale;
+    float far_cutoff_distance, far_fade_range, far_fade_scale;
+// @source source/effects/particle_system_definitions.h|__forceinline bool get_distance_fade_disabled() const|    }
+    }
+// @source source/effects/particle_system_definitions.h|__forceinline bool get_distance_in_world_units() const|    }
+    }
+};
+struct c_particle_system {
+    c_particle_system_definition definition;
+    const c_particle_system_definition *get_particle_system_definition() const { return &definition; }
+};
+namespace particle_system_lod {
+    inline float compute_distance_fade(const c_particle_system *, float);
+}
+// The shield tag requests world units, so the render tuning factor is unused.
+constexpr float g_particle_inv_render_delta = 1;
+// @source source/effects/particle_system.cpp|inline float particle_system_lod::compute_distance_fade(|}
+
+// Single local observer. main_render player_count is 1 at every peer,
+// perf delta = 1.0 in the 11 caches. HUD zoom supplies the FOV scale.
+struct Observer {
+    struct { struct { real_point3d position; float field_of_view_scale; } camera_result; } blocks[1];
+};
+struct LocationView {
+    const real_matrix4x3 &matrix;
+    unsigned char state;
+    float scale;
+};
+#define __fsqrts __builtin_sqrtf
+static float fade(const Observer *g_observer_globals, const c_particle_system *system,
+                  const LocationView *location, long user_index) {
+// @source source/effects/particle_system.cpp|if (user_index != -1)|float result = 0.0f;
+    return 1.0f;
+}
+#undef __fsqrts
+
+static bool should_emit(const Observer &view, const PackParticleSystem &ps,
+                        c_particle_location &loc, bool &clear) {
+    const c_particle_system system{{(unsigned short)ps.ps_flags,
+        ps.fade[0],ps.fade[1],ps.fade[2],ps.fade[3],ps.fade[4],ps.fade[5]}};
+    const auto *definition = &system.definition;
+    LocationView v{loc.m_matrix, loc.state, 1.0f};
+    auto *location = &v;
+    if (view.blocks[0].camera_result.field_of_view_scale > 0.0f)
+        v.scale = fade(&view, &system, location, 0);
+    loc.m_lod_amount = v.scale;
+    auto particle_location_test_long_flag = [](unsigned long flags, long bit){return (flags >> bit)&1;};
+    auto flag_test = particle_location_test_long_flag;
+// @source source/effects/particle_location.cpp|bool flag =|long emitter_index = location->first_emitter_index;
+    clear = remove_emitters;
+    return update_emitters;
+}
+}
+
+struct RuntimePool {
+    attached_model::Observer observer;
+    PackView pack;
+    real_argb_color lightmap_tint;
+    bool loaded;
+    float last_timestamp;
+    uint32_t next_emitter_cursor;
+    ActiveEmitter emitters[MAX_EMITTERS];
+    c_particle particles[MAX_PARTICLES];
+    long free_particle_head;
+    uint32_t live_particle_count;
+    float render_buf[MAX_PARTICLES * RENDER_STRIDE];
+    float attached[RENDER_STRIDE];
+    uint32_t render_count;
+};
+
+static void pool_reset_storage(RuntimePool &pool) {
+    pool.observer = {};
+    pool.last_timestamp = -1.0f;
+    pool.next_emitter_cursor = 0;
+    pool.live_particle_count = 0;
+    pool.render_count = 0;
+    for (int i = 0; i < MAX_EMITTERS; ++i) {
+        pool.emitters[i].active = 0;
+        pool.emitters[i].emitter.m_particle_index = -1;
+        pool.emitters[i].emitter.m_count = 0;
+    }
+    for (int i = 0; i < MAX_PARTICLES; ++i) {
+        pool.particles[i].m_next_index = (i + 1 < MAX_PARTICLES) ? (i + 1) : -1;
+        pool.particles[i].m_flags = 8;
+    }
+    pool.free_particle_head = 0;
+}
+
+static long alloc_particle(RuntimePool &pool) {
+    long idx = pool.free_particle_head;
+    if (idx == -1) return -1;
+    pool.free_particle_head = pool.particles[idx].m_next_index;
+    pool.particles[idx].m_next_index = -1;
+    pool.live_particle_count++;
+    return idx;
+}
+
+static void free_particle(RuntimePool &pool, long idx) {
+    if (idx < 0 || idx >= MAX_PARTICLES) return;
+    pool.particles[idx].m_next_index = pool.free_particle_head;
+    pool.particles[idx].m_flags = 8;
+    pool.free_particle_head = idx;
+    if (pool.live_particle_count > 0) pool.live_particle_count--;
+}
+
+static void release_emitter(RuntimePool &pool, ActiveEmitter &ae) {
+    long idx = ae.emitter.m_particle_index;
+    while (idx != -1) {
+        long nxt = pool.particles[idx].m_next_index;
+        free_particle(pool, idx);
+        idx = nxt;
+    }
+    ae.emitter.m_particle_index = -1;
+    ae.emitter.m_count = 0;
+    ae.active = 0;
+}
+
+static ActiveEmitter *alloc_emitter_slot(RuntimePool &pool) {
+    for (int i = 0; i < MAX_EMITTERS; ++i) {
+        uint32_t idx = (pool.next_emitter_cursor + (uint32_t)i) % (uint32_t)MAX_EMITTERS;
+        if (!pool.emitters[idx].active) {
+            pool.next_emitter_cursor = (idx + 1u) % (uint32_t)MAX_EMITTERS;
+            return &pool.emitters[idx];
+        }
+    }
+    uint32_t victim = pool.next_emitter_cursor % (uint32_t)MAX_EMITTERS;
+    pool.next_emitter_cursor = (victim + 1u) % (uint32_t)MAX_EMITTERS;
+    release_emitter(pool, pool.emitters[victim]);
+    return &pool.emitters[victim];
+}
+
+// @source source/math/real_math.cpp|__forceinline float c_particle_emitter::calc_matrix(|}
+// @source source/math/real_math.cpp|extern "C" float particle_emitter_compute_matrix(|}
+// @source source/effects/particle_emitter.cpp|static __forceinline bool particle_emitter_pulse_should_pulse(|}
+
+// CPU and GPU emissions share one bounded WASM particle pool. The pack has
+// no shape 8 (surface query) emitters and stationary surface hits inherit
+// zero parent velocity. Keep the original random, scale and transform path.
+void c_particle_emitter::spawn_particle(c_particle_state_list *state_list, c_particle_system *system,
+        const c_particle_emitter_definition *definition, const real_point3d &point,
+        float t, float scale, float velocity_scale) {
+    auto &pool = *definition->pool;
+    long pidx = alloc_particle(pool);
+    if (pidx == -1) return;
+    auto *particle = &pool.particles[pidx];
+    memset(particle, 0, sizeof(*particle));
+    memset(&particle->m_property_values, 255, sizeof(particle->m_property_values));
+    particle->m_flags = 0x20u;
+    particle->m_next_index = m_particle_index;
+    m_particle_index = pidx;
+    m_count++;
+    auto *emitter = this;
+    auto *particle_system = system;
+    auto *system_definition = definition;
+// @source source/effects/particle_emitter.cpp|unsigned short *random_state = particle->m_random_seed;|if (definition->get_emission_shape() == 8)
+    } else {
+// @source source/effects/particle_emitter.cpp|float position_scale = (1.0f - t) * scale;|long effect_index = system_definition->get_particle_definition_index();
+}
+
+// The caller has the pack indices and live location already. Start after
+// the tag / datum lookup and preserve the entire emission loop.
+static long pulse_emitter(c_particle_emitter *emitter, float delta, c_particle_state_list *state_list,
+        const c_particle_location *location, c_particle_system *system,
+        const c_particle_emitter_definition *definition) {
+    long result = 0;
+    emitter->m_gpu_index.count = emitter->m_count;
+// @source source/effects/particle_emitter.cpp|emitter->m_accumulated_count = (float)fmod(|}
+
+static void pulse(RuntimePool &pool, ActiveEmitter &ae, const PackEmitter &em_def,
+                  c_particle_state_list *states, float dt) {
+    c_particle_emitter_definition d{};
+    d.pool = &pool;
+    d.m_coordinate_system = ae.coordinate_system;
+    d.m_emission_shape = em_def.emission_shape;
+    d.m_particle_axis = em_def.particle_axis;
+    d.m_particle_reference_axis = em_def.particle_reference_axis;
+    auto prop = [&](const PackProperty &p) {
+        return c_editable_property_base::from_pack(p, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+    };
+    d.m_particle_lifespan = prop(em_def.lifespan);
+    d.m_emission_angle = prop(em_def.emission_angle);
+    d.m_emission_radius = prop(em_def.emission_radius);
+    d.m_emission_axis_angle = prop(em_def.emission_axis_angle);
+    d.m_particle_velocity = prop(em_def.initial_velocity);
+    d.m_particle_angular_velocity = prop(em_def.angular_velocity);
+    d.m_starting_count = prop(em_def.starting_count);
+    d.m_emission_rate = prop(em_def.emission_rate);
+    d.m_max_count = prop(em_def.max_count);
+    static_cast<c_editable_property_base&>(d.m_emitter_offset) = prop(em_def.emitter_offset);
+    static_cast<c_editable_property_base&>(d.m_emitter_direction) = prop(em_def.emitter_direction);
+    for (int k = 0; k < 3; ++k) {
+        d.m_emitter_offset.m_start.n[k] = em_def.offset_start[k];
+        d.m_emitter_offset.m_end.n[k] = em_def.offset_end[k];
+        d.m_emitter_direction.m_start.n[k] = em_def.dir_start[k];
+        d.m_emitter_direction.m_end.n[k] = em_def.dir_end[k];
+    }
+    ae.emitter.m_location_index = &ae.loc;
+    pulse_emitter(&ae.emitter, dt, states, &ae.loc, &ae.sys, &d);
+    ae.emitter.m_location_index = nullptr;
+    ae.loc.state |= 0x10;
+}
+
+static void step_emitter(RuntimePool &pool, ActiveEmitter &ae, float dt) {
+    const PackEmitter &em_def = pool.pack.emitters[ae.emitter_def_index];
+    c_particle_state_list state_list;
+    state_list.set_particle_system(&ae.sys);
+    state_list.set_particle_location(&ae.loc);
+
+    // 1. Event delay/duration timing (source/effects/effects.cpp::effect_start_event).
+    if (!ae.event_started) {
+        ae.event_time += dt;
+        if (ae.event_time < ae.event_delay) return;
+        ae.event_started = 1;
+        ae.event_time = 0.0f;
+    }
+
+    bool clear;
+    const bool emit = attached_model::should_emit(pool.observer, pool.pack.ps[ae.system_index], ae.loc, clear);
+    if (clear && ae.emitter.m_particle_index != -1) {
+        release_emitter(pool, ae);
+        ae.active = 1;
+    }
+    bool should_pulse = !ae.event_finished;
+    if (should_pulse) {
+        if (emit) pulse(pool, ae, em_def, &state_list, dt);
+        else ae.loc.state |= 16;
+        ae.pulsed = 1;
+        ae.event_time += dt;
+        if (ae.event_duration <= 0.0f || ae.event_time >= ae.event_duration) {
+            ae.event_finished = 1;
+        }
+    }
+
+    // 2. Movement controllers (physics & collider, source/effects/particle_movement_definitions.cpp).
+    if (ae.emitter.m_particle_index != -1 && dt > 0.0f) {
+        for (uint32_t ci = 0; ci < em_def.controller_count; ++ci) {
+            const PackController &ctrl = pool.pack.controllers[em_def.controller_first + ci];
+            if (ctrl.type == 0) {
+                update_particles_physics_step(ctrl, pool.pack, &ae.sys, &ae.loc,
+                                              pool.particles, ae.emitter.m_particle_index, dt);
+            } else if (ctrl.type == 1) {
+                update_particles_collider_step(ctrl, pool.pack, &ae.sys, &ae.loc,
+                                               ae.impact_plane,
+                                               pool.particles, ae.emitter.m_particle_index, dt);
+            }
+        }
+    }
+
+    // 3. Per-particle age, self-acceleration, position, rotation integration
+    // (source/effects/particle_emitter.cpp::particle_emitter_update_particles).
+    c_editable_property_base acc_prop = c_editable_property_base::from_pack(
+        em_def.self_acceleration, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+    bool has_accel = (em_def.accel_start[0] != 0.0f || em_def.accel_start[1] != 0.0f || em_def.accel_start[2] != 0.0f ||
+                      em_def.accel_end[0] != 0.0f || em_def.accel_end[1] != 0.0f || em_def.accel_end[2] != 0.0f);
+
+    long pidx = ae.emitter.m_particle_index;
+    c_particle *prev = nullptr;
+    while (pidx != -1) {
+        c_particle *p = &pool.particles[pidx];
+        long next_idx = p->m_next_index;
+        if (dt > 0.0f) {
+            float age = p->m_inverse_lifespan * dt + p->m_age;
+            p->m_age = age;
+            if (!(age <= 1.0f)) p->m_flags |= 8u;
+            if ((p->m_flags & 8u) == 0 && p->m_age <= 1.0f) {
+                if (has_accel) {
+                    state_list.set_particle(p);
+                    float ta = acc_prop.evaluate(&state_list);
+                    p->m_property_values.m_self_acceleration.i = em_def.accel_start[0] * (1.0f - ta) + em_def.accel_end[0] * ta;
+                    p->m_property_values.m_self_acceleration.j = em_def.accel_start[1] * (1.0f - ta) + em_def.accel_end[1] * ta;
+                    p->m_property_values.m_self_acceleration.k = em_def.accel_start[2] * (1.0f - ta) + em_def.accel_end[2] * ta;
+                    p->m_velocity.i += p->m_property_values.m_self_acceleration.i * dt;
+                    p->m_velocity.j += p->m_property_values.m_self_acceleration.j * dt;
+                    p->m_velocity.k += p->m_property_values.m_self_acceleration.k * dt;
+                }
+                if (p->get_run_physics()) {
+                    if ((p->m_flags & 0x80u) != 0 && !(dot_product3d(&p->m_velocity, &p->m_velocity) > 0.0625f)) {
+                        p->m_flags |= 0x40u;
+                    } else {
+                        p->m_flags &= 0xff7fu;
+                        p->m_position.x += p->m_velocity.i * dt;
+                        p->m_position.y += p->m_velocity.j * dt;
+                        p->m_position.z += p->m_velocity.k * dt;
+                        p->m_random_offset += p->m_rotational_velocity * dt;
+                        p->m_random_offset -= (float)floor((double)p->m_random_offset);
+                    }
+                } else if ((p->m_flags & 0x40u) != 0 && (ae.sys.m_particle_pack->main_flags & 1u) != 0) {
+                    p->m_flags |= 8u;
+                }
+                p->m_anim_phase += p->m_property_values.m_animation_rate * dt;
+            }
+        }
+        if ((p->m_flags & 8u) != 0) {
+            if (prev) prev->m_next_index = next_idx;
+            else ae.emitter.m_particle_index = next_idx;
+            if (ae.emitter.m_count > 0) ae.emitter.m_count--;
+            free_particle(pool, pidx);
+        } else {
+            prev = p;
+        }
+        pidx = next_idx;
+    }
+
+    if (dt > 0.0f && ae.event_duration > 0.0f) {
+        ae.sys.m_age = MIN(1.0f, ae.event_time / ae.event_duration);
+    } else if (dt > 0.0f) {
+        ae.sys.m_age += dt;
+    }
+
+    if (ae.event_finished && ae.emitter.m_particle_index == -1 && !(ae.following && ae.repeat)) {
+        ae.active = 0;
+    }
+}
+
+static void build_render_snapshot(RuntimePool &pool) {
+    uint32_t out_n = 0;
+    for (int ei = 0; ei < MAX_EMITTERS; ++ei) {
+        ActiveEmitter &ae = pool.emitters[ei];
+        if (!ae.active || ae.emitter.m_particle_index == -1) continue;
+        const PackEmitter &em_def = pool.pack.emitters[ae.emitter_def_index];
+        const PackParticle &pt_def = pool.pack.particles[ae.particle_def_index];
+
+        c_editable_property_base em_size = c_editable_property_base::from_pack(em_def.size, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base em_scale = c_editable_property_base::from_pack(em_def.scale, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base em_tint = c_editable_property_base::from_pack(em_def.tint, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base em_alpha = c_editable_property_base::from_pack(em_def.alpha, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base em_bp = c_editable_property_base::from_pack(em_def.alpha_black_point, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base em_rot = c_editable_property_base::from_pack(em_def.rotation, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+
+        c_editable_property_base pt_aspect = c_editable_property_base::from_pack(pt_def.aspect_ratio, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base pt_color = c_editable_property_base::from_pack(pt_def.color, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base pt_intensity = c_editable_property_base::from_pack(pt_def.intensity, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base pt_alpha = c_editable_property_base::from_pack(pt_def.alpha, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base pt_frame = c_editable_property_base::from_pack(pt_def.frame_index, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+        c_editable_property_base pt_pal = c_editable_property_base::from_pack(pt_def.palette_animation, pool.pack.fn_blobs, pool.pack.fn_blob_len);
+
+        c_particle_state_list state_list;
+        state_list.set_particle_system(&ae.sys);
+        state_list.set_particle_location(&ae.loc);
+
+        long pidx = ae.emitter.m_particle_index;
+        while (pidx != -1 && out_n < MAX_PARTICLES) {
+            const c_particle *p = &pool.particles[pidx];
+            pidx = p->m_next_index;
+            if ((p->m_flags & 8u) != 0) continue;
+
+            state_list.set_particle(p);
+            float radius = em_size.evaluate(&state_list) * em_scale.evaluate(&state_list);
+            float alpha = em_alpha.evaluate(&state_list) * pt_alpha.evaluate(&state_list);
+            if (!(radius > 1e-5f) || !(alpha > 1e-4f)) continue;
+
+            float aspect = pt_aspect.evaluate(&state_list);
+            if (!(aspect > 1e-4f)) aspect = 1.0f;
+            float intensity = pt_intensity.evaluate(&state_list);
+            if (intensity < 0.0f) intensity = 0.0f;
+
+            real_rgb_color c_tint, c_part;
+            em_tint.evaluate_color(&state_list, &c_tint);
+            pt_color.evaluate_color(&state_list, &c_part);
+            float cr = c_tint.red * c_part.red;
+            float cg = c_tint.green * c_part.green;
+            float cb = c_tint.blue * c_part.blue;
+
+            float bp = pt_def.black_point_opt ? CLAMP(em_bp.evaluate(&state_list), 0.0f, 0.999f) : 0.0f;
+            float rot = p->m_random_offset + em_rot.evaluate(&state_list);
+            float frame = pt_frame.evaluate(&state_list) + p->m_anim_phase;
+            float pal_v = pt_pal.evaluate(&state_list);
+
+            real_point3d wpos = p->m_position;
+            real_vector3d wvel = p->m_velocity;
+            if (ae.coordinate_system != 0) {
+                real_vector3d lp = {{p->m_position.x, p->m_position.y, p->m_position.z}};
+                real_vector3d wp;
+                matrix3x3_transform_vector(&ae.emitter.m_matrix.rotation, &lp, &wp);
+                wpos.x = ae.emitter.m_matrix.position.x + wp.i;
+                wpos.y = ae.emitter.m_matrix.position.y + wp.j;
+                wpos.z = ae.emitter.m_matrix.position.z + wp.k;
+                matrix3x3_transform_vector(&ae.emitter.m_matrix.rotation, &wvel, &wvel);
+            }
+
+            real_vector3d orient_vec = (pt_def.billboard_style == 6) ? ae.location_up : wvel;
+            // particle_block.cpp packs the first four seeds into random
+            // (4x16un). particle_render_hlsl tests bit 0 of 256 * random.xyz.
+            const auto flip = [&](int component) -> bool {
+                return ((uint32_t)(256.0f * (p->m_random_seed[component] / 65535.0f)) & 1u) != 0;
+            };
+            uint32_t mirror_bits = 0;
+            if ((pt_def.appearance_flags & 1u) && flip(0)) mirror_bits |= 1u;
+            if ((pt_def.appearance_flags & 2u) && flip(1)) mirror_bits |= 2u;
+            if (flip(2)) mirror_bits |= 4u;
+
+            float *dst = &pool.render_buf[out_n * RENDER_STRIDE];
+            dst[0] = wpos.x;
+            dst[1] = wpos.y;
+            dst[2] = wpos.z;
+            dst[3] = orient_vec.i;
+            dst[4] = orient_vec.j;
+            dst[5] = orient_vec.k;
+            dst[6] = radius;
+            dst[7] = aspect;
+            dst[8] = rot;
+            // particle_render_hlsl, initial color (including the exponent).
+            const float exposure = p->m_color.alpha == 0.0f ? 1.0f : power(2.0f, p->m_color.alpha);
+            dst[9] = cr * p->m_color.rgb.red * exposure;
+            dst[10] = cg * p->m_color.rgb.green * exposure;
+            dst[11] = cb * p->m_color.rgb.blue * exposure;
+            dst[12] = CLAMP(alpha, 0.0f, 1.0f);
+            dst[13] = intensity;
+            dst[14] = bp;
+            dst[15] = frame;
+            dst[16] = pal_v;
+            dst[17] = (float)ae.particle_def_index;
+            dst[18] = (float)mirror_bits;
+            dst[19] = p->m_age;
+            // particle_block.cpp uploads this axis separately from linear velocity.
+            dst[20] = p->m_axis.i;
+            dst[21] = p->m_axis.j;
+            dst[22] = p->m_axis.k;
+            dst[23] = (float)ae.emitter_def_index;
+            out_n++;
+        }
+    }
+    pool.render_count = out_n;
+}
+
+// An attached particle has a fixed parent and a lifetime supplied by the
+// equipment. Sampling at its current age also works after joining a match.
+extern "C" {
+
+const float *h3_ip_attached_model(void *pool_mem, uint32_t effect_index, uint32_t layer, float age, float distance,
+                                  float near_cut, float near_range, float far_cut, float far_range) {
+    RuntimePool &pool = *static_cast<RuntimePool *>(pool_mem);
+    const PackView &pack = pool.pack;
+    if (!pool.loaded || effect_index >= pack.effect_count) return nullptr;
+    const PackEffect &fx = pack.effects[effect_index];
+    if (fx.event_count != 1 || fx.event_first >= pack.event_count) return nullptr;
+    const PackEvent &ev = pack.events[fx.event_first];
+    const float t = age - ev.delay_bounds.lower;
+    if (t < 0 || t >= ev.duration_bounds.lower || layer >= ev.ps_count ||
+        ev.ps_first >= pack.ps_count || layer >= pack.ps_count - ev.ps_first) return nullptr;
+    const PackParticleSystem &ps = pack.ps[ev.ps_first + layer];
+    if (ps.particle_index >= pack.particle_count || ps.emitter_count != 1 ||
+        ps.emitter_first >= pack.emitter_count) return nullptr;
+    const PackEmitter &em = pack.emitters[ps.emitter_first];
+    const PackParticle &pt = pack.particles[ps.particle_index];
+    if (!(pt.appearance_flags & 0x8000u)) return nullptr;
+    const attached_model::c_particle_system system{{(unsigned short)ps.ps_flags,
+        near_cut, near_range, near_range > 0 ? 1.0f/near_range : 0,
+        far_cut, far_range, far_range > 0 ? 1.0f/far_range : 0}};
+    const float lod = attached_model::particle_system_lod::compute_distance_fade(&system, distance);
+    if (!(lod > 0)) return nullptr;
+    // Only system age, particle age and location LOD are referenced by this
+    // single stationary model. Use the emitter's own curves and modifiers.
+    c_particle_state_list states;
+    states.m_state_values[_system_age] = t / ev.duration_bounds.lower;
+    states.m_state_values[_location_lod] = lod;
+    auto property = [&](const PackProperty &p) {
+        return c_editable_property_base::from_pack(p, pack.fn_blobs, pack.fn_blob_len);
+    };
+    auto value = [&](const PackProperty &p) { return property(p).evaluate(&states); };
+    const float life = value(em.lifespan);
+    if (life <= t) return nullptr;
+    states.m_state_values[_particle_age] = t / life;
+    const float opacity = value(em.alpha) * value(pt.alpha);
+    if (!(opacity > 0)) return nullptr;
+    real_rgb_color tint{}, color{};
+    property(em.tint).evaluate_color(&states, &tint);
+    property(pt.color).evaluate_color(&states, &color);
+    float *dst = pool.attached;
+    for (int n = 0; n < RENDER_STRIDE; n++) dst[n] = 0;
+    dst[6] = value(em.size)*value(em.scale);
+    dst[7] = value(pt.aspect_ratio);
+    dst[8] = value(em.rotation);
+    dst[9] = tint.red*color.red;
+    dst[10] = tint.green*color.green;
+    dst[11] = tint.blue*color.blue;
+    dst[12] = CLAMP(opacity, 0.0f, 1.0f);
+    dst[13] = value(pt.intensity);
+    dst[15] = value(pt.frame_index);
+    dst[17] = (float)ps.particle_index;
+    dst[19] = states.m_state_values[_particle_age];
+    dst[20] = 1.0f;
+    dst[23] = (float)ps.emitter_first; // near fade and override from the attached system
+    return dst;
+}
+
+uint32_t h3_ip_pool_size() {
+    return (uint32_t)sizeof(RuntimePool);
+}
+
+void h3_ip_bind_pack(void *pool_mem, const PackView *view) {
+    RuntimePool &pool = *static_cast<RuntimePool *>(pool_mem);
+    pool.pack = *view;
+    pool.lightmap_tint = {0.0f, {1.0f, 1.0f, 1.0f}};
+    pool.loaded = true;
+    pool_reset_storage(pool);
+}
+
+void h3_ip_set_probe(void *pool_mem, float r, float g, float b) {
+    LightSampler sampler{{{r}, {g}, {b}}};
+    static_cast<RuntimePool *>(pool_mem)->lightmap_tint = sampler.effect_get_lightmap_tint(NONE);
+}
+
+void h3_ip_set_view(void *pool_mem, float x, float y, float z, float fov_scale) {
+    RuntimePool &pool = *static_cast<RuntimePool *>(pool_mem);
+    pool.observer.blocks[0].camera_result = {{{x,y,z}}, fov_scale};
+}
+
+void h3_ip_reset(void *pool_mem) {
+    if (!pool_mem) return;
+    pool_reset_storage(*static_cast<RuntimePool *>(pool_mem));
+}
+
+static int32_t spawn_at(void *pool_mem, uint32_t effect_index,
+                           float px, float py, float pz,
+                           float nx, float ny, float nz,
+                           float dx, float dy, float dz,
+                           float timestamp, uint32_t seed, float scale_a, float scale_b, const ParticlePose *pose) {
+    if (!pool_mem) return -1;
+    RuntimePool &pool = *static_cast<RuntimePool *>(pool_mem);
+    if (!pool.loaded || effect_index >= pool.pack.effect_count) return -1;
+    if (pool.last_timestamp < 0.0f) pool.last_timestamp = timestamp;
+
+    real_point3d point = {{px, py, pz}};
+    real_vector3d normal = {{nx, ny, nz}};
+    real_vector3d forward = {{dx, dy, dz}};
+    normalize3d_with_default(&normal, global_up3d);
+    normalize3d_with_default(&forward, &normal);
+
+    real_plane3d plane;
+    plane.n = normal;
+    plane.d = point.x * normal.i + point.y * normal.j + point.z * normal.k;
+
+    // Exact Halo 3 common effect orientation vectors (source/effects/effects.cpp:5109).
+    s_effect_vector vectors[7];
+    build_common_effect_vectors(&point, &forward, &normal, vectors);
+
+    real_matrix4x3 loc_mats[7];
+    for (int i = 0; i < 7; ++i) {
+        build_location_matrix(&loc_mats[i], &vectors[i].point, &vectors[i].vector, &plane);
+    }
+
+    unsigned long rng = seed ? (unsigned long)seed : 1u;
+    const PackEffect &eff = pool.pack.effects[effect_index];
+    int32_t spawned_emitters = 0;
+    float cumulative_delay = 0.0f;
+    bool parallel = (eff.flags & 2u) != 0;
+    const particle_event::s_effect_definition definition{
+        {(long)eff.event_count,pool.pack.events + eff.event_first}};
+    const particle_event::effect_datum effect{&definition,&rng};
+
+    for (uint32_t ev_i = 0; ev_i < eff.event_count; ++ev_i) {
+        const PackEvent &ev = pool.pack.events[eff.event_first + ev_i];
+        if (!parallel && particle_event::effect_should_skip_event(&effect, ev_i)) continue;
+        float ev_delay = particle_event::sample_delay(&ev, &effect);
+        float ev_dur = particle_event::sample_duration(&ev, &effect);
+        float total_delay = parallel ? ev_delay : (cumulative_delay + ev_delay);
+        if (!parallel) cumulative_delay = total_delay + ev_dur;
+
+        for (uint32_t ps_i = 0; ps_i < ev.ps_count; ++ps_i) {
+            const PackParticleSystem &ps = pool.pack.ps[ev.ps_first + ps_i];
+            if (ps.particle_index >= pool.pack.particle_count) continue;
+            const PackParticle &pt = pool.pack.particles[ps.particle_index];
+
+            uint8_t lk = ps.location_kind < 7 ? ps.location_kind : 0;
+            for (uint32_t em_i = 0; em_i < ps.emitter_count; ++em_i) {
+                ActiveEmitter *ae = alloc_emitter_slot(pool);
+                memset(ae, 0, sizeof(*ae));
+                ae->active = 1;
+                ae->pulsed = 0;
+                ae->coordinate_system = ps.coordinate_system;
+                ae->system_index = ev.ps_first + ps_i;
+                ae->emitter_def_index = ps.emitter_first + em_i;
+                ae->particle_def_index = ps.particle_index;
+                ae->ps_flags = ps.ps_flags;
+                ae->event_delay = total_delay;
+                ae->event_duration = ev_dur;
+                ae->event_time = 0.0f;
+                ae->event_started = (total_delay <= 0.0f) ? 1 : 0;
+                ae->event_finished = 0;
+                ae->impact_plane = plane;
+                ae->location_up = vectors[lk].vector;
+
+                // Initialize c_particle_system (source/effects/particle_system.cpp::create).
+                ae->sys.m_age = 0.0f;
+                ae->sys.m_random_seed = random_seed_next(&rng);
+                for (int r = 0; r < 4; ++r) {
+                    ae->sys.m_random_values[r] = _real_random_range(&ae->sys.m_random_seed, 0.0f, 1.0f);
+                }
+                ae->sys.m_effect_scale_a = scale_a;
+                ae->sys.m_effect_scale_b = scale_b;
+                ae->sys.m_effect_index = -1;
+                ae->sys.m_breakable_surface_event_index = -1;
+                ae->sys.m_particle_def_index = ps.particle_index;
+                ae->sys.m_particle_pack = &pt;
+                ae->sys.m_lightmap_tint = pool.lightmap_tint;
+                ae->sys.m_fn_blobs = pool.pack.fn_blobs;
+                ae->sys.m_fn_blob_len = pool.pack.fn_blob_len;
+                ae->sys.m_flags = 0x7Bu;
+
+                ae->loc.m_lod_amount = 1.0f;
+                ae->loc.m_random_seed = _real_random_range(&ae->sys.m_random_seed, 0.0f, 1.0f);
+                ae->loc.m_matrix = loc_mats[lk];
+                if (pose) {
+                    ae->following = true;
+                    ae->parent = pose->id;
+                    ae->parent_effect = effect_index;
+                    ae->last_pulse_tick = pose->tick;
+                    // The zero-duration Wraith exhaust repeats at tick rate.
+                    // Other linked loops outlive their parent projectile.
+                    ae->repeat = (int)ev_i == pose->loop_start && ev_dur==0.0f;
+                    ae->loc.m_matrix.position=pose->matrix.position;
+                    if (lk!=5) ae->loc.m_matrix.rotation=pose->matrix.rotation;
+                }
+
+                memset(&ae->emitter.m_property_values,255,sizeof(ae->emitter.m_property_values));
+            ae->emitter.m_accumulated_count = 0.0f;
+                ae->emitter.m_flags = 0;
+                ae->emitter.m_count = 0;
+                ae->emitter.m_particle_index = -1;
+                ae->emitter.m_matrix = ae->loc.m_matrix;
+
+                if (ae->event_started) {
+                    step_emitter(pool, *ae, 0.0f);
+                }
+                spawned_emitters++;
+            }
+        }
+    }
+    build_render_snapshot(pool);
+    return spawned_emitters;
+}
+
+int32_t h3_ip_spawn_effect(void *pool_mem, uint32_t effect_index,
+        float px, float py, float pz, float nx, float ny, float nz, float dx, float dy, float dz,
+        float timestamp, uint32_t seed, float scale_a, float scale_b) {
+    return spawn_at(pool_mem,effect_index,px,py,pz,nx,ny,nz,dx,dy,dz,timestamp,seed,scale_a,scale_b,nullptr);
+}
+
+// Feed c_particle_location before calc_matrix. The source pulse routine
+// keeps the previous emitter transform to distribute new particles along
+// the path. Already-emitted world-space particles remain where they were.
+void h3_ip_follow(void *pool_mem,const ParticlePose *poses,unsigned count,float timestamp) {
+    auto &pool=*static_cast<RuntimePool*>(pool_mem);
+    for (auto &ae:pool.emitters) {
+        if (!ae.active || !ae.following) continue;
+        const ParticlePose *pose=nullptr;
+        for (unsigned i=0;i<count;i++) {
+            if (poses[i].id==ae.parent && poses[i].effect_index==ae.parent_effect && !poses[i].start) {
+                pose=&poses[i];
+                break;
+            }
+        }
+        if (!pose) {
+            // effect_delete_internal stops emission. The old plume
+            // completes its own particle lifespan after projectile impact.
+            ae.following=false;
+            ae.event_started=ae.event_finished=1;
+            continue;
+        }
+        ae.loc.m_matrix.position=pose->matrix.position;
+        if (pool.pack.ps[ae.system_index].location_kind!=5)
+            ae.loc.m_matrix.rotation=pose->matrix.rotation;
+        ae.sys.m_effect_scale_a=pose->scale_a;
+        ae.sys.m_effect_scale_b=pose->scale_b;
+        if (ae.repeat && ae.event_finished && ae.last_pulse_tick!=pose->tick) {
+            ae.event_time=0;
+            ae.sys.m_age=0;
+            ae.event_finished=0;
+            ae.loc.state &= ~16u;
+            ae.last_pulse_tick=pose->tick;
+        }
+    }
+    for (unsigned i=0;i<count;i++) {
+        const auto &pose=poses[i];
+        if (!pose.start) continue;
+        const auto &p=pose.matrix.position;
+        const auto &n=pose.matrix.rotation.forward;
+        spawn_at(&pool,pose.effect_index,p.x,p.y,p.z,n.i,n.j,n.k,n.i,n.j,n.k,timestamp,
+                 pose.id,pose.scale_a,pose.scale_b,&pose);
+    }
+}
+
+uint32_t h3_ip_step(void *pool_mem, float timestamp) {
+    if (!pool_mem) return 0;
+    RuntimePool &pool = *static_cast<RuntimePool *>(pool_mem);
+    if (!pool.loaded) return 0;
+    if (pool.last_timestamp < 0.0f) {
+        pool.last_timestamp = timestamp;
+        build_render_snapshot(pool);
+        return pool.render_count;
+    }
+    float total_dt = timestamp - pool.last_timestamp;
+    if (total_dt < 0.0f) {
+        pool.last_timestamp = timestamp;
+        build_render_snapshot(pool);
+        return pool.render_count;
+    }
+    if (total_dt > 20.0f) total_dt = 20.0f;
+
+    // Substep at <= 1/30 s (matching Halo 3's 30 Hz simulation tick) for exact physics parity.
+    constexpr float k_max_step = 1.0f / 30.0f;
+    float remaining = total_dt;
+    while (remaining > 1e-6f) {
+        float dt = remaining > k_max_step ? k_max_step : remaining;
+        remaining -= dt;
+        bool any_active = false;
+        for (int i = 0; i < MAX_EMITTERS; ++i) {
+            if (pool.emitters[i].active) {
+                step_emitter(pool, pool.emitters[i], dt);
+                if (pool.emitters[i].active) any_active = true;
+            }
+        }
+        if (!any_active) break;
+    }
+    pool.last_timestamp = timestamp;
+    build_render_snapshot(pool);
+    return pool.render_count;
+}
+
+const float *h3_ip_render_ptr(const void *pool_mem) {
+    return pool_mem ? static_cast<const RuntimePool *>(pool_mem)->render_buf : nullptr;
+}
+uint32_t h3_ip_render_count(const void *pool_mem) {
+    return pool_mem ? static_cast<const RuntimePool *>(pool_mem)->render_count : 0;
+}
+uint32_t h3_ip_live_particle_count(const void *pool_mem) {
+    return pool_mem ? static_cast<const RuntimePool *>(pool_mem)->live_particle_count : 0;
+}
+
+} // extern "C"
+
+} // namespace impact_particles_bridge
+
+#undef memset

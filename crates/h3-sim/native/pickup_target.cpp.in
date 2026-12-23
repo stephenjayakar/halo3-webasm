@@ -1,0 +1,1440 @@
+// Direct @source port of Halo 3 manual & automatic item targeting, priority,
+// proximity, and visibility gates from the supplied decompilation:
+// - source/game/player_interaction.h: s_player_interaction, s_player_action_context
+// - source/items/weapon_definition_flags.h: e_weapon_definition_flags
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags
+// - source/math/real_math.cpp: normalize3d
+// - source/units/bipeds.cpp: biped_get_physics_pill_from_definition
+// - source/units/units.cpp:
+//     unit_can_access_object, unit_can_pickup_equipment,
+//     unit_can_pickup_weapon, player_should_auto_pickup_weapon
+// - source/items/weapons.cpp:
+//     weapon_is_support_weapon_or_must_be_readied, weapon_get_rounds_inventory,
+//     weapon_counts_towards_inventory_limit, weapon_is_age_based,
+//     weapon_get_age, weapon_can_be_dual_wielded
+// - source/game/game_engine_default.cpp:
+//     c_game_engine::allow_weapon_pickup,
+//     c_game_engine::should_auto_pickup_weapon
+// - source/game/players.cpp:
+//     clear_interaction, clear_action_context, players_aim_camera_value,
+//     player_compute_aim_score, player_consider_interaction,
+//     player_consider_vehicle_seat, player_consider_flipped_vehicle,
+//     players_pickup_* helpers, player_approve_pickup_weapon,
+//     players_object_is_multiplayer_cinematic_object,
+//     player_handle_nearby_item, player_examine_nearby_objects,
+//     player_consider_weapon_interaction,
+//     players_consider_equipment_interaction,
+//     player_consider_equipment_interaction,
+//     player_find_action_context
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("FLAG_TEST")
+#pragma push_macro("SET_BIT")
+#pragma push_macro("DATUM_INDEX_TO_ABSOLUTE_INDEX")
+#pragma push_macro("_rotl")
+#pragma push_macro("sqrtf")
+#pragma push_macro("fabsf")
+#pragma push_macro("memset")
+#pragma push_macro("__assume")
+
+#undef NULL
+#undef NONE
+#undef MIN
+#undef MAX
+#undef FLAG
+#undef TEST_BIT
+#undef FLAG_TEST
+#undef SET_BIT
+#undef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#undef _rotl
+#undef sqrtf
+#undef fabsf
+#undef memset
+#undef __assume
+
+namespace pickup_target {
+
+#define NULL nullptr
+#define NONE (-1)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define FLAG(b) (1ul << (b))
+#define TEST_BIT(field, bit) ((((field) >> (bit)) & 1ul) != 0)
+#define FLAG_TEST(field, bit) ((((field) >> (bit)) & 1ul) != 0)
+#define SET_BIT(field, bit, val) do { if (val) (field) |= (1ul << (bit)); else (field) &= ~(1ul << (bit)); } while (0)
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(i) ((long)(i))
+#define sqrtf __builtin_sqrtf
+#define fabsf __builtin_fabsf
+#define __assume(x) ((void)0)
+
+static __forceinline unsigned int rotl32(unsigned int v, int shift) {
+    unsigned int s = ((unsigned int)shift) & 31u;
+    return s == 0u ? v : ((v << s) | (v >> (32u - s)));
+}
+#define _rotl(v, s) rotl32((unsigned int)(v), (s))
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float k_real_two = 2.0f;
+static constexpr float k_real_epsilon = 0.0001f;
+
+static __forceinline float real_constant_pool_one() { return k_real_one; }
+static __forceinline long datum_index_to_absolute_index(long index) { return index; }
+static __forceinline bool test_bit(unsigned long mask, long bit) { return ((mask >> bit) & 1ul) != 0; }
+static __forceinline bool bit_test(unsigned long mask, long bit) { return ((mask >> bit) & 1ul) != 0; }
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+// @source source/items/weapon_definition_flags.h|enum e_weapon_definition_flags|#endif
+// @source source/game/player_interaction.h|struct s_player_interaction|static_assert(sizeof(s_player_interaction)
+
+union real_point3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+};
+using real_vector3d = real_point3d;
+static_assert(sizeof(real_point3d) == 12);
+
+static const real_vector3d k_global_up3d = {{0.0f, 0.0f, 1.0f}};
+static const real_vector3d k_global_right3d = {{0.0f, -1.0f, 0.0f}};
+static const real_vector3d *const global_up3d = &k_global_up3d;
+static const real_vector3d *const global_right3d = &k_global_right3d;
+
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+
+static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = b->x - a->x;
+    float dy = b->y - a->y;
+    float dz = b->z - a->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b,
+                                                         real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+    return r;
+}
+
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b,
+                                                    real_vector3d *r) {
+    r->i = a->j * b->k - a->k * b->j;
+    r->j = a->k * b->i - a->i * b->k;
+    r->k = a->i * b->j - a->j * b->i;
+    return r;
+}
+
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *d, float t,
+                                                     real_point3d *r) {
+    r->x = p->x + d->i * t;
+    r->y = p->y + d->j * t;
+    r->z = p->z + d->k * t;
+    return r;
+}
+
+static __forceinline bool point_in_sphere(const real_point3d *a, const real_point3d *b, float radius) {
+    return distance_squared3d(a, b) <= radius * radius;
+}
+
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+
+enum e_weapon_addition_method {
+    _weapon_addition_method_none = 0,
+    _weapon_addition_method_force = 1,
+    _weapon_addition_method_dual = 2,
+};
+
+enum e_game_team {
+    _game_team_none = -1,
+};
+
+static constexpr int _action_equipment = 1;
+
+struct unit_weapon_pickup_result {
+    bool primary[2];
+    bool backpack[2];
+};
+
+struct s_weapon_magazine_definition {
+    short rounds_total_maximum;
+    short rounds_loaded_maximum;
+    short rounds_inventory_maximum;
+};
+
+struct s_weapon_barrel_definition {
+    float amount_a;
+    float amount_b;
+};
+
+struct s_tag_block {
+    long count;
+    void *address;
+};
+
+struct s_weapon_magazines_block : s_tag_block {
+    long count() const { return s_tag_block::count; }
+};
+
+struct weapon_definition {
+    union {
+        c_flags_no_init<e_weapon_definition_flags, unsigned long, 32> m_flags;
+        unsigned long flags;
+    };
+    short multiplayer_weapon_type;
+    long ammunition_weapon_definition_index;
+    s_weapon_magazines_block magazines;
+    long barrel_count;
+    s_weapon_barrel_definition *barrels;
+};
+
+struct s_weapon_magazine {
+    short rounds_loaded;
+    short rounds_inventory;
+};
+
+struct biped_definition {
+    struct {
+        unsigned long flags;
+        float height_standing;
+        float height_crouching;
+        float radius;
+    } physics;
+};
+
+struct object_datum {
+    long definition_index;
+    long parent_object_index;
+    long first_child_object_index;
+    long next_object_index;
+    signed char object_type;
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+    unsigned long flags_d6;
+    real_point3d bounding_center;
+    float bounding_radius;
+    long location;
+};
+
+struct item_datum {
+    object_datum object;
+    unsigned char owner_relation;
+    long toss_unit_index;
+    long unit_object_index;
+};
+
+struct weapon_datum {
+    union {
+        item_datum item;
+        struct {
+            long definition_index;
+        };
+    };
+    float age;
+    s_weapon_magazine magazines[2];
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        long player_index;
+        long actor_index;
+        long driver_object_index;
+        long team;
+        short parent_seat_index;
+        unsigned long unit_flags;
+        real_vector3d aiming_vector;
+        signed char current_weapon_indices[2];
+        signed char desired_weapon_indices[2];
+        struct {
+            unsigned char indices[2];
+        } current_weapon_set;
+        long weapon_object_indices[4];
+        long equipment_object_index;
+    } unit;
+};
+
+struct vehicle_datum {
+    object_datum object;
+    struct {
+        long player_index;
+        long actor_index;
+        long driver_object_index;
+        long team;
+        short parent_seat_index;
+        unsigned long unit_flags;
+        real_vector3d aiming_vector;
+        signed char current_weapon_indices[2];
+        signed char desired_weapon_indices[2];
+        struct {
+            unsigned char indices[2];
+        } current_weapon_set;
+        long weapon_object_indices[4];
+        long equipment_object_index;
+    } unit;
+    struct {
+        unsigned long flags;
+    } vehicle;
+};
+
+struct s_object_header {
+    void *datum;
+    signed char object_type;
+};
+
+struct s_data_array {
+    char *data;
+};
+
+struct s_weapons_traits {
+    unsigned char m_infinite_ammo;
+    unsigned char m_weapon_pickup;
+    bool get_weapon_pickup_allowed() const { return m_weapon_pickup != 2; }
+};
+
+struct player_datum {
+    long unit_index;
+    unsigned long flags;
+    struct {
+        s_weapons_traits m_weapon_traits;
+        const s_weapons_traits *get_weapons_traits() const { return &m_weapon_traits; }
+    } traits;
+    struct {
+        struct {
+            long team_index;
+        } host;
+    } configuration;
+};
+
+struct s_game_globals {
+    struct {
+        long game_mode;
+    } options;
+};
+
+struct s_players_globals {
+    bool input_flag;
+};
+
+struct s_scenario_soft_surface_sink_depths {
+    float maximum_sink_depth[6];
+};
+
+struct scenario {
+    s_scenario_soft_surface_sink_depths soft_surfaces[1];
+};
+
+struct s_collision_test_flags {
+    unsigned int collision_flags;
+    unsigned int object_flags;
+};
+
+struct collision_result {
+    struct {
+        long m_index;
+    } global_material;
+    real_point3d point;
+};
+
+struct action_request {
+    long type;
+};
+
+struct s_weapon_swap_request : action_request {
+    long weapon;
+    long mode;
+};
+
+struct player_iterator {
+    long player_index;
+    long controller_index;
+};
+
+// ---- C ABI Structs ----
+
+static constexpr int k_max_inv_weapons = 4;
+static constexpr int k_max_pickups = 64;
+static constexpr int k_max_vehicles = 16;
+static constexpr int k_max_auto_actions = 64;
+
+static constexpr int k_pickup_kind_weapon = 0;
+static constexpr int k_pickup_kind_grenade = 1;
+static constexpr int k_pickup_kind_equipment = 2;
+
+static constexpr int k_auto_action_ammo = 1;
+static constexpr int k_auto_action_grenade = 2;
+static constexpr int k_auto_action_powerup = 3;
+static constexpr int k_auto_action_equipment = 4;
+static constexpr int k_auto_action_weapon = 5;
+
+struct FfiWeaponSlot {
+    int present;
+    int definition_id;
+    unsigned int weapon_flags;
+    short multiplayer_weapon_type;
+    short has_magazine;
+    short rounds_total_maximum;
+    short rounds_loaded_maximum;
+    short rounds_inventory_maximum;
+    short rounds_loaded;
+    short rounds_inventory;
+    float age;
+    float barrel_age_per_round;
+};
+
+struct FfiPickupCandidate {
+    int source_index;
+    int kind; // 0=weapon, 1=grenade, 2=equipment
+    int definition_id;
+    int grenade_type;
+    int is_powerup;
+    int remaining_charges;
+    int tossed_by_actor;
+    int owner_relation;
+    int attached;
+    int cinematic;
+    real_point3d bounding_center;
+    real_point3d center_of_mass;
+    float bounding_radius;
+    FfiWeaponSlot weapon;
+};
+
+struct FfiVehicleCandidate {
+    int source_index;
+    int flipped;
+    int flipping;
+    int has_driver;
+    int has_seat_choice;
+    short seat_type;  // 1=passenger, 2=board, 3=driver, 4=special_board
+    short seat_index;
+    real_point3d bounding_center;
+    float bounding_radius;
+    real_point3d seat_bounding_center;
+};
+
+using LineCollisionCallback = bool (*)(const void *ctx, const real_point3d *from, const real_point3d *to,
+                                       unsigned int collision_flags, real_point3d *out_point);
+
+using AmmoScavengeCallback = int (*)(const void *ctx, int inv_slot, int pickup_source_index,
+                                     int *out_new_ground_mag, int *out_new_ground_reserve,
+                                     int *out_delete_ground);
+
+struct FfiQuery {
+    int actor_alive;
+    int actor_in_vehicle;
+    int actor_is_ai;
+    int multiplayer;
+    int game_engine_active;
+    int infinite_ammo_setting; // 0=unchanged, 1=disabled, 2=enabled
+    int weapon_pickup_allowed; // 0=false, 1=true
+    int action_equipment_executing;
+    int player_flags;
+    int actor_team;
+    real_point3d actor_origin;
+    real_point3d actor_camera;
+    real_vector3d actor_aim;
+    real_point3d actor_bounding_center;
+    float actor_bounding_radius;
+    unsigned int biped_physics_flags;
+    float biped_standing_height;
+    float biped_crouching_height;
+    float biped_pill_radius;
+    int actor_crouched;
+    float soft_surface_sink_depth;
+
+    FfiWeaponSlot inventory[k_max_inv_weapons]; // 0=primary, 1=dual, 2=secondary, 3=stowed
+    int current_weapon_indices[2];
+    int desired_weapon_indices[2];
+
+    int has_held_equipment;
+    int held_equipment_definition_id;
+    int held_equipment_charges;
+    float held_equipment_active_fraction;
+
+    int grenade_counts[4];
+    int grenade_max[4];
+
+    int pickup_count;
+    const FfiPickupCandidate *pickups;
+    int vehicle_count;
+    const FfiVehicleCandidate *vehicles;
+
+    const void *collision_ctx;
+    LineCollisionCallback line_collision;
+    const void *ammo_ctx;
+    AmmoScavengeCallback ammo_scavenge;
+};
+
+struct FfiActionContextOut {
+    unsigned short interaction_type;
+    unsigned char weapon_flags;
+    unsigned char _pad0;
+    short seat_index;
+    short _pad1;
+    int object_kind; // 0=none, 1=pickup, 2=vehicle
+    int object_source_index;
+    float aim_score;
+};
+
+struct FfiAutoAction {
+    int action_kind; // 1=ammo, 2=grenade, 3=powerup, 4=equipment, 5=weapon
+    int pickup_source_index;
+    int inv_slot;
+    int aux_index; // grenade_type or definition_id
+    int rounds_picked_up;
+    int new_ground_mag;
+    int new_ground_reserve;
+    int delete_ground;
+};
+
+struct FfiAutoResult {
+    int count;
+    FfiAutoAction actions[k_max_auto_actions];
+};
+
+struct FfiAccessQuery {
+    real_point3d actor_origin;
+    unsigned int biped_physics_flags;
+    float biped_standing_height;
+    float biped_crouching_height;
+    float biped_pill_radius;
+    int actor_crouched;
+    float soft_surface_sink_depth;
+    real_point3d target_point;
+    int target_attached;
+    int target_object_type; // 2=weapon, 3=equipment, 1=vehicle
+    const void *collision_ctx;
+    LineCollisionCallback line_collision;
+};
+
+struct FfiAimScoreQuery {
+    real_point3d actor_camera;
+    real_vector3d actor_aim;
+    real_point3d target_bounding_center;
+};
+
+// ---- Object Table & Context ----
+// Object index layout:
+//   0: actor biped
+//   1: held equipment (if any)
+//   2..5: inventory weapons (slots 0..3)
+//   6..69: pickup candidates (max 64)
+//   70..85: vehicle chassis candidates (max 16)
+//   86..101: vehicle seat component centers (max 16)
+static constexpr long k_obj_actor = 0;
+static constexpr long k_obj_held_equip = 1;
+static constexpr long k_obj_inv_base = 2;
+static constexpr long k_obj_pickup_base = k_obj_inv_base + k_max_inv_weapons; // 6
+static constexpr long k_obj_vehicle_base = k_obj_pickup_base + k_max_pickups;   // 70
+static constexpr long k_obj_seat_base = k_obj_vehicle_base + k_max_vehicles;    // 86
+static constexpr long k_max_objects = k_obj_seat_base + k_max_vehicles;         // 102
+static constexpr long k_max_weapon_defs = k_max_inv_weapons + k_max_pickups + 2;
+
+static constexpr s_collision_test_flags k_unit_access_collision_flags = {0x4809u, 0x2985u | 1u};
+
+class c_game_engine {
+public:
+    bool allow_weapon_pickup(long player_index, long object_index) const;
+    bool should_auto_pickup_weapon(long player_index, long object_index) const;
+};
+
+struct Context {
+    const FfiQuery *query;
+    const FfiAccessQuery *access_query;
+    FfiAutoResult *auto_out;
+
+    unit_datum actor;
+    item_datum held_equip;
+    weapon_datum inv_weapons[k_max_inv_weapons];
+    weapon_datum pickup_weapons[k_max_pickups];
+    item_datum pickup_items[k_max_pickups];
+    vehicle_datum vehicles[k_max_vehicles];
+    vehicle_datum vehicle_seats[k_max_vehicles];
+    bool pickup_deleted[k_max_pickups];
+
+    s_object_header headers[k_max_objects];
+    s_data_array header_table;
+
+    biped_definition biped_def;
+    weapon_definition weapon_defs[k_max_weapon_defs];
+    s_weapon_magazine_definition mag_defs[k_max_weapon_defs];
+    s_weapon_barrel_definition barrel_defs[k_max_weapon_defs];
+    int weapon_def_ids[k_max_weapon_defs];
+    int weapon_def_count;
+
+    // Equipment definition table indexed by def_slot (0..k_max_pickups+1)
+    int equip_def_type[k_max_pickups + 2];
+    int equip_def_grenade_type[k_max_pickups + 2];
+    int equip_def_real_id[k_max_pickups + 2];
+    int equip_def_count;
+
+    player_datum player;
+    s_data_array player_table;
+    s_game_globals globals;
+    s_players_globals pglobals;
+    scenario scen;
+    c_game_engine engine;
+
+    int grenade_counts[4];
+    int grenade_max[4];
+};
+
+#ifdef __wasm__
+static Context *g_ctx = nullptr;
+#else
+static thread_local Context *g_ctx = nullptr;
+#endif
+
+#define object_header_data (&g_ctx->header_table)
+#define game_globals (&g_ctx->globals)
+#define global_scenario (&g_ctx->scen)
+#define players_globals (&g_ctx->pglobals)
+
+static __forceinline s_data_array *tls_player_data() { return &g_ctx->player_table; }
+
+static __forceinline s_object_header *object_header_get(long index) { return &g_ctx->headers[index]; }
+
+static __forceinline object_datum *object_get(long index) {
+    return (object_datum *)g_ctx->headers[index].datum;
+}
+
+static __forceinline unit_datum *unit_get(long index) {
+    return (unit_datum *)g_ctx->headers[index].datum;
+}
+
+static __forceinline weapon_datum *weapon_get(long index) {
+    return (weapon_datum *)g_ctx->headers[index].datum;
+}
+
+static __forceinline int object_get_type(long index) {
+    return g_ctx->headers[index].object_type;
+}
+
+static __forceinline void *object_get_and_verify_type(unsigned int index, unsigned long) {
+    return g_ctx->headers[index].datum;
+}
+
+static __forceinline void *object_try_and_get_and_verify_type(long index, unsigned long mask) {
+    if (index < 0 || index >= k_max_objects || !g_ctx->headers[index].datum) return nullptr;
+    int t = g_ctx->headers[index].object_type;
+    if (t < 0 || ((1ul << t) & mask) == 0) return nullptr;
+    return g_ctx->headers[index].datum;
+}
+
+static __forceinline player_datum *player_get(long) { return &g_ctx->player; }
+static __forceinline const player_datum *player_get(const s_data_array *, long) { return &g_ctx->player; }
+
+static __forceinline void *tag_get(long group, long def_index) {
+    if (group == 'bipd' || def_index == -2) return &g_ctx->biped_def;
+    if (def_index >= 0 && def_index < g_ctx->weapon_def_count) return &g_ctx->weapon_defs[def_index];
+    return &g_ctx->biped_def;
+}
+
+static __forceinline weapon_definition *weapon_definition_get(long def_index) {
+    return &g_ctx->weapon_defs[def_index];
+}
+
+static __forceinline void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (char *)block->address + (unsigned long)index * size;
+}
+
+static __forceinline bool game_engine_running() {
+    return g_ctx->query && g_ctx->query->game_engine_active != 0;
+}
+
+static __forceinline bool game_engine_in_round() { return game_engine_running(); }
+
+static __forceinline c_game_engine *game_engine_get() {
+    return game_engine_running() ? &g_ctx->engine : nullptr;
+}
+
+static __forceinline c_game_engine *units_pickup_current_game_engine() { return game_engine_get(); }
+
+static __forceinline bool game_engine_player_grants_infinite_ammo(long) {
+    return g_ctx->query && g_ctx->query->infinite_ammo_setting == 2;
+}
+
+static __forceinline bool game_engine_player_has_infinite_ammo(long weapon_index) {
+    if (!g_ctx->query || !g_ctx->query->multiplayer) return false;
+    weapon_datum *w = weapon_get(weapon_index);
+    if (w->item.owner_relation == 0 || w->item.unit_object_index == NONE) return false;
+    return g_ctx->query->infinite_ammo_setting == 2;
+}
+
+static __forceinline bool units_pickup_game_is_multiplayer() {
+    return g_ctx->query && g_ctx->query->multiplayer != 0;
+}
+
+static __forceinline bool units_player_weapon_pickup_allowed(long) {
+    return g_ctx->player.traits.m_weapon_traits.m_weapon_pickup != 2;
+}
+
+static __forceinline bool unit_can_use_weapon_in_seat(long, long, long) { return true; }
+
+static __forceinline void *units_pickup_object_get_and_verify_type(long idx, unsigned long) {
+    return g_ctx->headers[idx].datum;
+}
+
+static __forceinline void *units_pickup_tag_get(unsigned long, long def_idx) {
+    return &g_ctx->weapon_defs[def_idx];
+}
+
+static constexpr unsigned long _units_pickup_object_mask_unit = 1;
+static constexpr unsigned long _units_pickup_object_mask_weapon = 2;
+static constexpr unsigned long _units_pickup_weapon_tag = 'weap';
+
+static __forceinline long unit_inventory_try_get_weapon(long unit_index, signed char slot) {
+    if (slot < 0 || slot >= 4) return NONE;
+    return unit_get(unit_index)->unit.weapon_object_indices[slot];
+}
+
+static __forceinline long unit_get_current_backpack_weapon(long unit_index) {
+    unit_datum *u = unit_get(unit_index);
+    for (int i = 0; i < 4; i++) {
+        if (i == u->unit.current_weapon_indices[0] || i == u->unit.current_weapon_indices[1]) continue;
+        if (u->unit.weapon_object_indices[i] != NONE) return u->unit.weapon_object_indices[i];
+    }
+    return NONE;
+}
+
+static __forceinline long unit_get_active_primary_weapon(long unit_index, long set_index) {
+    unit_datum *u = unit_get(unit_index);
+    signed char slot = (set_index >= 0 && set_index < 2) ? u->unit.current_weapon_indices[set_index] : (signed char)-1;
+    return unit_inventory_try_get_weapon(unit_index, slot);
+}
+
+static __forceinline long unit_weapon_next_index(long unit_index, long, signed char, long) {
+    unit_datum *u = unit_get(unit_index);
+    for (int i = 0; i < 4; i++) {
+        if (u->unit.weapon_object_indices[i] != NONE) return i;
+    }
+    return NONE;
+}
+
+static __forceinline bool action_executing(long, int action) {
+    if (action == _action_equipment && g_ctx->query) {
+        return g_ctx->query->action_equipment_executing != 0;
+    }
+    return false;
+}
+
+static __forceinline long equipment_definition_get_type(long def_index, long) {
+    if (def_index < 0 || def_index >= g_ctx->equip_def_count) return NONE;
+    return g_ctx->equip_def_type[def_index];
+}
+
+static __forceinline long game_get_grenade_type_index_from_item_defintion(long def_index) {
+    if (def_index < 0 || def_index >= g_ctx->equip_def_count) return NONE;
+    return g_ctx->equip_def_grenade_type[def_index];
+}
+
+static __forceinline long equipment_remaining_charges(long object_index) {
+    if (object_index == k_obj_held_equip) {
+        return g_ctx->query ? g_ctx->query->held_equipment_charges : 0;
+    }
+    long pi = object_index - k_obj_pickup_base;
+    if (pi >= 0 && g_ctx->query && pi < g_ctx->query->pickup_count) {
+        return g_ctx->query->pickups[pi].remaining_charges;
+    }
+    return 0;
+}
+
+static __forceinline float equipment_active_fraction(long object_index) {
+    if (object_index == k_obj_held_equip && g_ctx->query) {
+        return g_ctx->query->held_equipment_active_fraction;
+    }
+    return 0.0f;
+}
+
+static __forceinline void unit_get_camera_position(long, real_point3d *position) {
+    *position = g_ctx->query->actor_camera;
+}
+
+static __forceinline void object_get_origin(unsigned int object_index, real_point3d *position) {
+    if (object_index == (unsigned int)k_obj_actor) {
+        *position = g_ctx->access_query ? g_ctx->access_query->actor_origin : g_ctx->query->actor_origin;
+        return;
+    }
+    if (g_ctx->access_query) {
+        *position = g_ctx->access_query->target_point;
+        return;
+    }
+    long pi = (long)object_index - k_obj_pickup_base;
+    if (pi >= 0 && g_ctx->query && pi < g_ctx->query->pickup_count) {
+        *position = g_ctx->query->pickups[pi].center_of_mass;
+        return;
+    }
+    *position = object_get((long)object_index)->bounding_center;
+}
+
+static __forceinline void object_get_center_of_mass(long object_index, real_point3d *position) {
+    if (g_ctx->access_query) {
+        *position = g_ctx->access_query->target_point;
+        return;
+    }
+    long pi = object_index - k_obj_pickup_base;
+    if (pi >= 0 && g_ctx->query && pi < g_ctx->query->pickup_count) {
+        *position = g_ctx->query->pickups[pi].center_of_mass;
+        return;
+    }
+    *position = object_get(object_index)->bounding_center;
+}
+
+static __forceinline long units_access_get_ultimate_parent(long object_index) {
+    long cur = object_index;
+    int guard = 0;
+    while (cur != NONE && guard++ < 8) {
+        long p = object_get(cur)->parent_object_index;
+        if (p == NONE) break;
+        cur = p;
+    }
+    return cur;
+}
+
+static __forceinline bool collision_test_line(s_collision_test_flags flags, const real_point3d *from,
+                                              const real_point3d *to, long, long, collision_result *result) {
+    const void *cctx = g_ctx->access_query ? g_ctx->access_query->collision_ctx : g_ctx->query->collision_ctx;
+    LineCollisionCallback cb = g_ctx->access_query ? g_ctx->access_query->line_collision : g_ctx->query->line_collision;
+    if (!cb) return false;
+    real_point3d hit = *to;
+    bool blocked = cb(cctx, from, to, flags.collision_flags, &hit);
+    if (result) result->point = hit;
+    return blocked;
+}
+
+struct game_simulation {
+    static bool game_is_predicted() { return false; }
+};
+
+static __forceinline bool simulation_query_local_predictive_control(long, int) { return false; }
+static __forceinline void simulation_request_projectile_supercombine(long) {}
+static __forceinline void simulation_action_pickup_weapon(long, long, long) {}
+static __forceinline bool player_iterate_output_users(player_iterator *) { return false; }
+static __forceinline void chud_post_ammo_pickup(long, long, short) {}
+static __forceinline void chud_post_grenade_pickup(long, long) {}
+static __forceinline void object_wake(long) {}
+static __forceinline void game_engine_player_nearby_item(long, long) {}
+
+static __forceinline bool vehicle_is_flipped(long object_index) {
+    long vi = object_index - k_obj_vehicle_base;
+    if (vi >= 0 && g_ctx->query && vi < g_ctx->query->vehicle_count) {
+        return g_ctx->query->vehicles[vi].flipped != 0;
+    }
+    return false;
+}
+
+static __forceinline void unit_consider_nearby_seats(long, long target_index, long *out_unit, short *out_seat_a,
+                                                     short *out_seat_b, float *out_distance, bool *out_flag) {
+    *out_unit = NONE;
+    *out_seat_a = NONE;
+    *out_seat_b = 0;
+    *out_distance = 3.402823466e38f;
+    *out_flag = false;
+    long vi = target_index - k_obj_vehicle_base;
+    if (vi < 0 || !g_ctx->query || vi >= g_ctx->query->vehicle_count) return;
+    const FfiVehicleCandidate &vc = g_ctx->query->vehicles[vi];
+    if (!vc.has_seat_choice || vc.seat_type <= 0) return;
+    *out_unit = k_obj_seat_base + vi;
+    *out_seat_a = vc.seat_index;
+    *out_seat_b = vc.seat_type;
+    *out_distance = 0.0f;
+}
+
+struct c_multi_unit_passenger_iterator {
+    long m_passenger_index;
+    void begin(long) { m_passenger_index = NONE; }
+    bool next() { return false; }
+};
+
+static __forceinline bool game_team_is_enemy(e_game_team, e_game_team) { return false; }
+static __forceinline long biped_calculate_better_melee_target(long, long, long cur) { return cur; }
+static __forceinline bool player_consider_device(long, long, s_player_action_context *) { return false; }
+static __forceinline bool player_consider_biped(long, long, s_player_action_context *) { return false; }
+
+static long objects_in_sphere(long, unsigned long type_mask, const long *, const real_point3d *center, float radius,
+                              long *out_indices, long max_count) {
+    long count = 0;
+    if (!g_ctx->query) return 0;
+    for (int i = 0; i < g_ctx->query->pickup_count && count < max_count; i++) {
+        if (g_ctx->pickup_deleted[i]) continue;
+        long obj = k_obj_pickup_base + i;
+        int t = g_ctx->headers[obj].object_type;
+        if (((1ul << t) & type_mask) == 0) continue;
+        object_datum *od = object_get(obj);
+        float limit = radius + od->bounding_radius;
+        if (distance_squared3d(center, &od->bounding_center) <= limit * limit) {
+            out_indices[count++] = obj;
+        }
+    }
+    for (int i = 0; i < g_ctx->query->vehicle_count && count < max_count; i++) {
+        long obj = k_obj_vehicle_base + i;
+        int t = g_ctx->headers[obj].object_type;
+        if (((1ul << t) & type_mask) == 0) continue;
+        object_datum *od = object_get(obj);
+        float limit = radius + od->bounding_radius;
+        if (g_ctx->query->vehicles[i].has_seat_choice ||
+            distance_squared3d(center, &od->bounding_center) <= limit * limit) {
+            out_indices[count++] = obj;
+        }
+    }
+    return count;
+}
+
+static void record_auto_action(const FfiAutoAction &act) {
+    if (!g_ctx->auto_out) return;
+    if (g_ctx->auto_out->count < k_max_auto_actions) {
+        g_ctx->auto_out->actions[g_ctx->auto_out->count++] = act;
+    }
+}
+
+static bool weapon_handle_potential_inventory_item(long weapon_index, long item_index, long, long,
+                                                   short *__restrict rounds_picked_up) {
+    *rounds_picked_up = 0;
+    if (!g_ctx->query || !g_ctx->query->ammo_scavenge) return false;
+    long inv_slot = weapon_index - k_obj_inv_base;
+    long pi = item_index - k_obj_pickup_base;
+    if (inv_slot < 0 || inv_slot >= k_max_inv_weapons) return false;
+    if (pi < 0 || pi >= g_ctx->query->pickup_count) return false;
+    if (g_ctx->pickup_deleted[pi]) return false;
+    if (g_ctx->query->pickups[pi].kind != k_pickup_kind_weapon) return false;
+    int new_mag = g_ctx->pickup_weapons[pi].magazines[0].rounds_loaded;
+    int new_res = g_ctx->pickup_weapons[pi].magazines[0].rounds_inventory;
+    int del = 0;
+    int picked = g_ctx->query->ammo_scavenge(
+        g_ctx->query->ammo_ctx, (int)inv_slot, g_ctx->query->pickups[pi].source_index,
+        &new_mag, &new_res, &del);
+    if (picked > 0) {
+        g_ctx->pickup_weapons[pi].magazines[0].rounds_loaded = (short)new_mag;
+        g_ctx->pickup_weapons[pi].magazines[0].rounds_inventory = (short)new_res;
+        g_ctx->inv_weapons[inv_slot].magazines[0].rounds_inventory =
+            (short)(g_ctx->inv_weapons[inv_slot].magazines[0].rounds_inventory + picked);
+        if (del) {
+            g_ctx->pickup_deleted[pi] = true;
+            g_ctx->pickup_weapons[pi].item.owner_relation = 1;
+        }
+        *rounds_picked_up = (short)picked;
+        FfiAutoAction act{};
+        act.action_kind = k_auto_action_ammo;
+        act.pickup_source_index = g_ctx->query->pickups[pi].source_index;
+        act.inv_slot = (int)inv_slot;
+        act.aux_index = g_ctx->query->pickups[pi].definition_id;
+        act.rounds_picked_up = picked;
+        act.new_ground_mag = new_mag;
+        act.new_ground_reserve = new_res;
+        act.delete_ground = del ? 1 : 0;
+        record_auto_action(act);
+        return true;
+    }
+    return false;
+}
+
+static bool unit_add_grenade_to_inventory(long, long object_index) {
+    long pi = object_index - k_obj_pickup_base;
+    if (pi < 0 || !g_ctx->query || pi >= g_ctx->query->pickup_count || g_ctx->pickup_deleted[pi]) return false;
+    int gtype = g_ctx->query->pickups[pi].grenade_type;
+    if (gtype < 0 || gtype >= 4) return false;
+    if (g_ctx->grenade_counts[gtype] >= g_ctx->grenade_max[gtype]) return false;
+    g_ctx->grenade_counts[gtype]++;
+    g_ctx->pickup_deleted[pi] = true;
+    g_ctx->pickup_items[pi].owner_relation = 1;
+    FfiAutoAction act{};
+    act.action_kind = k_auto_action_grenade;
+    act.pickup_source_index = g_ctx->query->pickups[pi].source_index;
+    act.inv_slot = -1;
+    act.aux_index = gtype;
+    record_auto_action(act);
+    return true;
+}
+
+static void player_pickup_powerup(long, long object_index) {
+    long pi = object_index - k_obj_pickup_base;
+    if (pi < 0 || !g_ctx->query || pi >= g_ctx->query->pickup_count || g_ctx->pickup_deleted[pi]) return;
+    g_ctx->pickup_deleted[pi] = true;
+    g_ctx->pickup_items[pi].owner_relation = 1;
+    FfiAutoAction act{};
+    act.action_kind = k_auto_action_powerup;
+    act.pickup_source_index = g_ctx->query->pickups[pi].source_index;
+    act.inv_slot = -1;
+    act.aux_index = g_ctx->query->pickups[pi].definition_id;
+    record_auto_action(act);
+}
+
+static void player_pickup_equipment(long, long object_index) {
+    long pi = object_index - k_obj_pickup_base;
+    if (pi < 0 || !g_ctx->query || pi >= g_ctx->query->pickup_count || g_ctx->pickup_deleted[pi]) return;
+    g_ctx->pickup_deleted[pi] = true;
+    g_ctx->pickup_items[pi].owner_relation = 1;
+    g_ctx->actor.unit.equipment_object_index = object_index;
+    FfiAutoAction act{};
+    act.action_kind = k_auto_action_equipment;
+    act.pickup_source_index = g_ctx->query->pickups[pi].source_index;
+    act.inv_slot = -1;
+    act.aux_index = g_ctx->query->pickups[pi].definition_id;
+    record_auto_action(act);
+}
+
+static void action_submit(long, const s_weapon_swap_request *req) {
+    long pi = req->weapon - k_obj_pickup_base;
+    if (pi < 0 || !g_ctx->query || pi >= g_ctx->query->pickup_count || g_ctx->pickup_deleted[pi]) return;
+    g_ctx->pickup_deleted[pi] = true;
+    g_ctx->pickup_weapons[pi].item.owner_relation = 1;
+    FfiAutoAction act{};
+    act.action_kind = k_auto_action_weapon;
+    act.pickup_source_index = g_ctx->query->pickups[pi].source_index;
+    act.inv_slot = 0;
+    act.aux_index = g_ctx->query->pickups[pi].definition_id;
+    record_auto_action(act);
+}
+
+// ---- Forward Declarations for Cross-Unit Calls ----
+static bool units_pickup_weapon_is_age_based(long weapon_index);
+static float units_pickup_weapon_get_age(long weapon_index);
+static bool units_pickup_weapon_can_be_dual_wielded(long weapon_index);
+static bool units_pickup_weapon_can_only_be_dual_wielded(long weapon_index);
+static bool units_pickup_weapon_must_be_readied(long weapon_index);
+static bool units_pickup_game_engine_allow_weapon_pickup(long player_index, long weapon_index);
+void player_approve_pickup_weapon(long player_index, long weapon_index,
+                                  unit_weapon_pickup_result *__restrict pickup_result);
+
+// ---- Direct @source Imports: game_engine_default.cpp ----
+// @source source/game/game_engine_default.cpp|bool c_game_engine::allow_weapon_pickup(long player_index, long object_index) const|}
+// @source source/game/game_engine_default.cpp|bool c_game_engine::should_auto_pickup_weapon(long player_index, long object_index) const|}
+
+static bool units_pickup_game_engine_allow_weapon_pickup(long player_index, long weapon_index) {
+    c_game_engine *engine = units_pickup_current_game_engine();
+    return engine ? engine->allow_weapon_pickup(player_index, weapon_index) : true;
+}
+
+// ---- Direct @source Imports: items/weapons.cpp ----
+#define game_engine_player_has_infinite_ammo pickup_target::game_engine_player_has_infinite_ammo
+// @source source/items/weapons.cpp|bool weapon_is_support_weapon_or_must_be_readied(long weapon_index)|}
+// @source source/items/weapons.cpp|long weapon_get_rounds_inventory(long datum_index, long slot, bool exclude_linked)|}
+// @source source/items/weapons.cpp|bool weapon_counts_towards_inventory_limit(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_is_age_based(long definition_index)|}
+// @source source/items/weapons.cpp|float weapon_get_age(long object_index)|}
+// @source source/items/weapons.cpp|bool weapon_can_be_dual_wielded(long weapon_index)|}
+#undef game_engine_player_has_infinite_ammo
+
+static bool units_pickup_weapon_is_age_based(long weapon_index) {
+    return weapon_is_age_based(weapon_get(weapon_index)->definition_index);
+}
+static float units_pickup_weapon_get_age(long weapon_index) {
+    return weapon_get_age(weapon_index);
+}
+static bool units_pickup_weapon_can_be_dual_wielded(long weapon_index) {
+    return weapon_can_be_dual_wielded(weapon_index);
+}
+static bool units_pickup_weapon_can_only_be_dual_wielded(long weapon_index) {
+    return weapon_definition_get(weapon_get(weapon_index)->definition_index)
+        ->m_flags.test(_weapon_definition_can_only_be_dual_wielded);
+}
+static bool units_pickup_weapon_must_be_readied(long weapon_index) {
+    return weapon_definition_get(weapon_get(weapon_index)->definition_index)
+        ->m_flags.test(_weapon_definition_must_be_readied);
+}
+
+// ---- Direct @source Imports: units/bipeds.cpp & units/units.cpp ----
+// @source source/units/bipeds.cpp|void biped_get_physics_pill_from_definition(long _sym_p0, union real_point3d *position, float *height, float *offset)|}
+// @source source/units/units.cpp|bool unit_can_access_object(long unit_index, long object_index)|}
+// @source source/units/units.cpp|bool unit_can_pickup_equipment(long unit_index, long equipment_index)|}
+// @source source/units/units.cpp|bool unit_can_pickup_weapon(long unit_index, long weapon_index, e_weapon_addition_method mode,|}
+// @source source/units/units.cpp|bool player_should_auto_pickup_weapon(long player_index, long weapon_index)|}
+
+// ---- Direct @source Imports: game/players.cpp ----
+// Rename extern "C" symbols locally so this template never collides with
+// vehicle_entry.cpp.in or other templates in the combined build.rs TU.
+#define player_consider_interaction h3_pt_internal_player_consider_interaction
+#define player_consider_vehicle_seat h3_pt_internal_player_consider_vehicle_seat
+#define player_consider_flipped_vehicle h3_pt_internal_player_consider_flipped_vehicle
+#define player_handle_nearby_item h3_pt_internal_player_handle_nearby_item
+
+// @source source/game/players.cpp|static __forceinline void clear_interaction(s_player_interaction *interaction)|}
+// @source source/game/players.cpp|static __forceinline void clear_action_context(s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline real_point3d players_aim_camera_value(long unit_index)|}
+// @source source/game/players.cpp|float player_compute_aim_score(long p0, long p1)|}
+// @source source/game/players.cpp|extern "C" bool player_consider_interaction(long player_index, const s_player_interaction *interaction,|}
+// @source source/game/players.cpp|extern "C" bool player_consider_vehicle_seat(long player_index, long object_index, s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline float players_flipped_vehicle_distance_squared(const real_point3d *a, const real_point3d *b)|}
+// @source source/game/players.cpp|extern "C" bool player_consider_flipped_vehicle(long player_index, long object_index, s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline unit_datum *players_pickup_outer_unit(unsigned long index)|}
+// @source source/game/players.cpp|static __forceinline unit_datum *players_pickup_get_unit(const long &index)|}
+// @source source/game/players.cpp|static __forceinline unsigned long players_pickup_weapon_flags(long index)|}
+// @source source/game/players.cpp|static __forceinline bool players_pickup_support_weapon(long index)|}
+// @source source/game/players.cpp|static __forceinline bool players_pickup_must_be_readied(long index)|}
+// @source source/game/players.cpp|static __forceinline bool players_pickup_counts(long index)|}
+// @source source/game/players.cpp|static __forceinline bool players_object_is_multiplayer_cinematic_object(long object_index)|}
+// @source source/game/players.cpp|extern "C" void player_handle_nearby_item(long player_index, long object_index)|}
+// @source source/game/players.cpp|void player_examine_nearby_objects(long player_index)|}
+// @source source/game/players.cpp|static __forceinline short weapon_definition_multiplayer_type(long weapon_index)|}
+// @source source/game/players.cpp|static const float k_player_weapon_pickup_radius =|;
+// @source source/game/players.cpp|static __forceinline float players_weapon_distance_squared(const real_point3d *a, const real_point3d *b)|}
+// @source source/game/players.cpp|bool player_consider_weapon_interaction(long player_index, long weapon_index, s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline float players_equipment_distance_squared(const real_point3d *a, const real_point3d *b)|}
+// @source source/game/players.cpp|static __forceinline item_datum *players_equipment_object_get(s_data_array *const &data, long index)|}
+// @source source/game/players.cpp|static __forceinline bool players_consider_equipment_interaction(const long &player_index, const long &equipment_index,|}
+// @source source/game/players.cpp|bool player_consider_equipment_interaction(long player_index, long equipment_index, s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline s_players_globals *players_pickup_game_state_get(void)|}
+// @source source/game/players.cpp|static __forceinline unit_datum *players_approve_unit_get(const long &unit_index)|}
+// @source source/game/players.cpp|static __forceinline long players_approve_unit_inventory_get_weapon(long unit_index, short inventory_index)|}
+// @source source/game/players.cpp|void player_approve_pickup_weapon(long player_index, long weapon_index,|}
+// @source source/game/players.cpp|void player_find_action_context(long player_index, s_player_action_context *out_action_context)|}
+
+#undef player_handle_nearby_item
+#undef player_consider_flipped_vehicle
+#undef player_consider_vehicle_seat
+#undef player_consider_interaction
+
+#undef players_globals
+#undef global_scenario
+#undef game_globals
+#undef object_header_data
+
+// ---- Context Builder ----
+
+static int intern_weapon_def(Context &ctx, const FfiWeaponSlot &w) {
+    for (int i = 0; i < ctx.weapon_def_count; i++) {
+        if (ctx.weapon_def_ids[i] == w.definition_id) return i;
+    }
+    int slot = ctx.weapon_def_count++;
+    ctx.weapon_def_ids[slot] = w.definition_id;
+    weapon_definition &def = ctx.weapon_defs[slot];
+    def = {};
+    def.flags = w.weapon_flags;
+    def.multiplayer_weapon_type = w.multiplayer_weapon_type;
+    def.ammunition_weapon_definition_index = NONE;
+    ctx.mag_defs[slot] = {w.rounds_total_maximum, w.rounds_loaded_maximum, w.rounds_inventory_maximum};
+    def.magazines.s_tag_block::count = w.has_magazine ? 1 : 0;
+    def.magazines.address = &ctx.mag_defs[slot];
+    ctx.barrel_defs[slot] = {w.barrel_age_per_round, w.barrel_age_per_round};
+    def.barrel_count = 1;
+    def.barrels = &ctx.barrel_defs[slot];
+    return slot;
+}
+
+static int intern_equip_def(Context &ctx, int real_id, int equip_type, int grenade_type) {
+    for (int i = 0; i < ctx.equip_def_count; i++) {
+        if (ctx.equip_def_real_id[i] == real_id && ctx.equip_def_type[i] == equip_type &&
+            ctx.equip_def_grenade_type[i] == grenade_type) {
+            return i;
+        }
+    }
+    int slot = ctx.equip_def_count++;
+    ctx.equip_def_real_id[slot] = real_id;
+    ctx.equip_def_type[slot] = equip_type;
+    ctx.equip_def_grenade_type[slot] = grenade_type;
+    return slot;
+}
+
+static void init_context(Context &ctx, const FfiQuery *q, FfiAutoResult *auto_out) {
+    ctx = {};
+    ctx.query = q;
+    ctx.auto_out = auto_out;
+    ctx.header_table.data = reinterpret_cast<char *>(ctx.headers);
+    ctx.player_table.data = reinterpret_cast<char *>(&ctx.player);
+    ctx.globals.options.game_mode = q->multiplayer ? 2 : 1;
+    ctx.pglobals.input_flag = false;
+    ctx.scen.soft_surfaces[0].maximum_sink_depth[4] = q->soft_surface_sink_depth;
+
+    ctx.biped_def.physics.flags = q->biped_physics_flags;
+    ctx.biped_def.physics.height_standing = q->biped_standing_height;
+    ctx.biped_def.physics.height_crouching = q->biped_crouching_height;
+    ctx.biped_def.physics.radius = q->biped_pill_radius;
+
+    ctx.player.unit_index = q->actor_alive ? k_obj_actor : NONE;
+    ctx.player.flags = (unsigned long)q->player_flags;
+    ctx.player.traits.m_weapon_traits.m_infinite_ammo = (unsigned char)q->infinite_ammo_setting;
+    ctx.player.traits.m_weapon_traits.m_weapon_pickup = q->weapon_pickup_allowed ? 1 : 2;
+    ctx.player.configuration.host.team_index = q->actor_team;
+
+    unit_datum &actor = ctx.actor;
+    actor.object.definition_index = -2;
+    actor.object.parent_object_index = q->actor_in_vehicle ? 9999 : NONE;
+    actor.object.first_child_object_index = NONE;
+    actor.object.next_object_index = NONE;
+    actor.object.object_type = 0; // biped
+    actor.object.damage_flags = q->actor_alive ? 0ul : (1ul << 2);
+    actor.object.bounding_center = q->actor_bounding_center;
+    actor.object.bounding_radius = q->actor_bounding_radius;
+    actor.unit.player_index = q->actor_is_ai ? NONE : 0;
+    actor.unit.actor_index = q->actor_is_ai ? 1 : NONE;
+    actor.unit.driver_object_index = NONE;
+    actor.unit.team = q->actor_team;
+    actor.unit.parent_seat_index = NONE;
+    actor.unit.unit_flags = q->actor_crouched ? (1ul << 22) : 0ul;
+    actor.unit.aiming_vector = q->actor_aim;
+    actor.unit.equipment_object_index = NONE;
+    for (int i = 0; i < 4; i++) actor.unit.weapon_object_indices[i] = NONE;
+    for (int i = 0; i < 2; i++) {
+        actor.unit.current_weapon_indices[i] = (signed char)q->current_weapon_indices[i];
+        actor.unit.desired_weapon_indices[i] = (signed char)q->desired_weapon_indices[i];
+        actor.unit.current_weapon_set.indices[i] =
+            q->current_weapon_indices[i] >= 0 ? (unsigned char)q->current_weapon_indices[i] : 0xffu;
+    }
+    ctx.headers[k_obj_actor] = {&ctx.actor, 0};
+
+    if (q->has_held_equipment) {
+        int def_slot = intern_equip_def(ctx, q->held_equipment_definition_id, 2, NONE);
+        ctx.held_equip.object.definition_index = def_slot;
+        ctx.held_equip.object.parent_object_index = k_obj_actor;
+        ctx.held_equip.object.first_child_object_index = NONE;
+        ctx.held_equip.object.next_object_index = NONE;
+        ctx.held_equip.object.object_type = 3;
+        ctx.held_equip.owner_relation = 1;
+        ctx.held_equip.toss_unit_index = NONE;
+        ctx.held_equip.unit_object_index = k_obj_actor;
+        ctx.headers[k_obj_held_equip] = {&ctx.held_equip, 3};
+        actor.unit.equipment_object_index = k_obj_held_equip;
+    }
+
+    for (int s = 0; s < k_max_inv_weapons; s++) {
+        if (!q->inventory[s].present) continue;
+        int def_slot = intern_weapon_def(ctx, q->inventory[s]);
+        weapon_datum &w = ctx.inv_weapons[s];
+        w.item.object.definition_index = def_slot;
+        w.item.object.parent_object_index = k_obj_actor;
+        w.item.object.first_child_object_index = NONE;
+        w.item.object.next_object_index = NONE;
+        w.item.object.object_type = 2;
+        w.item.owner_relation = (s == q->current_weapon_indices[0] || s == q->current_weapon_indices[1]) ? 1 : 3;
+        w.item.toss_unit_index = NONE;
+        w.item.unit_object_index = k_obj_actor;
+        w.age = q->inventory[s].age;
+        w.magazines[0].rounds_loaded = q->inventory[s].rounds_loaded;
+        w.magazines[0].rounds_inventory = q->inventory[s].rounds_inventory;
+        long obj = k_obj_inv_base + s;
+        ctx.headers[obj] = {&w, 2};
+        actor.unit.weapon_object_indices[s] = obj;
+    }
+
+    for (int g = 0; g < 4; g++) {
+        ctx.grenade_counts[g] = q->grenade_counts[g];
+        ctx.grenade_max[g] = q->grenade_max[g];
+    }
+
+    int pcount = MIN(q->pickup_count, k_max_pickups);
+    for (int i = 0; i < pcount; i++) {
+        const FfiPickupCandidate &src = q->pickups[i];
+        long obj = k_obj_pickup_base + i;
+        if (src.kind == k_pickup_kind_weapon) {
+            int def_slot = intern_weapon_def(ctx, src.weapon);
+            weapon_datum &w = ctx.pickup_weapons[i];
+            w.item.object.definition_index = def_slot;
+            w.item.object.parent_object_index = src.attached ? 9998 : NONE;
+            w.item.object.first_child_object_index = NONE;
+            w.item.object.next_object_index = NONE;
+            w.item.object.object_type = 2;
+            w.item.object.flags_d6 = src.cinematic ? (1ul << 1) : 0ul;
+            w.item.object.bounding_center = src.bounding_center;
+            w.item.object.bounding_radius = src.bounding_radius;
+            w.item.owner_relation = (unsigned char)src.owner_relation;
+            w.item.toss_unit_index = src.tossed_by_actor ? k_obj_actor : NONE;
+            w.item.unit_object_index = NONE;
+            w.age = src.weapon.age;
+            w.magazines[0].rounds_loaded = src.weapon.rounds_loaded;
+            w.magazines[0].rounds_inventory = src.weapon.rounds_inventory;
+            ctx.headers[obj] = {&w, 2};
+        } else {
+            int eq_type = (src.kind == k_pickup_kind_grenade) ? NONE : (src.is_powerup ? 1 : 2);
+            int g_type = (src.kind == k_pickup_kind_grenade) ? src.grenade_type : NONE;
+            int def_slot = intern_equip_def(ctx, src.definition_id, eq_type, g_type);
+            item_datum &it = ctx.pickup_items[i];
+            it.object.definition_index = def_slot;
+            it.object.parent_object_index = src.attached ? 9998 : NONE;
+            it.object.first_child_object_index = NONE;
+            it.object.next_object_index = NONE;
+            it.object.object_type = 3;
+            it.object.flags_d6 = src.cinematic ? (1ul << 1) : 0ul;
+            it.object.bounding_center = src.bounding_center;
+            it.object.bounding_radius = src.bounding_radius;
+            it.owner_relation = (unsigned char)src.owner_relation;
+            it.toss_unit_index = src.tossed_by_actor ? k_obj_actor : NONE;
+            it.unit_object_index = NONE;
+            ctx.headers[obj] = {&it, 3};
+        }
+    }
+
+    int vcount = MIN(q->vehicle_count, k_max_vehicles);
+    for (int i = 0; i < vcount; i++) {
+        const FfiVehicleCandidate &src = q->vehicles[i];
+        long vobj = k_obj_vehicle_base + i;
+        vehicle_datum &v = ctx.vehicles[i];
+        v.object.definition_index = i;
+        v.object.parent_object_index = NONE;
+        v.object.first_child_object_index = NONE;
+        v.object.next_object_index = NONE;
+        v.object.object_type = 1;
+        v.object.damage_flags = 0;
+        v.object.bounding_center = src.bounding_center;
+        v.object.bounding_radius = src.bounding_radius;
+        v.unit.driver_object_index = src.has_driver ? 9997 : NONE;
+        v.vehicle.flags = src.flipping ? (1ul << 5) : 0ul;
+        ctx.headers[vobj] = {&v, 1};
+
+        long sobj = k_obj_seat_base + i;
+        vehicle_datum &vs = ctx.vehicle_seats[i];
+        vs.object.definition_index = i;
+        vs.object.parent_object_index = NONE;
+        vs.object.first_child_object_index = NONE;
+        vs.object.next_object_index = NONE;
+        vs.object.object_type = 1;
+        vs.object.bounding_center = src.seat_bounding_center;
+        vs.object.bounding_radius = src.bounding_radius;
+        ctx.headers[sobj] = {&vs, 1};
+    }
+}
+
+extern "C" void h3_pickup_find_action_context(const FfiQuery *query, FfiActionContextOut *out) {
+    if (!out) return;
+    *out = {};
+    out->seat_index = -1;
+    out->object_source_index = -1;
+    out->aim_score = 3.402823466e38f;
+    if (!query || !query->actor_alive) return;
+
+    Context ctx;
+    init_context(ctx, query, nullptr);
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    s_player_action_context ac;
+    player_find_action_context(0, &ac);
+
+    out->interaction_type = ac.interaction.type;
+    if (ac.interaction.type != 0 && ac.interaction.object_index != NONE) {
+        long obj = ac.interaction.object_index;
+        out->aim_score = player_compute_aim_score(k_obj_actor, obj);
+        if (ac.interaction.type == 1 || ac.interaction.type == 9) {
+            out->weapon_flags = ac.interaction.weapon_flags;
+            long pi = obj - k_obj_pickup_base;
+            if (pi >= 0 && pi < query->pickup_count) {
+                out->object_kind = 1;
+                out->object_source_index = query->pickups[pi].source_index;
+            }
+        } else if (ac.interaction.type == 2) {
+            long pi = obj - k_obj_pickup_base;
+            if (pi >= 0 && pi < query->pickup_count) {
+                out->object_kind = 1;
+                out->object_source_index = query->pickups[pi].source_index;
+            }
+        } else if (ac.interaction.type == 10) {
+            long vi = obj - k_obj_vehicle_base;
+            if (vi >= 0 && vi < query->vehicle_count) {
+                out->object_kind = 2;
+                out->object_source_index = query->vehicles[vi].source_index;
+            }
+        } else if (ac.interaction.type == 4 || ac.interaction.type == 5 ||
+                   ac.interaction.type == 6 || ac.interaction.type == 8) {
+            out->seat_index = ac.interaction.seat_index;
+            long vi = obj - k_obj_seat_base;
+            if (vi >= 0 && vi < query->vehicle_count) {
+                out->object_kind = 2;
+                out->object_source_index = query->vehicles[vi].source_index;
+            }
+        }
+    }
+
+    g_ctx = prev;
+}
+
+extern "C" void h3_pickup_examine_nearby(const FfiQuery *query, FfiAutoResult *out) {
+    if (!out) return;
+    out->count = 0;
+    if (!query || !query->actor_alive) return;
+
+    Context ctx;
+    init_context(ctx, query, out);
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    player_examine_nearby_objects(0);
+
+    g_ctx = prev;
+}
+
+extern "C" int h3_pickup_can_access_object(const FfiAccessQuery *query) {
+    if (!query) return 0;
+    Context ctx{};
+    ctx.access_query = query;
+    ctx.header_table.data = reinterpret_cast<char *>(ctx.headers);
+    ctx.scen.soft_surfaces[0].maximum_sink_depth[4] = query->soft_surface_sink_depth;
+    ctx.biped_def.physics.flags = query->biped_physics_flags;
+    ctx.biped_def.physics.height_standing = query->biped_standing_height;
+    ctx.biped_def.physics.height_crouching = query->biped_crouching_height;
+    ctx.biped_def.physics.radius = query->biped_pill_radius;
+
+    ctx.actor.object.definition_index = -2;
+    ctx.actor.object.parent_object_index = NONE;
+    ctx.actor.object.object_type = 0;
+    ctx.actor.unit.unit_flags = query->actor_crouched ? (1ul << 22) : 0ul;
+    ctx.headers[k_obj_actor] = {&ctx.actor, 0};
+
+    ctx.pickup_items[0].object.parent_object_index = query->target_attached ? 9998 : NONE;
+    ctx.pickup_items[0].object.object_type = (signed char)query->target_object_type;
+    ctx.pickup_items[0].object.bounding_center = query->target_point;
+    ctx.headers[k_obj_pickup_base] = {&ctx.pickup_items[0], (signed char)query->target_object_type};
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+    bool ok = unit_can_access_object(k_obj_actor, k_obj_pickup_base);
+    g_ctx = prev;
+    return ok ? 1 : 0;
+}
+
+extern "C" float h3_pickup_compute_aim_score(const FfiAimScoreQuery *query) {
+    if (!query) return 3.402823466e38f;
+    FfiQuery fq{};
+    fq.actor_camera = query->actor_camera;
+    fq.actor_aim = query->actor_aim;
+
+    Context ctx{};
+    ctx.query = &fq;
+    ctx.header_table.data = reinterpret_cast<char *>(ctx.headers);
+    ctx.actor.unit.aiming_vector = query->actor_aim;
+    ctx.headers[k_obj_actor] = {&ctx.actor, 0};
+    ctx.pickup_items[0].object.bounding_center = query->target_bounding_center;
+    ctx.headers[k_obj_pickup_base] = {&ctx.pickup_items[0], 2};
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+    float score = player_compute_aim_score(k_obj_actor, k_obj_pickup_base);
+    g_ctx = prev;
+    return score;
+}
+
+// Objective controllers consume contact lists before deciding whether this
+// particular weapon may be picked up (team, return timer, or auto-pickup).
+extern "C" int h3_pickup_mp_reach(float bound, const real_point3d* from, const real_point3d* to) {
+    unit_datum actor{};
+    auto* unit=&actor;
+    unit->object.bounding_radius=bound;
+    bool multiplayer_weapon=true;
+// @source source/game/players.cpp|float radius = unit->object.bounding_radius + (multiplayer_weapon ? 0.1f : 0.0f)|;
+    return players_weapon_distance_squared(from,to)<radius*radius;
+}
+
+} // namespace pickup_target
+
+#pragma pop_macro("__assume")
+#pragma pop_macro("memset")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("_rotl")
+#pragma pop_macro("DATUM_INDEX_TO_ABSOLUTE_INDEX")
+#pragma pop_macro("SET_BIT")
+#pragma pop_macro("FLAG_TEST")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")

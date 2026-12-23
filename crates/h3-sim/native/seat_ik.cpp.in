@@ -1,0 +1,776 @@
+// Halo 3 seated vehicle & weapon inverse kinematics compiled directly from
+// the supplied decompilation without custom tuning or approximated equations.
+//
+// Imported verbatim via @source:
+// - source/tag_files/string_ids.h: enum e_global_string_id
+// - source/animations/animation_playback_flags.h: enum e_animation_playback_flags
+// - source/animations/ik_point_iterator.h: class ik_point_iterator
+// - source/math/real_math.cpp:
+//     real_vector3d_build_axes_from_vectors,
+//     real_vector3d_build_axes_from_forward_and_left,
+//     matrix4x3_inverse_kinematics_adjust_matrices_new
+// - source/math/matrix_math.cpp:
+//     matrix3x3_rotation_from_quaternion,
+//     matrix4x3_from_point_and_quaternion,
+//     matrix4x3_transform_point,
+//     matrix4x3_inverse,
+//     matrix4x3_identity,
+//     matrix4x3_rotation_from_nonaxial_forward_and_left,
+//     matrix4x3_from_point_and_nonaxial_forward_and_left,
+//     matrix4x3_rotation_from_nonaxial_vectors,
+//     matrix4x3_from_point_and_nonaxial_vectors
+// - source/models/models.cpp: model_adjust_node_matrices_children_recursive
+// - source/models/render_models.cpp:
+//     render_model_find_marker_group_by_name,
+//     render_model_get_markers_by_group_index
+// - source/animations/animation_definitions.cpp:
+//     c_model_animation_graph::find_next_mode_ik_point,
+//     c_model_animation_graph::find_next_weapon_ik_point
+// - source/units/unit_animation.cpp:
+//     unit_animation_allows_playback_adjustment,
+//     unit_animation_allows_weapon_ik
+// - source/units/bipeds.cpp:
+//     unit_animation_allows_vehicle_ik,
+//     bipeds_animation_graph_get,
+//     bipeds_animation_graph_flags_size,
+//     biped_process_ik,
+//     process_mode_ik,
+//     biped_apply_inverse_kinematics
+// - source/animations/animation_manager.cpp:
+//     animation_manager_apply_vehicle_ik
+//
+// Documented platform boundary adapter:
+// - matrix4x3_compute_product in source/math/matrix_math.cpp:63 uses Xbox 360
+//   VMX128 intrinsics (__lvx/__vmaddfp/__vperm). Provided below as an exact
+//   scalar 4x3 rigid-scale product supporting in-place aliasing (b == out).
+
+namespace seat_ik_bridge {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("fabsf")
+#pragma push_macro("fabs")
+#pragma push_macro("sqrtf")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("PIN")
+#pragma push_macro("SEAT_IK_TAG_BLOCK_GET_ELEMENT")
+#pragma push_macro("TAG_BLOCK_GET_ELEMENT")
+#ifndef NULL
+#define NULL nullptr
+#endif
+#ifndef NONE
+#define NONE (-1)
+#endif
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef fabs
+#define fabs __builtin_fabs
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef PIN
+#define PIN(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
+#endif
+
+static constexpr float k_real_epsilon = 0.0001f;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float rasterizer_states_mode_7_depth_bias = -0.0001f;
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    unsigned char *p = (unsigned char *)dst;
+    for (unsigned long i = 0; i < n; ++i) p[i] = (unsigned char)val;
+    return dst;
+}
+static __forceinline void *memcpy(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (unsigned long i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+
+static constexpr long _string_id_invalid = -1;
+// @source source/tag_files/string_ids.h|enum e_global_string_id|}
+;
+// @source source/animations/animation_playback_flags.h|enum e_animation_playback_flags|}
+;
+
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_quaternion {
+    real_vector3d v;
+    float w;
+};
+struct real_matrix3x3 {
+    union {
+        struct {
+            real_vector3d forward;
+            real_vector3d left;
+            real_vector3d up;
+        };
+        float m[3][3];
+    };
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct {
+            real_vector3d forward;
+            real_vector3d left;
+            real_vector3d up;
+        };
+    };
+    real_point3d position;
+};
+
+static constexpr real_vector3d k_global_forward3d{{{1.0f, 0.0f, 0.0f}}};
+static constexpr real_vector3d k_global_left3d{{{0.0f, 1.0f, 0.0f}}};
+static constexpr real_vector3d k_global_right3d{{{0.0f, -1.0f, 0.0f}}};
+static constexpr real_vector3d k_global_up3d{{{0.0f, 0.0f, 1.0f}}};
+static constexpr real_vector3d k_global_down3d{{{0.0f, 0.0f, -1.0f}}};
+static constexpr const real_vector3d *global_forward3d = &k_global_forward3d;
+static constexpr const real_vector3d *global_left3d = &k_global_left3d;
+static constexpr const real_vector3d *global_right3d = &k_global_right3d;
+static constexpr const real_vector3d *global_up3d = &k_global_up3d;
+static constexpr const real_vector3d *global_down3d = &k_global_down3d;
+
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z; return p;
+}
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *v) {
+    v->i = b->x - a->x; v->j = b->y - a->y; v->k = b->z - a->z; return v;
+}
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t; r->y = p->y + v->j * t; r->z = p->z + v->k * t; return r;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k; return r;
+}
+static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real_vector3d *r) {
+    r->i = -a->i; r->j = -a->j; r->k = -a->k; return r;
+}
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (len > k_real_epsilon) {
+        float inv = 1.0f / len;
+        v->i *= inv; v->j *= inv; v->k *= inv;
+        return len;
+    }
+    return 0.0f;
+}
+
+// @source source/math/real_math.cpp|void real_vector3d_build_axes_from_vectors(const real_vector3d *forward_vector, const real_vector3d *up_vector,|}
+// @source source/math/real_math.cpp|void real_vector3d_build_axes_from_forward_and_left(const real_vector3d *forward_vector,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_rotation_from_quaternion(real_matrix3x3 *matrix, const real_quaternion *__restrict quaternion)|}
+
+static __forceinline void matrix4x3_rotation_from_quaternion(real_matrix4x3 *matrix, const real_quaternion *quaternion) {
+    matrix->scale = 1.0f;
+    matrix3x3_rotation_from_quaternion(&matrix->rotation, quaternion);
+    set_real_point3d(&matrix->position, 0.0f, 0.0f, 0.0f);
+}
+
+// @source source/math/matrix_math.cpp|void matrix4x3_from_point_and_quaternion(real_matrix4x3 *matrix, const real_point3d *point,|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_transform_point(const real_matrix4x3 *matrix, const real_point3d *point, real_point3d *result)|}
+// @source source/math/matrix_math.cpp|void matrix4x3_inverse(const real_matrix4x3 *matrix, real_matrix4x3 *result)|}
+// @source source/math/matrix_math.cpp|void matrix4x3_identity(real_matrix4x3 *matrix)|}
+// @source source/math/matrix_math.cpp|static __forceinline void matrix4x3_rotation_from_nonaxial_forward_and_left(real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_from_point_and_nonaxial_forward_and_left(real_matrix4x3 *matrix, const real_point3d *point,|}
+// @source source/math/matrix_math.cpp|static __forceinline void matrix4x3_rotation_from_nonaxial_vectors(real_matrix4x3 *matrix, const real_vector3d *forward,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_from_point_and_nonaxial_vectors(real_matrix4x3 *matrix, const real_point3d *point,|}
+
+// Scalar boundary adapter for VMX128 source/math/matrix_math.cpp::matrix4x3_compute_product.
+static void matrix4x3_compute_product(const real_matrix4x3 *a, const real_matrix4x3 *b, real_matrix4x3 *result) {
+    real_matrix4x3 r;
+    r.scale = a->scale * b->scale;
+    r.forward.i = a->forward.i * b->forward.i + a->left.i * b->forward.j + a->up.i * b->forward.k;
+    r.forward.j = a->forward.j * b->forward.i + a->left.j * b->forward.j + a->up.j * b->forward.k;
+    r.forward.k = a->forward.k * b->forward.i + a->left.k * b->forward.j + a->up.k * b->forward.k;
+    r.left.i = a->forward.i * b->left.i + a->left.i * b->left.j + a->up.i * b->left.k;
+    r.left.j = a->forward.j * b->left.i + a->left.j * b->left.j + a->up.j * b->left.k;
+    r.left.k = a->forward.k * b->left.i + a->left.k * b->left.j + a->up.k * b->left.k;
+    r.up.i = a->forward.i * b->up.i + a->left.i * b->up.j + a->up.i * b->up.k;
+    r.up.j = a->forward.j * b->up.i + a->left.j * b->up.j + a->up.j * b->up.k;
+    r.up.k = a->forward.k * b->up.i + a->left.k * b->up.j + a->up.k * b->up.k;
+    r.position.x = a->position.x + a->scale * (a->forward.i * b->position.x + a->left.i * b->position.y + a->up.i * b->position.z);
+    r.position.y = a->position.y + a->scale * (a->forward.j * b->position.x + a->left.j * b->position.y + a->up.j * b->position.z);
+    r.position.z = a->position.z + a->scale * (a->forward.k * b->position.x + a->left.k * b->position.y + a->up.k * b->position.z);
+    *result = r;
+}
+
+// @source source/math/real_math.cpp|void matrix4x3_inverse_kinematics_adjust_matrices_new(real_matrix4x3 *target, real_matrix4x3 *root,|}
+
+struct s_tag_block {
+    long count;
+    void *address;
+};
+static __forceinline void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (unsigned char *)block->address + (unsigned long)index * size;
+}
+#define SEAT_IK_TAG_BLOCK_GET_ELEMENT(block, index, type) \
+    ((type *)tag_block_get_element_with_size((block), (index), sizeof(type)))
+#ifdef TAG_BLOCK_GET_ELEMENT
+#undef TAG_BLOCK_GET_ELEMENT
+#endif
+#define TAG_BLOCK_GET_ELEMENT(block, index, type) SEAT_IK_TAG_BLOCK_GET_ELEMENT(block, index, type)
+
+struct render_model_node {
+    short parent_node_index;
+    short first_child_node_index;
+    short next_sibling_node_index;
+    real_point3d default_translation;
+    real_quaternion default_rotation;
+};
+
+struct render_model_marker {
+    signed char region_index;
+    signed char permutation_index;
+    short node_index;
+    real_point3d translation;
+    real_quaternion rotation;
+    float scale;
+};
+
+struct render_model_marker_group {
+    long name;
+    s_tag_block markers;
+};
+
+struct render_model_definition {
+    s_tag_block nodes;
+    s_tag_block marker_groups;
+};
+
+struct object_marker {
+    short node_index;
+    real_matrix4x3 node_to_marker;
+    real_matrix4x3 matrix;
+    float scale;
+};
+
+struct s_model_definition {
+    long render_model_index;
+};
+
+struct biped_definition {
+    struct {
+        struct { long index; } model;
+    } unit;
+};
+
+struct s_ik_point {
+    long marker;
+    long attach_to_marker;
+};
+
+// @source source/animations/ik_point_iterator.h|class ik_point_iterator|}
+;
+
+struct c_weapon_class {
+    long label;
+    s_tag_block m_ik_points;
+};
+
+struct c_animation_mode {
+    long label;
+    s_tag_block m_ik_points;
+    c_weapon_class *weapon_classes;
+    long weapon_class_count;
+    const c_weapon_class *find_class(long name) const {
+        for (long i = 0; i < weapon_class_count; ++i) {
+            if (weapon_classes[i].label == name) return &weapon_classes[i];
+        }
+        return nullptr;
+    }
+};
+
+struct c_model_animation {
+    unsigned short animation_flags;
+};
+
+struct c_model_animation_graph {
+    long node_count;
+    c_animation_mode *modes;
+    long mode_count;
+    long get_node_count() const { return node_count; }
+    const c_animation_mode *find_mode(long name) const {
+        for (long i = 0; i < mode_count; ++i) {
+            if (modes[i].label == name) return &modes[i];
+        }
+        return nullptr;
+    }
+    const c_weapon_class *find_weapon_class(long mode_name, long wc_name) const {
+        const c_animation_mode *m = find_mode(mode_name);
+        return m ? m->find_class(wc_name) : nullptr;
+    }
+    bool find_next_mode_ik_point(ik_point_iterator *iterator) const;
+    bool find_next_weapon_ik_point(ik_point_iterator *iterator) const;
+};
+
+// @source source/animations/animation_definitions.cpp|bool c_model_animation_graph::find_next_mode_ik_point(ik_point_iterator *iterator) const|}
+// @source source/animations/animation_definitions.cpp|bool c_model_animation_graph::find_next_weapon_ik_point(ik_point_iterator *iterator) const|}
+
+enum e_mixing_board_parent_slider_type {
+    _mixing_board_parent_slider_none = 0,
+    _mixing_board_parent_slider_regular = 1,
+    _mixing_board_parent_slider_inverse = 2,
+};
+
+template <long k_bits>
+struct t_short_fixed {
+    short m_value;
+    bool operator>(int v) const { return m_value > v; }
+    float export_real() const { return (float)m_value / (float)(1 << k_bits); }
+};
+
+struct c_animation_channel {
+    long m_definition_index;
+    const c_model_animation *m_anim;
+};
+
+struct c_animation_manager {
+    long m_graph_tag_index;
+    bool m_valid;
+    struct {
+        long mode;
+        long weapon_class;
+        long state;
+    } m_current_goal;
+    const c_model_animation *m_state_anim;
+    c_animation_channel m_action_channel;
+    float m_slider_weights[8];
+
+    bool valid() const { return m_valid; }
+    long get_state_name() const { return m_current_goal.state; }
+    const c_animation_channel *get_mixing_board_animation_channel(long) const { return &m_action_channel; }
+    t_short_fixed<13> get_slider_value_from_chain(long slider_index, e_mixing_board_parent_slider_type) const {
+        float w = (slider_index >= 0 && slider_index < 8) ? m_slider_weights[slider_index] : 0.0f;
+        if (w < 0.0f) w = 0.0f;
+        if (w > 1.0f) w = 1.0f;
+        t_short_fixed<13> out;
+        out.m_value = (short)(w * (float)(1 << 13) + 0.5f);
+        return out;
+    }
+};
+
+struct s_header_block_ref {
+    long offset;
+};
+
+struct object_datum {
+    long definition_index;
+    long parent_object_index;
+    s_header_block_ref animation;
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        short parent_seat_index;
+    } unit;
+};
+
+struct biped_datum {
+    object_datum object;
+    struct {
+        short parent_seat_index;
+    } unit;
+};
+
+struct object_header_datum {
+    object_datum *datum;
+};
+
+struct s_object_header_data {
+    object_header_datum *data;
+};
+
+struct s_tag_instance_entry {
+    void *definition;
+};
+
+static constexpr long k_max_nodes = 32;
+static constexpr long k_max_points = 16;
+static constexpr long k_max_markers = 16;
+
+struct s_seat_ik_context {
+    render_model_node nodes[k_max_nodes];
+    render_model_marker biped_markers[k_max_markers];
+    render_model_marker_group biped_groups[k_max_markers];
+    render_model_definition render_model;
+    s_model_definition model_def;
+    biped_definition biped_def;
+
+    s_ik_point points[k_max_points];
+    c_weapon_class weapon_class;
+    c_animation_mode mode;
+    c_model_animation_graph graph;
+
+    c_model_animation state_anim;
+    c_model_animation action_anim;
+
+    struct s_unit_storage {
+        biped_datum biped;
+        c_animation_manager manager;
+    } unit_storage;
+
+    object_header_datum header_entries[2];
+    s_object_header_data header_data;
+    s_tag_instance_entry tag_entries[8];
+
+    bool entering_state;
+    long target_marker_count;
+    long target_marker_ids[k_max_markers];
+    real_matrix4x3 target_marker_mats[k_max_markers];
+    real_matrix4x3 *active_node_matrices;
+    long active_node_count;
+    unsigned long last_processed_mask;
+};
+
+// Native tests run multiple independent simulations. The browser has an
+// isolated memory per WebAssembly instance.
+#ifdef __wasm__
+#define H3_SEAT_IK_LOCAL
+#else
+#define H3_SEAT_IK_LOCAL thread_local
+#endif
+static H3_SEAT_IK_LOCAL s_seat_ik_context g_ctx;
+static H3_SEAT_IK_LOCAL s_object_header_data *object_header_data = &g_ctx.header_data;
+static H3_SEAT_IK_LOCAL s_tag_instance_entry *global_tag_instances = g_ctx.tag_entries;
+
+static __forceinline long datum_index_to_absolute_index(long index) { return index; }
+static __forceinline void *tag_get(unsigned long, long index) {
+    return (index >= 0 && index < 8) ? g_ctx.tag_entries[index].definition : nullptr;
+}
+static __forceinline object_datum *object_get(long) { return &g_ctx.unit_storage.biped.object; }
+static __forceinline void *object_get_and_verify_type(long, long) { return &g_ctx.unit_storage.biped; }
+static __forceinline void *object_header_block_get(object_datum *obj, const s_header_block_ref *ref) {
+    return (char *)obj + ref->offset;
+}
+static __forceinline bool mover_is_in_entering_state(long) { return g_ctx.entering_state; }
+static __forceinline const c_model_animation *unit_animation_get_state_animation(const c_animation_manager *a) {
+    return a->m_state_anim;
+}
+static __forceinline const c_model_animation *unit_animation_channel_get_animation(const c_animation_channel *c) {
+    return c->m_anim;
+}
+
+// @source source/models/models.cpp|void model_adjust_node_matrices_children_recursive(const render_model_definition *render_model,|}
+// @source source/models/render_models.cpp|long render_model_find_marker_group_by_name(long tag_index, long name)|}
+// @source source/models/render_models.cpp|long render_model_get_markers_by_group_index(long render_model_definition_index, long marker_group_index,|}
+
+static short internal_object_get_markers_by_string_id(long object_index, long marker_name, object_marker *markers,
+                                                      short maximum_marker_count, bool) {
+    if (object_index == 0) {
+        long group_index = render_model_find_marker_group_by_name(2, marker_name);
+        return (short)render_model_get_markers_by_group_index(
+            2, group_index, nullptr, 0, nullptr, g_ctx.active_node_count, g_ctx.active_node_matrices, false, markers,
+            maximum_marker_count);
+    }
+    if (object_index == 1) {
+        for (long i = 0; i < g_ctx.target_marker_count; ++i) {
+            if (g_ctx.target_marker_ids[i] == marker_name) {
+                markers[0].node_index = 0;
+                matrix4x3_identity(&markers[0].node_to_marker);
+                markers[0].matrix = g_ctx.target_marker_mats[i];
+                markers[0].scale = 1.0f;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// @source source/units/unit_animation.cpp|bool unit_animation_allows_playback_adjustment(long unit_index, e_animation_playback_flags playback_flag)|}
+// @source source/units/unit_animation.cpp|extern "C" bool unit_animation_allows_weapon_ik(long unit_index)|}
+// @source source/units/bipeds.cpp|bool unit_animation_allows_vehicle_ik(long unit_index)|}
+
+static const float bipeds_ik_one = 1.0f;
+static const float bipeds_ik_epsilon = 0.0001f;
+static __forceinline float bipeds_ik_get_one() { return bipeds_ik_one; }
+
+// @source source/units/bipeds.cpp|extern "C" void biped_apply_inverse_kinematics(long model_index, long node_index, const real_matrix4x3 *basis,|}
+// @source source/units/bipeds.cpp|static __forceinline const c_model_animation_graph *bipeds_animation_graph_get(const c_animation_manager *animation)|}
+// @source source/units/bipeds.cpp|static __forceinline long bipeds_animation_graph_flags_size(const c_model_animation_graph *graph)|}
+// @source source/units/bipeds.cpp|extern "C" void biped_process_ik(long object_index, long marker_name, long weapon_name, bool mode_ik, float weight,|}
+// @source source/units/bipeds.cpp|void process_mode_ik(long object_index, long marker_name, long node_count, real_matrix4x3 *node_matrices)|}
+// @source source/animations/animation_manager.cpp|extern "C" void animation_manager_apply_vehicle_ik(long object_index, long marker_name, long ik_index,|}
+
+static void mat16_to_4x3(const float *m, real_matrix4x3 *out) {
+    out->scale = 1.0f;
+    out->forward.i = m[0];  out->forward.j = m[1];  out->forward.k = m[2];
+    out->left.i    = m[4];  out->left.j    = m[5];  out->left.k    = m[6];
+    out->up.i      = m[8];  out->up.j      = m[9];  out->up.k      = m[10];
+    out->position.x = m[12]; out->position.y = m[13]; out->position.z = m[14];
+}
+
+static void mat4x3_to_16(const real_matrix4x3 *in, float *m) {
+    m[0]  = in->forward.i; m[1]  = in->forward.j; m[2]  = in->forward.k; m[3]  = 0.0f;
+    m[4]  = in->left.i;    m[5]  = in->left.j;    m[6]  = in->left.k;    m[7]  = 0.0f;
+    m[8]  = in->up.i;      m[9]  = in->up.j;      m[10] = in->up.k;      m[11] = 0.0f;
+    m[12] = in->position.x; m[13] = in->position.y; m[14] = in->position.z; m[15] = 1.0f;
+}
+
+static void setup_common_tables() {
+    g_ctx.tag_entries[0].definition = &g_ctx.biped_def;
+    g_ctx.tag_entries[1].definition = &g_ctx.model_def;
+    g_ctx.tag_entries[2].definition = &g_ctx.render_model;
+    g_ctx.tag_entries[3].definition = &g_ctx.graph;
+    g_ctx.biped_def.unit.model.index = 1;
+    g_ctx.model_def.render_model_index = 2;
+
+    g_ctx.unit_storage.biped.object.definition_index = 0;
+    g_ctx.unit_storage.biped.object.animation.offset =
+        (long)((char *)&g_ctx.unit_storage.manager - (char *)&g_ctx.unit_storage.biped.object);
+    g_ctx.header_entries[0].datum = &g_ctx.unit_storage.biped.object;
+    g_ctx.header_data.data = g_ctx.header_entries;
+}
+
+struct s_seat_ik_scratch {
+    short parent_indices[k_max_nodes];
+    short first_child[k_max_nodes];
+    short next_sibling[k_max_nodes];
+    int point_marker_ids[k_max_points];
+    int point_attach_ids[k_max_points];
+    int biped_marker_ids[k_max_markers];
+    short biped_marker_nodes[k_max_markers];
+    float biped_marker_pos3[k_max_markers * 3];
+    float biped_marker_quat4[k_max_markers * 4];
+    int target_marker_ids[k_max_markers];
+    float target_marker_mat16[k_max_markers * 16];
+    float node_matrices_16[k_max_nodes * 16];
+};
+
+static_assert(__builtin_offsetof(s_seat_ik_scratch, parent_indices) == 0, "off_parent");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, first_child) == 64, "off_first_child");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, next_sibling) == 128, "off_next_sibling");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, point_marker_ids) == 192, "off_pt_marker");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, point_attach_ids) == 256, "off_pt_attach");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, biped_marker_ids) == 320, "off_bm_id");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, biped_marker_nodes) == 384, "off_bm_node");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, biped_marker_pos3) == 416, "off_bm_pos");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, biped_marker_quat4) == 608, "off_bm_quat");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, target_marker_ids) == 864, "off_tm_id");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, target_marker_mat16) == 928, "off_tm_mat");
+static_assert(__builtin_offsetof(s_seat_ik_scratch, node_matrices_16) == 1952, "off_nodes");
+static_assert(sizeof(s_seat_ik_scratch) == 4000, "scratch_size");
+
+static H3_SEAT_IK_LOCAL s_seat_ik_scratch g_scratch;
+
+} // namespace seat_ik_bridge
+
+extern "C" bool h3_seat_ik_allows_vehicle_ik(bool has_parent_seat, bool entering, int state_id,
+                                             unsigned short state_anim_flags, unsigned short action_anim_flags) {
+    using namespace seat_ik_bridge;
+    setup_common_tables();
+    g_ctx.entering_state = entering;
+    g_ctx.unit_storage.biped.object.parent_object_index = has_parent_seat ? 1 : NONE;
+    g_ctx.unit_storage.biped.unit.parent_seat_index = has_parent_seat ? 0 : (short)NONE;
+    g_ctx.state_anim.animation_flags = state_anim_flags;
+    g_ctx.action_anim.animation_flags = action_anim_flags;
+    g_ctx.unit_storage.manager.m_valid = true;
+    g_ctx.unit_storage.manager.m_graph_tag_index = 3;
+    g_ctx.unit_storage.manager.m_current_goal.state = state_id;
+    g_ctx.unit_storage.manager.m_state_anim = &g_ctx.state_anim;
+    g_ctx.unit_storage.manager.m_action_channel.m_definition_index = _string_id_invalid;
+    g_ctx.unit_storage.manager.m_action_channel.m_anim = &g_ctx.action_anim;
+    return unit_animation_allows_vehicle_ik(0);
+}
+
+extern "C" bool h3_seat_ik_allows_weapon_ik(bool entering, bool dual_wielding, int state_id, int action_id,
+                                            unsigned short state_anim_flags, unsigned short action_anim_flags) {
+    using namespace seat_ik_bridge;
+    setup_common_tables();
+    g_ctx.entering_state = entering;
+    g_ctx.state_anim.animation_flags = state_anim_flags;
+    g_ctx.action_anim.animation_flags = action_anim_flags;
+    g_ctx.unit_storage.manager.m_valid = true;
+    g_ctx.unit_storage.manager.m_graph_tag_index = 3;
+    g_ctx.unit_storage.manager.m_current_goal.state = state_id;
+    g_ctx.unit_storage.manager.m_state_anim = &g_ctx.state_anim;
+    g_ctx.unit_storage.manager.m_action_channel.m_definition_index = action_id;
+    g_ctx.unit_storage.manager.m_action_channel.m_anim = &g_ctx.action_anim;
+    bool allowed = unit_animation_allows_weapon_ik(0);
+    // Match units/bipeds.cpp::biped_postprocess_node_matrices:3177
+    if (dual_wielding) allowed = false;
+    return allowed;
+}
+
+extern "C" void h3_seat_ik_apply_single(int node_count, const short *parent_indices, const short *first_child,
+                                        const short *next_sibling, int node_index, const float *basis_mat16,
+                                        const float *target_mat16, float weight, float *node_matrices_16) {
+    using namespace seat_ik_bridge;
+    if (node_count <= 0 || node_count > k_max_nodes || node_index < 0 || node_index >= node_count) return;
+    setup_common_tables();
+    for (int i = 0; i < node_count; ++i) {
+        g_ctx.nodes[i].parent_node_index = parent_indices[i];
+        g_ctx.nodes[i].first_child_node_index = first_child[i];
+        g_ctx.nodes[i].next_sibling_node_index = next_sibling[i];
+    }
+    g_ctx.render_model.nodes.count = node_count;
+    g_ctx.render_model.nodes.address = g_ctx.nodes;
+    g_ctx.render_model.marker_groups.count = 0;
+    g_ctx.render_model.marker_groups.address = nullptr;
+
+    real_matrix4x3 mats[k_max_nodes];
+    for (int i = 0; i < node_count; ++i) mat16_to_4x3(node_matrices_16 + i * 16, &mats[i]);
+    real_matrix4x3 basis, target;
+    mat16_to_4x3(basis_mat16, &basis);
+    mat16_to_4x3(target_mat16, &target);
+
+    biped_apply_inverse_kinematics(2, node_index, &basis, &target, weight, node_count, mats);
+
+    for (int i = 0; i < node_count; ++i) mat4x3_to_16(&mats[i], node_matrices_16 + i * 16);
+}
+
+extern "C" int h3_seat_ik_run_pass(bool is_weapon_ik, float weight, int node_count, const short *parent_indices,
+                                   const short *first_child, const short *next_sibling, int point_count,
+                                   const int *point_marker_ids, const int *point_attach_ids, int biped_marker_count,
+                                   const int *biped_marker_ids, const short *biped_marker_nodes,
+                                   const float *biped_marker_pos3, const float *biped_marker_quat4,
+                                   int target_marker_count, const int *target_marker_ids,
+                                   const float *target_marker_mat16, float *node_matrices_16) {
+    using namespace seat_ik_bridge;
+    if (node_count <= 0 || node_count > k_max_nodes) return 0;
+    if (point_count <= 0) return 0;
+    if (point_count > k_max_points) point_count = k_max_points;
+    if (biped_marker_count > k_max_markers) biped_marker_count = k_max_markers;
+    if (target_marker_count > k_max_markers) target_marker_count = k_max_markers;
+
+    setup_common_tables();
+    for (int i = 0; i < node_count; ++i) {
+        g_ctx.nodes[i].parent_node_index = parent_indices[i];
+        g_ctx.nodes[i].first_child_node_index = first_child[i];
+        g_ctx.nodes[i].next_sibling_node_index = next_sibling[i];
+    }
+    g_ctx.render_model.nodes.count = node_count;
+    g_ctx.render_model.nodes.address = g_ctx.nodes;
+
+    for (int i = 0; i < biped_marker_count; ++i) {
+        g_ctx.biped_markers[i].region_index = -1;
+        g_ctx.biped_markers[i].permutation_index = -1;
+        g_ctx.biped_markers[i].node_index = biped_marker_nodes[i];
+        g_ctx.biped_markers[i].translation.x = biped_marker_pos3[i * 3 + 0];
+        g_ctx.biped_markers[i].translation.y = biped_marker_pos3[i * 3 + 1];
+        g_ctx.biped_markers[i].translation.z = biped_marker_pos3[i * 3 + 2];
+        g_ctx.biped_markers[i].rotation.v.i = biped_marker_quat4[i * 4 + 0];
+        g_ctx.biped_markers[i].rotation.v.j = biped_marker_quat4[i * 4 + 1];
+        g_ctx.biped_markers[i].rotation.v.k = biped_marker_quat4[i * 4 + 2];
+        g_ctx.biped_markers[i].rotation.w = biped_marker_quat4[i * 4 + 3];
+        g_ctx.biped_markers[i].scale = 1.0f;
+
+        g_ctx.biped_groups[i].name = biped_marker_ids[i];
+        g_ctx.biped_groups[i].markers.count = 1;
+        g_ctx.biped_groups[i].markers.address = &g_ctx.biped_markers[i];
+    }
+    g_ctx.render_model.marker_groups.count = biped_marker_count;
+    g_ctx.render_model.marker_groups.address = g_ctx.biped_groups;
+
+    for (int i = 0; i < point_count; ++i) {
+        g_ctx.points[i].marker = point_marker_ids[i];
+        g_ctx.points[i].attach_to_marker = point_attach_ids[i];
+    }
+    g_ctx.weapon_class.label = 1001;
+    g_ctx.weapon_class.m_ik_points.count = is_weapon_ik ? point_count : 0;
+    g_ctx.weapon_class.m_ik_points.address = g_ctx.points;
+
+    g_ctx.mode.label = 1000;
+    g_ctx.mode.m_ik_points.count = is_weapon_ik ? 0 : point_count;
+    g_ctx.mode.m_ik_points.address = g_ctx.points;
+    g_ctx.mode.weapon_classes = &g_ctx.weapon_class;
+    g_ctx.mode.weapon_class_count = 1;
+
+    g_ctx.graph.node_count = node_count;
+    g_ctx.graph.modes = &g_ctx.mode;
+    g_ctx.graph.mode_count = 1;
+
+    g_ctx.target_marker_count = target_marker_count;
+    for (int i = 0; i < target_marker_count; ++i) {
+        g_ctx.target_marker_ids[i] = target_marker_ids[i];
+        mat16_to_4x3(target_marker_mat16 + i * 16, &g_ctx.target_marker_mats[i]);
+    }
+
+    real_matrix4x3 mats[k_max_nodes];
+    for (int i = 0; i < node_count; ++i) mat16_to_4x3(node_matrices_16 + i * 16, &mats[i]);
+    g_ctx.active_node_matrices = mats;
+    g_ctx.active_node_count = node_count;
+
+    g_ctx.unit_storage.manager.m_valid = true;
+    g_ctx.unit_storage.manager.m_graph_tag_index = 3;
+    g_ctx.unit_storage.manager.m_current_goal.mode = 1000;
+    g_ctx.unit_storage.manager.m_current_goal.weapon_class = 1001;
+    g_ctx.unit_storage.manager.m_current_goal.state = _string_id_idle;
+    for (int i = 0; i < 8; ++i) g_ctx.unit_storage.manager.m_slider_weights[i] = 0.0f;
+    g_ctx.unit_storage.manager.m_slider_weights[is_weapon_ik ? 5 : 6] = weight;
+
+    real_matrix4x3 before[k_max_nodes];
+    for (int i = 0; i < node_count; ++i) before[i] = mats[i];
+
+    if (is_weapon_ik) {
+        process_mode_ik(0, 1, node_count, mats);
+    } else {
+        animation_manager_apply_vehicle_ik(0, 1, node_count, mats);
+    }
+
+    int changed_mask = 0;
+    for (int i = 0; i < node_count; ++i) {
+        mat4x3_to_16(&mats[i], node_matrices_16 + i * 16);
+        if (mats[i].position.x != before[i].position.x || mats[i].position.y != before[i].position.y ||
+            mats[i].position.z != before[i].position.z || mats[i].forward.i != before[i].forward.i ||
+            mats[i].left.j != before[i].left.j || mats[i].up.k != before[i].up.k) {
+            changed_mask |= (1 << i);
+        }
+    }
+    g_ctx.active_node_matrices = nullptr;
+    return changed_mask;
+}
+
+extern "C" void *h3_seat_ik_scratch_ptr() {
+    return &seat_ik_bridge::g_scratch;
+}
+
+extern "C" int h3_seat_ik_run_pass_scratch(bool is_weapon_ik, float weight, int node_count, int point_count,
+                                           int biped_marker_count, int target_marker_count) {
+    using namespace seat_ik_bridge;
+    return h3_seat_ik_run_pass(
+        is_weapon_ik, weight, node_count, g_scratch.parent_indices, g_scratch.first_child, g_scratch.next_sibling,
+        point_count, g_scratch.point_marker_ids, g_scratch.point_attach_ids, biped_marker_count,
+        g_scratch.biped_marker_ids, g_scratch.biped_marker_nodes, g_scratch.biped_marker_pos3,
+        g_scratch.biped_marker_quat4, target_marker_count, g_scratch.target_marker_ids,
+        g_scratch.target_marker_mat16, g_scratch.node_matrices_16);
+}
+
+#pragma pop_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma pop_macro("SEAT_IK_TAG_BLOCK_GET_ELEMENT")
+#pragma pop_macro("PIN")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("fabs")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+#undef H3_SEAT_IK_LOCAL

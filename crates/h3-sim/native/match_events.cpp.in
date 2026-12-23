@@ -1,0 +1,54 @@
+// CHUD and announcer both use the same response. Look up each player's
+// result against the packed multiplayer_globals block for the incoming type.
+#pragma push_macro("TAG_GET")
+#undef TAG_GET
+namespace match_events_bridge {
+// @source source/game/game_engine_simulation.cpp|enum e_game_engine_event_response_category|struct s_game_engine_simulation_wchar_string
+struct s_multiplayer_event_response_definition {
+    int event, audience, required_field, excluded_audience;
+};
+struct s_game_engine_event_data {
+    int type, event, cause_player_index, effect_player_index, cause_team_index, effect_team_index;
+};
+struct s_tag_block {
+    int count;
+    s_multiplayer_event_response_definition *rows;
+};
+struct s_multiplayer_runtime_globals_definition {
+    s_tag_block general_events, slayer_events, ctf_events, oddball_events, king_events, flavor_events,
+        juggernaut_events, territories_events, assault_events, infection_events, vip_events;
+};
+struct s_multiplayer_globals_definition {
+    struct { void* address; } runtime;
+};
+struct player_datum { struct {struct { int team_index; } host; } configuration; };
+
+struct Responses {
+    s_multiplayer_globals_definition globals;
+    player_datum local;
+
+    player_datum *tls_player_data(){return &local;}
+    template<class T> static T *datum_get(player_datum *p,long) {return p;}
+    static s_multiplayer_event_response_definition *game_engine_simulation_response_get(s_tag_block *block,long n) {
+        return block->rows+n;
+    }
+#define TAG_GET(group,type,index) (&globals)
+// @source source/game/game_engine_simulation.cpp|s_multiplayer_event_response_definition *audience_member_find_response(long player_index,|}
+// @source source/game/game_engine_simulation.cpp|s_multiplayer_event_response_definition *find_event_response(long player_index,|}
+};
+static_assert(sizeof(s_multiplayer_event_response_definition)==16);
+extern "C" int h3_match_event_response(int viewer,int team,const s_game_engine_event_data *ev,
+                                       s_multiplayer_event_response_definition *rows,int count) {
+    if (count<=0 || !rows || !ev) return -1;
+    // The caller supplies only the block matching ev->type. The source
+    // function still selects it by the original category enum.
+    s_tag_block block{count,rows};
+    s_multiplayer_runtime_globals_definition runtime{block,block,block,block,block,block,block,block,block,block,block};
+    Responses session{};
+    session.globals.runtime.address=&runtime;
+    session.local.configuration.host.team_index=team;
+    auto *result=session.audience_member_find_response(viewer,ev);
+    return result ? (int)(result-rows) : -1;
+}
+} // namespace match_events_bridge
+#pragma pop_macro("TAG_GET")

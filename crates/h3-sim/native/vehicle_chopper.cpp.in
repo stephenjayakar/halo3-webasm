@@ -1,0 +1,892 @@
+// Chopper controller compiled directly from the user's reference tree.
+// Namespace-isolated from drive/flight; reuses vehicle_drive.cpp.in's
+// h3_tire and h3_tire_integrate for friction points and damping integration.
+namespace chopper {
+using vehicle::s_vehicle_engine;
+using vehicle::s_vehicle_engine_definition;
+using vehicle::s_vehicle_gear_definition;
+using vehicle::s_tag_block;
+using vehicle::s_tag_reference;
+using vehicle::vehicle_engine_update;
+using vehicle::vehicle_engine_get_desired_gear;
+
+extern "C" double h3_fmod(double x, double y);
+
+static constexpr float k_pi = 3.14159265359f;
+static constexpr float k_two_pi = 6.28318530718f;
+static float arctangent(float y, float x) { return h3_atan2(y, x); }
+static double atan2(double y, double x) { return (double)h3_atan2((float)y, (float)x); }
+static double pow(double x, double y) { return h3_pow(x, y); }
+static double fabs(double x) { return __builtin_fabs(x); }
+static double sin(double x) { return (double)observer_projection::h3_sin((float)x); }
+static double cos(double x) { return (double)observer_projection::h3_cos((float)x); }
+static double fmod(double x, double y) { return h3_fmod(x, y); }
+static float square_root(float x) { return sqrtf(x); }
+static float real_constant_pool_zero() { return 0.0f; }
+static float real_constant_pool_one() { return 1.0f; }
+
+struct clock_t { float tick_length; int ticks_per_second; int time; };
+static constexpr clock_t local_clock{1.0f / 30.0f, 30, 0};
+static constexpr const clock_t *TLS_GAME_TIME_GLOBALS = &local_clock;
+static constexpr const clock_t *game_time_globals = &local_clock;
+static float game_tick_length() { return local_clock.tick_length; }
+static int game_seconds_to_ticks_round(float s) { return int(s * 30.0f + 0.5f); }
+static float game_seconds_to_ticks_real(float s) { return s * 30.0f; }
+
+struct real_vector2d { float i, j; };
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    real_vector2d xy;
+    float n[3];
+};
+using real_point3d = real_vector3d;
+struct real_quaternion { real_vector3d v; float w; };
+union real_matrix3x3 {
+    struct { real_vector3d forward, left, up; };
+    float m[3][3];
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static constexpr real_vector3d zero3{0.0f, 0.0f, 0.0f};
+static constexpr real_vector3d fwd3{1.0f, 0.0f, 0.0f};
+static constexpr real_vector3d up3{0.0f, 0.0f, 1.0f};
+static constexpr real_vector3d down3{0.0f, 0.0f, -1.0f};
+static constexpr const real_vector3d *global_zero_vector3d = &zero3;
+static constexpr const real_point3d *global_origin3d = &zero3;
+static constexpr const real_vector3d *global_forward3d = &fwd3;
+static constexpr const real_vector3d *global_up3d = &up3;
+static constexpr const real_vector3d *global_down3d = &down3;
+
+static float dot_product2d(const real_vector2d *a, const real_vector2d *b) { return a->i * b->i + a->j * b->j; }
+static float magnitude2d(const real_vector2d *a) { return sqrtf(dot_product2d(a, a)); }
+static void vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+}
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_7_depth_bias =|;
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector, float scale, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *point_from_line3d(const real_vector3d *point, const real_vector3d *vector, float t,|}
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_rotation_from_quaternion(|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_multiply(const real_matrix3x3 *a,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_transpose(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix3x3_transform_vector(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_inverse_transform_vector(|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(|}
+
+// Scalar mechanical equivalent of source/math/matrix_math.cpp::matrix4x3_compute_product
+// (source uses Xbox 360 VMX __vector4 / __vpermwi / __vmaddfp intrinsics).
+static void matrix4x3_compute_product(const real_matrix4x3 *m1, const real_matrix4x3 *m2, real_matrix4x3 *result) {
+    real_matrix4x3 out{};
+    out.scale = m1->scale * m2->scale;
+    matrix3x3_multiply(&m1->rotation, &m2->rotation, &out.rotation);
+    real_vector3d pos{};
+    matrix3x3_transform_vector(&m1->rotation, &m2->position, &pos);
+    out.position.x = m1->position.x + pos.i * m1->scale;
+    out.position.y = m1->position.y + pos.j * m1->scale;
+    out.position.z = m1->position.z + pos.k * m1->scale;
+    *result = out;
+}
+
+// @source source/physics/physics_variable_types.h|struct physics_variable_speed|static_assert
+// @source source/physics/physics_variables.cpp|static __forceinline float float_sign(|}
+// @source source/physics/physics_variables.cpp|void physics_variable_speed_update(|}
+// @source source/physics/physics_variables.cpp|bool physics_variable_position_update_seek(|}
+// @source source/physics/physics_variables.cpp|int physics_variable_speed_update_seek(|}
+
+#define CHOPPER_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define CHOPPER_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define CHOPPER_PIN(a, low, high) CHOPPER_MIN(CHOPPER_MAX(a, low), high)
+#define FLAG_TEST(v, b) (((v) & (1u << (b))) != 0)
+#define TEST_BIT(v, b) (((v) & (1u << (b))) != 0)
+#define TAG_GET(group, type, index) ((type *)tag_get((group), (index)))
+
+struct s_vehicle_steering_control_definition {
+    float overdampen_cusp_angle;
+    float overdampen_exponent;
+};
+struct s_vehicle_turning_control_definition {
+    physics_variable_position turn_bounds;
+    float turn_rate;
+};
+// @source source/units/vehicle_type_chopper.cpp|struct s_vehicle_chopper_definition|}
+;
+
+struct s_seat_acceleration_entry {
+    float seconds;
+    float scale;
+};
+
+struct s_havok_vehicle_anti_gravity_point_definition {
+    int marker_name;
+    unsigned int flags;
+    float antigrav_strength;
+    float antigrav_offset;
+    float antigrav_height;
+    float antigrav_damp_factor;
+    float antigrav_normal_k1;
+    float antigrav_normal_k0;
+    float radius;
+};
+
+struct s_havok_vehicle_friction_point_definition {
+    int marker_name;
+    unsigned int flags;
+    float fraction_of_total_mass;
+    float radius;
+    float damaged_radius;
+    short friction_type;
+    short _pad0;
+    float moving_friction_velocity_diff;
+    float e_brake_moving_friction;
+    float e_brake_friction;
+    float e_brake_moving_friction_vel_diff;
+    char _pad1[76 - 40];
+};
+// vehicle_type_chopper.cpp::update_physics indexes friction_points with stride 76.
+static_assert(sizeof(s_havok_vehicle_friction_point_definition) == 76);
+
+struct s_havok_vehicle_physics_definition {
+    int flags;
+    float static_friction;
+    float spring_constant;
+    float spring_damping;
+    float dynamic_friction;
+    float maximum_k;
+    float minimum_k;
+    float maximum_friction_acceleration;
+    float anti_gravity_modulation;
+    float steering_scale;
+    float gravity_scale;
+    s_tag_block anti_gravity_points;
+    s_tag_block friction_points;
+};
+
+struct vehicle_definition {
+    unsigned int flags;
+    float boost_peak_power;
+    float boost_peak_time;
+    float boost_dead_time;
+    float boost_decay_time;
+    float boost_fraction;
+    s_tag_block seat_accelerations;
+    s_tag_block chopper;
+    s_havok_vehicle_physics_definition havok_vehicle_physics;
+};
+using unit_definition = vehicle_definition;
+
+struct Flags16 {
+    unsigned short bits;
+    bool test(int i) const { return FLAG_TEST(bits, i); }
+    void set(int i, bool v) { bits = v ? (unsigned short)(bits | (1u << i)) : (unsigned short)(bits & ~(1u << i)); }
+};
+
+struct vehicle_datum {
+    struct {
+        int definition_index;
+        int object_type;
+        int havok_component_index;
+        int havok_component;
+        unsigned int damage_flags;
+        real_vector3d forward;
+        real_vector3d up;
+        real_vector3d translational_velocity;
+        real_vector3d angular_velocity;
+    } object;
+    struct {
+        real_vector3d facing_vector;
+        real_vector3d desired_aiming_vector;
+        real_vector3d throttle;
+        union {
+            float seat_acceleration_fractions[2];
+            float throttle_scale;
+        };
+        float boost_time;
+        float boost_decay_time;
+        unsigned int control_flags;
+        unsigned int unit_flags;
+        int driver_object_index;
+        int gunner_object_index;
+        short stun_ticks;
+    } unit;
+    struct {
+        union {
+            unsigned short flags;
+            Flags16 m_flags;
+        };
+        int grounded;
+    } vehicle;
+};
+using unit_datum = vehicle_datum;
+
+constexpr int NONE = -1;
+constexpr int _object_mask_vehicle = 2;
+constexpr int _vehicle_flag_3 = 3;
+
+struct object_marker {
+    short node_index;
+    real_matrix4x3 node_to_marker;
+    real_matrix4x3 matrix;
+};
+
+struct s_havok_vehicle_anti_gravity_point {
+    real_matrix4x3 matrix;
+    real_point3d marker_position;
+    real_vector3d position_offset;
+    real_vector3d velocity;
+    real_vector3d force;
+    real_vector3d torque;
+    long local_physics_object_index;
+    bool active;
+    bool is_root_node;
+    real_point3d node_position;
+    real_vector3d spring_force;
+    float strength;
+    float oscillation;
+    float compression;
+};
+
+struct s_friction_vehicle_physics_point_datum {
+    real_matrix4x3 matrix;
+    real_point3d marker_position;
+    real_vector3d position_offset;
+    real_vector3d velocity;
+    real_vector3d force;
+    real_vector3d torque;
+    bool grounded;
+    bool sliding;
+    bool destroyed;
+    bool braking;
+    float compression;
+    float current_radius;
+    float normal_force;
+    float forward_velocity;
+    float lateral_speed;
+};
+
+struct s_havok_vehicle_physics_instance {
+    long object_index;
+    s_havok_vehicle_physics_definition *definition;
+    real_matrix4x3 world_matrix;
+    real_point3d center_of_mass;
+    float mass;
+    float load_torque;
+    bool upside_down;
+    float steering;
+    real_vector3d throttle;
+    long previous_active_anti_gravity_point_count;
+    long previous_grounded_friction_point_count;
+    s_havok_vehicle_anti_gravity_point *anti_gravity_points;
+    s_friction_vehicle_physics_point_datum *friction_points;
+};
+
+struct s_havok_ray_test {
+    real_point3d start;
+    real_vector3d vector;
+    real_vector3d normal;
+    float fraction;
+    unsigned int flags;
+    long object_index;
+};
+
+struct c_havok_component {
+    real_vector3d linear_velocity;
+    real_vector3d angular_velocity;
+    real_point3d center_of_mass;
+    real_matrix3x3 inverse_inertia;
+    long get_object_postion_controlling_rigid_body_index() const { return 0; }
+    void get_rigid_body_linear_velocity_at_point(long, real_vector3d *out, const real_point3d *point) const {
+        real_vector3d offset{};
+        vector_from_points3d(&center_of_mass, point, &offset);
+        real_vector3d tangential{};
+        cross_product3d(&angular_velocity, &offset, &tangential);
+        add_vectors3d(&linear_velocity, &tangential, out);
+    }
+    void get_rigid_body_inverse_inertia_tensor(long, real_matrix3x3 *out) const { *out = inverse_inertia; }
+};
+
+struct MarkerLocal {
+    real_matrix4x3 local_matrix;
+    real_point3d node_position;
+    bool valid;
+};
+
+struct Runtime {
+    vehicle_datum vehicle;
+    vehicle_definition def;
+    c_havok_component havok;
+    const void *world;
+    MarkerLocal rotation_marker;
+    const real_point3d *friction_node_positions;
+    int friction_count;
+    float gravity;
+    bool player;
+    bool velocity_written;
+};
+
+#if defined(__wasm__)
+static Runtime *active = nullptr;
+#else
+static thread_local Runtime *active = nullptr;
+#endif
+
+static struct { float gravity; } local_physics_constants{4.1712594f};
+static auto *g_physics_constants = &local_physics_constants;
+
+static vehicle_datum *unit_get(long) { return &active->vehicle; }
+static vehicle_datum *object_get(long) { return &active->vehicle; }
+static vehicle_datum *object_get_and_verify_type(long, long) { return &active->vehicle; }
+static vehicle_definition *tag_get(long, long) { return &active->def; }
+static c_havok_component *vehicle_type_chopper_get_component(long) { return &active->havok; }
+static void *tag_block_get_element_with_size(const s_tag_block *block, long index, unsigned long size) {
+    return (char *)block->address + index * size;
+}
+static void *chopper_friction_point_get(const void *array, long index, long element_size) {
+    return (char *)array + index * element_size;
+}
+static bool units_control_driven_by_ai(long) { return !active->player; }
+static bool vehicle_is_running_trick(long) { return false; }
+static float global_slip_surface_maximum_k_get() { return 1.0f; }
+static float periodic_function_evaluate(long, float) { return 0.0f; }
+
+static void object_get_velocities(long, real_vector3d *linear, real_vector3d *angular) {
+    if (linear) *linear = active->vehicle.object.translational_velocity;
+    if (angular) *angular = active->vehicle.object.angular_velocity;
+}
+static void object_set_velocities(long, const real_vector3d *linear, const real_vector3d *angular) {
+    if (linear) {
+        active->vehicle.object.translational_velocity = *linear;
+        active->havok.linear_velocity = *linear;
+    }
+    if (angular) {
+        active->vehicle.object.angular_velocity = *angular;
+        active->havok.angular_velocity = *angular;
+    }
+    active->velocity_written = true;
+}
+static void object_get_center_of_mass(long, real_point3d *out) { *out = active->havok.center_of_mass; }
+static bool object_get_early_mover_local_space_velocity(long, const real_point3d *, real_vector3d *, real_vector3d *,
+                                                        bool, bool) {
+    return false;
+}
+static long internal_object_get_markers_by_string_id(long, long marker_name, object_marker *markers, long, bool) {
+    if (marker_name == 0) {
+        if (!active->rotation_marker.valid) return 0;
+        markers[0].node_index = 0;
+        markers[0].node_to_marker.scale = 1.0f;
+        markers[0].node_to_marker.position = active->rotation_marker.node_position;
+        markers[0].matrix = active->rotation_marker.local_matrix;
+        return 1;
+    }
+    int idx = (int)(marker_name - 1);
+    if (idx >= 0 && idx < active->friction_count) {
+        markers[0].node_index = 0;
+        markers[0].node_to_marker.scale = 1.0f;
+        markers[0].node_to_marker.position = active->friction_node_positions[idx];
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" {
+bool h3_chopper_ray(const void *world, const real_point3d *start, const real_vector3d *vector,
+                    real_vector3d *normal, float *fraction, unsigned int *flags);
+bool h3_chopper_sphere(const void *world, const real_point3d *center, float radius, float minimum_k,
+                       real_vector3d *normal, float *distance, bool *slip);
+}
+
+static bool havok_ray_cast_in_aabb_phantom(long, s_havok_ray_test *ray) {
+    ray->object_index = -1;
+    ray->flags = 0;
+    ray->fraction = 1.0f;
+    return h3_chopper_ray(active->world, &ray->start, &ray->vector, &ray->normal, &ray->fraction, &ray->flags);
+}
+
+// @source source/units/units.cpp|float unit_compute_boost_fraction(long unit_index)|}
+
+// Route global-qualified ::unit_compute_boost_fraction / ::vehicle_is_running_trick
+// inside imported routines to namespace chopper without colliding with flight.
+#define unit_compute_boost_fraction chopper::unit_compute_boost_fraction
+#define vehicle_is_running_trick chopper::vehicle_is_running_trick
+
+static unsigned char vehicle_update_boost(long object_index, unsigned char force) {
+// @source source/units/vehicle_utilities.cpp|vehicle_datum *object = (vehicle_datum *)object_get(object_index);|static __forceinline bool vehicle_utilities_unit_is_boosting
+// @source source/units/vehicle_utilities.cpp|static __forceinline bool vehicle_utilities_unit_is_boosting(|void vehicle_try_to_join_local_physics(
+// @source source/units/vehicle_utilities.cpp|float vehicle_compute_throttle1d(|}
+
+struct c_vehicle_braking_counter {
+    int m_ticks;
+    void update(long);
+    bool is_braking(long);
+};
+struct c_vehicle_stop_counter {
+    int m_ticks;
+    void update(long, float, bool);
+    float calculate_fraction(long);
+};
+// @source source/units/vehicle_utilities.cpp|void c_vehicle_stop_counter::update(|}
+// @source source/units/vehicle_utilities.cpp|float c_vehicle_stop_counter::calculate_fraction(|}
+// @source source/units/vehicle_utilities.cpp|void c_vehicle_braking_counter::update(|}
+// @source source/units/vehicle_utilities.cpp|bool c_vehicle_braking_counter::is_braking(|}
+
+static void advance_unit_boost_and_power(long unit_index) {
+    auto *unit = unit_get(unit_index);
+    auto *definition = tag_get('vehi', unit->object.definition_index);
+    bool result = false;
+    bool changed = false;
+// @source source/units/units.cpp|bool trick = (unsigned char)unit->object.object_type == 1|
+// @source source/units/units.cpp|unsigned char boost = trick|
+// @source source/units/units.cpp|if (FLAG_TEST(definition->flags, 28) && (boost|block
+    {
+        for (long index = 0; index < definition->seat_accelerations.count; index++) {
+// @source source/units/units.cpp|s_seat_acceleration_entry *acceleration = (s_seat_acceleration_entry *)tag_block_get_element_with_size(|    return changed;
+    (void)result;
+    (void)changed;
+}
+
+// Reuse drive::h3_tire and drive::h3_tire_integrate from vehicle_drive.cpp.in.
+static ::real_vector3d to_global_vec(const real_vector3d &v) { return {v.i, v.j, v.k}; }
+static real_vector3d from_global_vec(const ::real_vector3d &v) { return {v.i, v.j, v.k}; }
+
+// @source source/physics/havok_vehicle_physics.cpp|#define HAVOK_VEHICLE_PHYSICS_ABSOLUTE(|static const float k_havok_vehicle_physics_maximum_mass_scale
+// @source source/physics/havok_vehicle_physics.cpp|static __forceinline float havok_vehicle_physics_contact_dot_product3d(|static __forceinline void havok_vehicle_physics_add_friction_rpm(
+// @source source/physics/havok_vehicle_physics.cpp|static __forceinline void havok_vehicle_physics_accumulate_anti_gravity_force(|bool havok_vehicle_physics_compute(
+
+static bool havok_vehicle_physics_compute(s_havok_vehicle_physics_instance *instance, bool disable_slip_friction,
+                                          real_vector3d *force, real_vector3d *torque,
+                                          const real_point3d *force_position) {
+    vehicle_datum *object = object_get_and_verify_type(instance->object_index, -1);
+    s_havok_vehicle_physics_definition *physics = instance->definition;
+    real_vector3d linear_velocity, angular_velocity;
+    object_get_velocities(instance->object_index, &linear_velocity, &angular_velocity);
+    *force = *global_zero_vector3d;
+    *torque = *global_zero_vector3d;
+// @source source/physics/havok_vehicle_physics.cpp|if (!instance->upside_down)|block
+    drive::forces wheel_forces{};
+    wheel_forces.mass = instance->mass;
+    long active_count = 0;
+    for (long index = 0; index < physics->friction_points.count; index++) {
+        s_friction_vehicle_physics_point_datum *point = &instance->friction_points[index];
+        const auto *definition = (const s_havok_vehicle_friction_point_definition *)tag_block_get_element_with_size(
+            &physics->friction_points, index, sizeof(s_havok_vehicle_friction_point_definition));
+        active_count++;
+        real_vector3d hit_normal{};
+        float hit_distance = 0.0f;
+        bool hit_slip = false;
+        if (point->current_radius > k_real_epsilon && definition->radius > k_real_epsilon &&
+            h3_chopper_sphere(active->world, &point->marker_position, point->current_radius, physics->minimum_k,
+                              &hit_normal, &hit_distance, &hit_slip)) {
+            vector_from_points3d(&instance->center_of_mass, &point->marker_position, &point->position_offset);
+            cross_product3d(&angular_velocity, &point->position_offset, &point->velocity);
+            add_vectors3d(&point->velocity, &linear_velocity, &point->velocity);
+            // Supply the banked radius and scaled spring_constant so vehicle_drive::h3_tire
+            // evaluates the exact havok_vehicle_physics_compute suspension & friction equations.
+            const float banked_spring = physics->spring_constant * point->current_radius / definition->radius;
+            const drive::suspension susp{physics->static_friction, banked_spring, physics->spring_damping,
+                                         physics->dynamic_friction, physics->maximum_k, physics->minimum_k,
+                                         physics->maximum_friction_acceleration};
+            const drive::tire tire{point->current_radius, definition->fraction_of_total_mass,
+                                   definition->moving_friction_velocity_diff, definition->e_brake_moving_friction,
+                                   definition->e_brake_friction, definition->e_brake_moving_friction_vel_diff};
+            drive::wheel w{};
+            w.matrix.forward = to_global_vec(point->matrix.rotation.forward);
+            w.normal = to_global_vec(hit_normal);
+            w.velocity = to_global_vec(point->velocity);
+            w.position_offset = to_global_vec(point->position_offset);
+            w.forward_velocity = point->forward_velocity;
+            w.destroyed = point->destroyed ? 1 : 0;
+            w.braking = point->braking ? 1 : 0;
+            const bool powered = TEST_BIT(definition->flags, 1);
+            drive::h3_tire(&susp, &tire, &w, &wheel_forces, g_physics_constants->gravity, hit_distance, powered,
+                           disable_slip_friction && hit_slip);
+            point->grounded = w.grounded != 0;
+            point->sliding = w.sliding != 0;
+            point->compression = w.compression;
+            point->normal_force = w.normal_force;
+            point->lateral_speed = w.lateral_speed;
+            point->forward_velocity = w.forward_velocity;
+            if (hit_slip) instance->previous_grounded_friction_point_count++;
+        }
+    }
+    const real_vector3d wf = from_global_vec(wheel_forces.force);
+    const real_vector3d wt = from_global_vec(wheel_forces.torque);
+    add_vectors3d(force, &wf, force);
+    add_vectors3d(torque, &wt, torque);
+    instance->load_torque = wheel_forces.load_torque;
+    const long grounded_count = wheel_forces.grounded_count;
+    return physics->friction_points.count && grounded_count > (active_count >> 1) &&
+           instance->world_matrix.up.k > physics->minimum_k;
+}
+
+static void havok_vehicle_physics_update(long object_index, s_havok_vehicle_physics_instance *instance, float damping,
+                                         bool disable_slip_friction, const real_vector3d *magic_force,
+                                         const real_vector3d *magic_torque, const real_point3d *force_position) {
+    vehicle_datum *object = object_get_and_verify_type(object_index, _object_mask_vehicle);
+    s_havok_vehicle_physics_definition *physics = instance->definition;
+    c_havok_component *component = vehicle_type_chopper_get_component(object->object.havok_component);
+    long grounded_friction_points = 0;
+    long active_anti_gravity_points = 0;
+    bool lost_contact = false;
+    real_vector3d force, torque;
+// @source source/physics/havok_vehicle_physics.cpp|if (!havok_vehicle_physics_compute(instance, disable_slip_friction, &force, &torque, force_position))|real_vector3d linear_velocity, angular_velocity;
+    real_vector3d linear_velocity, angular_velocity;
+    object_get_velocities(object_index, &linear_velocity, &angular_velocity);
+    real_vector3d linear_acceleration, angular_acceleration;
+    scale_vector3d(&force, 1.0f / instance->mass, &linear_acceleration);
+    real_matrix3x3 inverse_inertia_tensor;
+    component->get_rigid_body_inverse_inertia_tensor(0, &inverse_inertia_tensor);
+    real_matrix3x3 rotation = instance->world_matrix.rotation;
+    matrix3x3_multiply(&rotation, &inverse_inertia_tensor, &inverse_inertia_tensor);
+    matrix3x3_multiply(&inverse_inertia_tensor, matrix3x3_transpose(&rotation, &rotation), &inverse_inertia_tensor);
+    matrix3x3_transform_vector(&inverse_inertia_tensor, &torque, &angular_acceleration);
+    const bool active_step = grounded_friction_points != 0 || active_anti_gravity_points != 0 || damping > 0.0f ||
+                             magnitude_squared3d(&force) > 0.0f || magnitude_squared3d(&torque) > 0.0f;
+    if (active_step) {
+        ::real_vector3d lv = to_global_vec(linear_velocity);
+        ::real_vector3d av = to_global_vec(angular_velocity);
+        const ::real_vector3d la = to_global_vec(linear_acceleration);
+        const ::real_vector3d aa = to_global_vec(angular_acceleration);
+        drive::h3_tire_integrate(lv, av, la, aa, damping);
+        linear_velocity = from_global_vec(lv);
+        angular_velocity = from_global_vec(av);
+        object_set_velocities(object_index, &linear_velocity, &angular_velocity);
+    }
+// @source source/physics/havok_vehicle_physics.cpp|object->vehicle.grounded = 0;|for (long index = 0; index < instance->definition->friction_points.count
+// @source source/physics/havok_vehicle_physics.cpp|for (long index = 0; index < instance->definition->friction_points.count && index < 0x10000; index++)|block
+}
+
+// @source source/units/vehicle_type_chopper.cpp|static __forceinline const s_vehicle_chopper_definition *vehicle_get_chopper_definition(|static __forceinline c_animation_manager *vehicle_type_chopper_get_animation_manager(
+// @source source/units/vehicle_type_chopper.cpp|static __forceinline float vehicle_type_chopper_power(|}
+// @source source/units/vehicle_type_chopper.cpp|static __forceinline long vehicle_type_chopper_sign(|}
+// @source source/units/vehicle_type_chopper.cpp|#define VEHICLE_TYPE_CHOPPER_ABS(|
+// @source source/units/vehicle_type_chopper.cpp|float chopper_calculate_acceleration_magnitude(|}
+
+struct c_vehicle_type_chopper {
+    s_vehicle_engine engine;
+    float turn_angle;
+    float wheel_speed;
+    float wheel_position;
+    float steering_fraction;
+    c_vehicle_stop_counter stop_counter;
+    c_vehicle_braking_counter braking_counter;
+    bool e_braking;
+    void update_boost(long vehicle_index, s_havok_vehicle_physics_instance *havok_vehicle_physics_instance);
+    void update_damping(long vehicle_index, s_havok_vehicle_physics_instance *havok_vehicle_physics_instance);
+    void update_control(long vehicle_index);
+    void update_physics(long vehicle_index, s_havok_vehicle_physics_instance *instance);
+};
+
+// @source source/units/vehicle_type_chopper.cpp|void c_vehicle_type_chopper::update_boost(|}
+// @source source/units/vehicle_type_chopper.cpp|void c_vehicle_type_chopper::update_damping(|}
+// @source source/units/vehicle_type_chopper.cpp|void c_vehicle_type_chopper::update_control(|}
+// @source source/units/vehicle_type_chopper.cpp|static __forceinline float vehicle_type_chopper_normalize2d(real_vector2d *vector);|;
+// @source source/units/vehicle_type_chopper.cpp|void c_vehicle_type_chopper::update_physics(|}
+static __forceinline float vehicle_type_chopper_normalize2d(real_vector2d *vector) {
+// @source source/units/vehicle_type_chopper.cpp|float magnitude = sqrtf(vector->i * vector->i + vector->j * vector->j);|}
+
+struct FfiState {
+    float turn_angle;
+    float wheel_speed;
+    float wheel_position;
+    float steering_fraction;
+    int stop_ticks;
+    int brake_ticks;
+    int grounded;
+    int e_braking;
+    float boost_time;
+    float boost_decay_time;
+    float throttle_scale;
+    unsigned int vehicle_flags;
+};
+static_assert(sizeof(FfiState) == 48);
+
+struct FfiControl {
+    real_point3d pos;
+    real_matrix3x3 basis;
+    real_point3d center_of_mass;
+    real_matrix3x3 inverse_inertia;
+    real_vector3d facing;
+    real_vector3d throttle;
+    real_vector3d velocity;
+    real_vector3d angular;
+    float mass;
+    float gravity;
+    unsigned int control_flags;
+    int driver;
+    unsigned int player;
+    unsigned int contacts;
+    unsigned int slipping;
+    unsigned int hover_contacts;
+    int braking;
+    float boost_fraction;
+    int commanded;
+};
+static_assert(sizeof(FfiControl) == 188);
+
+struct FfiWheelInput {
+    real_point3d local_pos;
+    real_point3d node_pos;
+    unsigned int flags;
+    float radius;
+    float fraction_of_total_mass;
+    float moving_friction_velocity_diff;
+    float e_brake_moving_friction;
+    float e_brake_friction;
+    float e_brake_moving_friction_vel_diff;
+};
+static_assert(sizeof(FfiWheelInput) == 52);
+
+struct FfiHoverInput {
+    real_point3d local_pos;
+    real_point3d node_pos;
+    int is_root_node;
+    float radius;
+    float height;
+    float strength;
+    float damping;
+    float slope_k0;
+    float slope_k1;
+};
+static_assert(sizeof(FfiHoverInput) == 52);
+
+struct FfiDefinition {
+    float steering[2];
+    float turning[3];
+    float params[13]; // max_turn_angle + 12 chopper floats
+    float physics[10]; // static_friction..gravity_scale
+    real_point3d rot_marker_pos;
+    real_matrix3x3 rot_marker_rot;
+    float boost[5];
+    unsigned int unit_flags;
+    float powerup_seconds;
+    float powerdown_seconds;
+    float engine_moment;
+    float engine_max_rpm;
+};
+static_assert(sizeof(FfiDefinition) == 200);
+
+extern "C" void h3_chopper_step(FfiState *state, s_vehicle_engine *engine, FfiControl *io,
+                                const FfiDefinition *def, const s_vehicle_gear_definition *gears, int gear_count,
+                                const FfiWheelInput *wheels, int wheel_count,
+                                const FfiHoverInput *hovers, int hover_count, const void *world_ctx) {
+    if (wheel_count < 0 || wheel_count > 16 || hover_count < 0 || hover_count > 16) return;
+    Runtime runtime{};
+    Runtime *previous = active;
+    active = &runtime;
+    local_physics_constants.gravity = io->gravity;
+
+    runtime.world = world_ctx;
+    runtime.gravity = io->gravity;
+    runtime.player = io->player != 0;
+
+    real_matrix4x3 world_matrix{};
+    world_matrix.scale = 1.0f;
+    world_matrix.rotation = io->basis;
+    world_matrix.position = io->pos;
+
+    real_matrix4x3 local_rot_marker{};
+    local_rot_marker.scale = 1.0f;
+    local_rot_marker.rotation = def->rot_marker_rot;
+    local_rot_marker.position = def->rot_marker_pos;
+    matrix4x3_compute_product(&world_matrix, &local_rot_marker, &runtime.rotation_marker.local_matrix);
+    runtime.rotation_marker.node_position = def->rot_marker_pos;
+    runtime.rotation_marker.valid = true;
+
+    s_havok_vehicle_friction_point_definition fp_defs[16]{};
+    s_friction_vehicle_physics_point_datum fp_data[16]{};
+    real_point3d fp_node_pos[16]{};
+    for (int i = 0; i < wheel_count; i++) {
+        fp_defs[i].marker_name = i + 1;
+        fp_defs[i].flags = wheels[i].flags;
+        fp_defs[i].fraction_of_total_mass = wheels[i].fraction_of_total_mass;
+        fp_defs[i].radius = wheels[i].radius;
+        fp_defs[i].moving_friction_velocity_diff = wheels[i].moving_friction_velocity_diff;
+        fp_defs[i].e_brake_moving_friction = wheels[i].e_brake_moving_friction;
+        fp_defs[i].e_brake_friction = wheels[i].e_brake_friction;
+        fp_defs[i].e_brake_moving_friction_vel_diff = wheels[i].e_brake_moving_friction_vel_diff;
+        fp_node_pos[i] = wheels[i].node_pos;
+
+        fp_data[i].matrix = world_matrix;
+        real_vector3d world_offset{};
+        matrix3x3_transform_vector(&io->basis, &wheels[i].local_pos, &world_offset);
+        add_vectors3d(&io->pos, &world_offset, &fp_data[i].marker_position);
+        fp_data[i].current_radius = wheels[i].radius;
+    }
+    runtime.friction_node_positions = fp_node_pos;
+    runtime.friction_count = wheel_count;
+
+    s_havok_vehicle_anti_gravity_point_definition ag_defs[16]{};
+    s_havok_vehicle_anti_gravity_point ag_data[16]{};
+    for (int i = 0; i < hover_count; i++) {
+        ag_defs[i].antigrav_strength = hovers[i].strength;
+        ag_defs[i].antigrav_height = hovers[i].height;
+        ag_defs[i].antigrav_damp_factor = hovers[i].damping;
+        ag_defs[i].antigrav_normal_k0 = hovers[i].slope_k0;
+        ag_defs[i].antigrav_normal_k1 = hovers[i].slope_k1;
+        ag_defs[i].radius = hovers[i].radius;
+
+        ag_data[i].matrix = world_matrix;
+        real_vector3d world_offset{};
+        matrix3x3_transform_vector(&io->basis, &hovers[i].local_pos, &world_offset);
+        add_vectors3d(&io->pos, &world_offset, &ag_data[i].marker_position);
+        ag_data[i].node_position = hovers[i].node_pos;
+        ag_data[i].is_root_node = hovers[i].is_root_node != 0;
+        ag_data[i].local_physics_object_index = -1;
+    }
+
+    s_vehicle_chopper_definition chopper_def{};
+    chopper_def.steering_control = {def->steering[0], def->steering[1]};
+    chopper_def.turning_control = {{def->turning[0], def->turning[1]}, def->turning[2]};
+    chopper_def.engine = {def->engine_moment, def->engine_max_rpm, {gear_count, gears}, {-1}};
+    chopper_def.maximum_turn_angle = def->params[0];
+    chopper_def.marker_name = 0;
+    chopper_def.lateral_force_scale = def->params[1];
+    chopper_def.lateral_acceleration = def->params[2];
+    chopper_def.maximum_lateral_velocity = def->params[3];
+    chopper_def.lateral_acceleration_exponent = def->params[4];
+    chopper_def.lateral_slip_velocity = def->params[5];
+    chopper_def.lateral_slip_exponent = def->params[6];
+    chopper_def.forward_slip_velocity = def->params[7];
+    chopper_def.forward_slip_exponent = def->params[8];
+    chopper_def.minimum_radius_scale = def->params[9];
+    chopper_def.steering_response_rate = def->params[10];
+    chopper_def.wheel_acceleration = def->params[11];
+    chopper_def.damping = def->params[12];
+
+    s_seat_acceleration_entry seat_power{def->powerup_seconds, def->powerdown_seconds};
+
+    runtime.def.flags = def->unit_flags;
+    runtime.def.boost_peak_power = def->boost[0];
+    runtime.def.boost_peak_time = def->boost[1];
+    runtime.def.boost_dead_time = def->boost[2];
+    runtime.def.boost_decay_time = def->boost[3];
+    runtime.def.boost_fraction = def->boost[4];
+    runtime.def.seat_accelerations = {1, &seat_power};
+    runtime.def.chopper = {1, &chopper_def};
+    runtime.def.havok_vehicle_physics = {
+        0,
+        def->physics[0], def->physics[1], def->physics[2], def->physics[3],
+        def->physics[4], def->physics[5], def->physics[6], def->physics[7],
+        def->physics[8], def->physics[9],
+        {hover_count, ag_defs},
+        {wheel_count, fp_defs},
+    };
+
+    auto &actor = runtime.vehicle;
+    actor.object.definition_index = 0;
+    actor.object.object_type = 1;
+    actor.object.havok_component_index = 0;
+    actor.object.havok_component = 0;
+    actor.object.forward = io->basis.forward;
+    actor.object.up = io->basis.up;
+    actor.object.translational_velocity = io->velocity;
+    actor.object.angular_velocity = io->angular;
+
+    actor.unit.facing_vector = io->facing;
+    actor.unit.desired_aiming_vector = io->facing;
+    actor.unit.throttle.i = io->throttle.i;
+    actor.unit.throttle.j = io->throttle.j;
+    actor.unit.throttle.k = io->throttle.k;
+    actor.unit.throttle_scale = state->throttle_scale;
+    actor.unit.boost_time = state->boost_time;
+    actor.unit.boost_decay_time = state->boost_decay_time;
+    actor.unit.control_flags = io->control_flags;
+    actor.unit.driver_object_index = io->driver;
+    actor.unit.gunner_object_index = NONE;
+
+    actor.vehicle.flags = (unsigned short)state->vehicle_flags;
+    actor.vehicle.grounded = state->grounded;
+
+    runtime.havok.linear_velocity = io->velocity;
+    runtime.havok.angular_velocity = io->angular;
+    runtime.havok.center_of_mass = io->center_of_mass;
+    runtime.havok.inverse_inertia = io->inverse_inertia;
+
+    c_vehicle_type_chopper controller{};
+    controller.engine = *engine;
+    controller.turn_angle = state->turn_angle;
+    controller.wheel_speed = state->wheel_speed;
+    controller.wheel_position = state->wheel_position;
+    controller.steering_fraction = state->steering_fraction;
+    controller.stop_counter.m_ticks = state->stop_ticks;
+    controller.braking_counter.m_ticks = state->brake_ticks;
+    controller.e_braking = state->e_braking != 0;
+
+    advance_unit_boost_and_power(0);
+    controller.update_control(0);
+
+    s_havok_vehicle_physics_instance instance{};
+    instance.object_index = 0;
+    instance.definition = &runtime.def.havok_vehicle_physics;
+    instance.world_matrix = world_matrix;
+    instance.center_of_mass = io->center_of_mass;
+    instance.mass = io->mass;
+    instance.throttle.i = actor.unit.throttle.i;
+    instance.throttle.j = actor.unit.throttle.j;
+    instance.throttle.k = actor.unit.throttle.k;
+    instance.anti_gravity_points = ag_data;
+    instance.friction_points = fp_data;
+
+    controller.update_physics(0, &instance);
+
+    *engine = controller.engine;
+    state->turn_angle = controller.turn_angle;
+    state->wheel_speed = controller.wheel_speed;
+    state->wheel_position = controller.wheel_position;
+    state->steering_fraction = controller.steering_fraction;
+    state->stop_ticks = controller.stop_counter.m_ticks;
+    state->brake_ticks = controller.braking_counter.m_ticks;
+    state->grounded = actor.vehicle.grounded;
+    state->e_braking = controller.e_braking ? 1 : 0;
+    state->boost_time = actor.unit.boost_time;
+    state->boost_decay_time = actor.unit.boost_decay_time;
+    state->throttle_scale = actor.unit.throttle_scale;
+    state->vehicle_flags = actor.vehicle.flags;
+
+    unsigned int contacts = 0;
+    unsigned int slipping = 0;
+    for (int i = 0; i < wheel_count; i++) {
+        if (fp_data[i].grounded) contacts |= (1u << i);
+        if (fp_data[i].sliding) slipping |= (1u << i);
+    }
+    unsigned int hover_contacts = 0;
+    for (int i = 0; i < hover_count; i++) {
+        if (ag_data[i].active) hover_contacts |= (1u << i);
+    }
+    io->velocity = actor.object.translational_velocity;
+    io->angular = actor.object.angular_velocity;
+    io->contacts = contacts;
+    io->slipping = slipping;
+    io->hover_contacts = hover_contacts;
+    io->braking = controller.braking_counter.is_braking(0) ? 1 : 0;
+    io->boost_fraction = unit_compute_boost_fraction(0);
+    io->commanded = (runtime.velocity_written || contacts != 0 || hover_contacts != 0) ? 1 : 0;
+
+    active = previous;
+}
+
+#undef unit_compute_boost_fraction
+#undef vehicle_is_running_trick
+#undef HAVOK_VEHICLE_PHYSICS_ABSOLUTE
+#undef VEHICLE_TYPE_CHOPPER_ABS
+#undef TAG_GET
+#undef TEST_BIT
+#undef FLAG_TEST
+#undef CHOPPER_PIN
+#undef CHOPPER_MAX
+#undef CHOPPER_MIN
+} // namespace chopper

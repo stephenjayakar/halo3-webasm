@@ -1,0 +1,681 @@
+// Halo 3 SWAT player traits, damage/no-shield/headshot rules, starting
+// grenades, respawn penalties, and Slayer scoring compiled directly from
+// the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/rasterizer/rasterizer_states.cpp: rasterizer_states_mode_5_slope_scale_bias
+// - source/game/player_traits.h: player trait enums & c_player_traits classes
+// - source/game/game_engine_player_traits.cpp:
+//   c_player_trait_movement::{get_speed, get_gravity, set},
+//   c_player_trait_shield_vitality::{set, get_damage_resistance_percentage,
+//   get_shield_recharge_rate_percentage},
+//   c_player_trait_weapons::{set, get_damage_modifier_percentage,
+//   set_initial_primary_weapon_absolute_index, set_initial_secondary_weapon_absolute_index},
+//   c_player_trait_appearance::set,
+//   c_player_trait_sensors::{set, get_motion_tracker_range},
+//   c_player_traits::{initialize, set}
+// - source/objects/objects.cpp:
+//   c_player_trait_shield_vitality::get_maximum_shield_vitality
+// - source/objects/damage.cpp:
+//   damage_player_is_immune_to_headshot, compute_adjusted_body_damage resistance scaling
+// - source/game/game_engine.cpp:
+//   game_engine_player_has_shield, game_engine_player_grants_infinite_ammo
+// - source/game/game_engine_default.cpp:
+//   c_game_engine::team_is_enemy, game_engine_default_player_update_recharging,
+//   c_game_engine::assemble_baseline_traits_for_player
+// - source/game/game_engine_spawning.cpp:
+//   game_engine_add_starting_equipment starting grenade rule
+// - source/game/game_engine_spawn_influencer.cpp:
+//   game_engine_spawn_influencers_add_ally_bias (friendly fire + damage modifier)
+// - source/game/game_engine_kill_flags_types.h: e_game_engine_kill_flags
+// - source/game/game_engine_slayer.cpp:
+//   c_slayer_engine::{player_killed_player, player_assisted_with_kill,
+//   apply_game_engine_traits_for_player}
+// - source/game/game_engine_notifications.cpp:
+//   notifications_kill_apply_penalties, game_engine_setup_player_for_respawn timer block
+
+namespace swat_bridge {
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+} // namespace swat_bridge
+
+static bool game_engine_team_is_enemy(swat_bridge::e_game_team team_a, swat_bridge::e_game_team team_b);
+
+namespace swat_bridge {
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_5_slope_scale_bias =|;
+
+class c_bitstream;
+struct s_game_engine_player_traits;
+
+// @source source/game/player_traits.h|enum e_damage_resistance_percentage_setting|static_assert(sizeof(c_player_trait_shield_vitality)
+
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_movement::get_speed() const|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_movement::get_gravity() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_shield_vitality::set(const c_player_trait_shield_vitality *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|static const float k_damage_resistance_default_percentage =|;
+// @source source/game/game_engine_player_traits.cpp|static const float k_damage_resistance_maximum_percentage =|;
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_shield_vitality::get_damage_resistance_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_shield_vitality::get_shield_recharge_rate_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set(const c_player_trait_weapons *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_weapons::get_damage_modifier_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set_initial_primary_weapon_absolute_index(char index, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set_initial_secondary_weapon_absolute_index(char index, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_movement::set(const c_player_trait_movement *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_appearance::set(const c_player_trait_appearance *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_sensors::set(const c_player_trait_sensors *source, bool force)|}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_sensors::get_motion_tracker_range() const|}
+#pragma clang diagnostic pop
+// @source source/game/game_engine_player_traits.cpp|void c_player_traits::initialize()|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_traits::set(const c_player_traits *source, bool force)|}
+
+// @source source/objects/objects.cpp|float c_player_trait_shield_vitality::get_maximum_shield_vitality() const|}
+
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+
+struct player_host_config {
+    long team;
+    long team_index;
+};
+struct player_config {
+    player_host_config host;
+};
+struct player_datum {
+    unsigned long flags;
+    long respawn_timer;
+    long respawn_penalty_ticks;
+    player_config configuration;
+    c_player_traits traits;
+};
+
+struct s_game_options_stub {
+    long game_mode;
+};
+struct s_game_globals_stub {
+    s_game_options_stub options;
+};
+struct s_data_array_stub {
+    player_datum *data;
+    long count;
+};
+struct c_game_variant {
+    unsigned long social_options_flags;
+    unsigned char respawn_time_seconds;
+    unsigned char suicide_penalty_seconds;
+    unsigned char betrayal_penalty_seconds;
+    unsigned char respawn_growth_seconds;
+    unsigned char respawn_option_flags;
+    c_player_traits base_player_traits;
+};
+struct c_game_engine_slayer_variant {
+    short m_score_to_win;
+    short m_kill_points;
+    signed char m_assist_points;
+    signed char m_death_points;
+    signed char m_suicide_points;
+    signed char m_betrayal_points;
+    signed char m_leader_killed_points;
+    signed char m_elimination_points;
+    signed char m_assassination_points;
+    signed char m_headshot_points;
+    signed char m_melee_points;
+    signed char m_sticky_points;
+    signed char m_splatter_points;
+    signed char m_killing_spree_points;
+    c_player_traits m_leader_traits;
+    signed char get_assist_points() const { return m_assist_points; }
+};
+
+// Native simulations run on multiple test threads. WASM exports are single-threaded.
+#if defined(__wasm__)
+#define SWAT_CONTEXT static
+#else
+#define SWAT_CONTEXT static thread_local
+#endif
+SWAT_CONTEXT s_game_globals_stub g_game_globals{{2}};
+SWAT_CONTEXT s_game_globals_stub *game_globals = &g_game_globals;
+SWAT_CONTEXT player_datum g_players[4];
+SWAT_CONTEXT s_data_array_stub g_player_data{g_players, 4};
+SWAT_CONTEXT s_data_array_stub *player_data = &g_player_data;
+SWAT_CONTEXT c_game_variant g_variant{};
+SWAT_CONTEXT c_game_engine_slayer_variant g_slayer_variant{};
+SWAT_CONTEXT c_game_engine_slayer_variant *slayer_variant = &g_slayer_variant;
+SWAT_CONTEXT bool g_has_teams = false;
+SWAT_CONTEXT bool g_is_leader = false;
+SWAT_CONTEXT long g_tick_hz = 30;
+SWAT_CONTEXT long g_score_deltas[4];
+#undef SWAT_CONTEXT
+
+static __forceinline bool game_engine_running() { return true; }
+static __forceinline bool current_game_engine_entry() { return true; }
+static __forceinline bool game_engine_has_teams() { return g_has_teams; }
+static __forceinline const c_game_variant *current_game_variant() { return &g_variant; }
+static __forceinline c_game_variant *game_engine_spawn_influencer_multiplayer_get() { return &g_variant; }
+static __forceinline const c_game_variant *notifications_current_game_variant() { return &g_variant; }
+static __forceinline s_data_array_stub *tls_player_data() { return player_data; }
+
+template <typename T>
+static __forceinline T *datum_get(s_data_array_stub *arr, long index) {
+    return &arr->data[index];
+}
+static __forceinline player_datum *datum_get(player_datum *arr, long index) {
+    return &arr[index];
+}
+static __forceinline void *datum_try_and_get(s_data_array_stub *arr, long index) {
+    if (index < 0 || index >= arr->count) return nullptr;
+    return &arr->data[index];
+}
+static __forceinline player_datum *player_get(long index) { return &g_players[index]; }
+static __forceinline player_datum *notifications_kill_player_get(long index) { return &g_players[index]; }
+static __forceinline long game_seconds_to_ticks_round(float seconds) {
+    return (long)(seconds * (float)g_tick_hz + 0.5f);
+}
+static __forceinline long notifications_kill_seconds_to_ticks_round(float seconds) {
+    return game_seconds_to_ticks_round(seconds);
+}
+static __forceinline void game_engine_adjust_player_score(long player_index, long delta) {
+    if (player_index >= 0 && player_index < 4) g_score_deltas[player_index] += delta;
+}
+static __forceinline void game_engine_handle_player_killed(
+    const void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline long game_engine_get_player_place(long) { return g_is_leader ? 0 : 1; }
+static __forceinline bool game_engine_are_teams_tied() { return false; }
+static __forceinline long game_engine_find_team_place(long) { return g_is_leader ? 0 : 1; }
+
+namespace game_simulation {
+static __forceinline bool game_is_authoritative() { return true; }
+static __forceinline bool game_is_predicted() { return false; }
+} // namespace game_simulation
+
+class c_game_engine {
+public:
+    bool team_is_enemy(e_game_team team_a, e_game_team team_b) const;
+    void assemble_baseline_traits_for_player(long player_index, c_player_traits *traits) const;
+};
+// @source source/game/game_engine_default.cpp|bool c_game_engine::team_is_enemy(e_game_team team, e_game_team other_team) const|}
+// @source source/game/game_engine_default.cpp|void c_game_engine::assemble_baseline_traits_for_player(long player_index, c_player_traits *traits) const|}
+// @source source/game/game_engine_default.cpp|static __forceinline bool game_engine_default_player_update_recharging(const player_datum *player)|}
+
+static c_game_engine g_engine_instance{};
+static __forceinline const c_game_engine *current_game_engine() { return &g_engine_instance; }
+static __forceinline player_datum *notification_prepare_player_get(long index) { return &g_players[index]; }
+
+struct c_player_in_game_iterator {
+    struct { player_datum *m_datum; } m_iterator;
+    long index;
+    void begin() {
+        index = 0;
+        m_iterator.m_datum = nullptr;
+    }
+    bool next() {
+        if (index >= 4) return false;
+        m_iterator.m_datum = &g_players[index++];
+        return true;
+    }
+};
+
+// @source source/objects/damage.cpp|static __forceinline bool damage_player_is_immune_to_headshot(long player_index)|}
+// @source source/game/game_engine.cpp|bool game_engine_player_has_shield(long player_index)|}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wtautological-constant-out-of-range-compare"
+// @source source/game/game_engine.cpp|bool game_engine_player_grants_infinite_ammo(long player_index)|}
+#pragma clang diagnostic pop
+// @source source/game/game_engine_notifications.cpp|static __forceinline void notifications_kill_apply_penalties(long killer, long victim, player_datum *victim_player)|}
+// @source source/game/game_engine_notifications.cpp|static __forceinline long notifications_inherit_respawn_ticks(long player_index, long ticks, long earliest_ticks)|}
+
+class c_slayer_engine {
+public:
+    void player_killed_player(long killer, long dead_unit, long victim, bool betrayal,
+                              c_flags<e_game_engine_kill_flags, long, 24> flags, long spree) const;
+    void player_assisted_with_kill(long player_index) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const;
+};
+// @source source/game/game_engine_slayer.cpp|void c_slayer_engine::player_killed_player(long killer, long dead_unit, long victim, bool betrayal,|}
+// @source source/game/game_engine_slayer.cpp|void c_slayer_engine::player_assisted_with_kill(long player_index) const|}
+// @source source/game/game_engine_slayer.cpp|void c_slayer_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const|}
+
+static c_slayer_engine g_slayer_engine{};
+
+static float compute_damage_modifier_between(long a, long b) {
+// @source source/game/game_engine_spawn_influencer.cpp|float result = 1.0f;|return result;
+    return result;
+}
+
+// @source source/objects/damage.cpp|static const float damage_shield_quarter =|;
+static float compute_vampirism_percentage(const player_datum *ally) {
+    float transfer = 0.0f;
+// @source source/objects/damage.cpp|switch ((long)ally->traits.m_shield_vitality_traits.m_vampirism - 1)|block
+    return transfer;
+}
+
+static float compute_body_resistance_multiplier(const player_datum *player) {
+    float resistance_multiplier = 1.0f;
+// @source source/objects/damage.cpp|if (player)|block
+    return resistance_multiplier;
+}
+
+static void compute_starting_grenades_impl(const c_player_trait_weapons *weapons,
+                                           const unsigned char profile_counts[4],
+                                           const unsigned char max_counts[4],
+                                           unsigned char out_counts[4]) {
+    struct s_profile { unsigned char grenade_counts[4]; } profile_storage;
+    struct s_unit_inner { unsigned char grenade_counts[4]; };
+    struct s_unit_outer { s_unit_inner unit; } unit_storage{};
+    for (long i = 0; i < 4; i++) profile_storage.grenade_counts[i] = profile_counts[i];
+    const s_profile *profile = &profile_storage;
+    s_unit_outer *unit = &unit_storage;
+    unsigned char initial_grenade_counts[4] = {0, 0, 0, 0};
+    unsigned char maximum_grenade_counts[4] = {max_counts[0], max_counts[1], max_counts[2], max_counts[3]};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wtautological-constant-out-of-range-compare"
+// @source source/game/game_engine_spawning.cpp|if (profile && weapons->m_grenade_count != 2)|block
+#pragma clang diagnostic pop
+    for (long index = 0; index < 4; index++)
+// @source source/game/game_engine_spawning.cpp|unit->unit.grenade_counts[index] = initial_grenade_counts[index]|;
+    for (long i = 0; i < 4; i++) out_counts[i] = unit->unit.grenade_counts[i];
+}
+
+struct SwatPlayerTraitsC {
+    unsigned char damage_resistance;
+    unsigned char shield_recharge_rate;
+    unsigned char vampirism;
+    unsigned char headshot_immunity;
+    unsigned char shield_multiplier;
+    unsigned char damage_modifier;
+    signed char initial_primary_weapon;
+    signed char initial_secondary_weapon;
+    short grenade_count;
+    unsigned char recharging_grenades;
+    unsigned char infinite_ammo;
+    unsigned char weapon_pickup;
+    unsigned char speed;
+    unsigned char gravity;
+    unsigned char vehicle_usage;
+    unsigned char active_camo;
+    unsigned char waypoint;
+    unsigned char aura;
+    unsigned char forced_change_color;
+    unsigned short motion_tracker;
+    unsigned short motion_tracker_range;
+};
+
+struct SwatResolvedTraitsC {
+    float damage_resistance;
+    float body_damage_scale;
+    float shield_recharge_rate;
+    float max_shield_vitality;
+    float damage_modifier;
+    float speed;
+    float gravity;
+    float motion_tracker_range;
+    float vampirism;
+    unsigned char has_shield;
+    unsigned char headshot_immune;
+    unsigned char infinite_ammo;
+    unsigned char recharging_grenades;
+    unsigned char weapon_pickup_allowed;
+    unsigned char vehicle_usage;
+    unsigned char active_camo;
+    unsigned char waypoint;
+    unsigned char motion_tracker_mode;
+    unsigned char forced_change_color;
+    unsigned char _pad[2];
+};
+static_assert(sizeof(SwatResolvedTraitsC) == 48);
+
+struct SwatSlayerScoringC {
+    short score_to_win;
+    short kill_points;
+    signed char assist_points;
+    signed char death_points;
+    signed char suicide_points;
+    signed char betrayal_points;
+    signed char leader_killed_points;
+    signed char elimination_points;
+    signed char assassination_points;
+    signed char headshot_points;
+    signed char melee_points;
+    signed char sticky_points;
+    signed char splatter_points;
+    signed char killing_spree_points;
+};
+
+struct SwatScoreDeltaC {
+    int killer_score;
+    int victim_score;
+};
+
+struct SwatRespawnResultC {
+    int respawn_ticks;
+    int next_penalty_ticks;
+};
+
+static c_player_traits from_pod(const SwatPlayerTraitsC &p) {
+    c_player_traits t;
+    t.clear();
+    t.m_shield_vitality_traits.set_damage_resistance_percentage_setting(p.damage_resistance, true);
+    t.m_shield_vitality_traits.set_shield_recharge_rate_percentage_setting(p.shield_recharge_rate, true);
+    t.m_shield_vitality_traits.set_vampirism_percentage_setting(p.vampirism, true);
+    t.m_shield_vitality_traits.set_headshot_immunity_setting(p.headshot_immunity, true);
+    t.m_shield_vitality_traits.set_shield_multiplier_setting(p.shield_multiplier, true);
+    t.m_weapon_traits.set_damage_modifier_percentage_setting(p.damage_modifier, true);
+    t.m_weapon_traits.set_initial_primary_weapon_absolute_index((char)p.initial_primary_weapon, true);
+    t.m_weapon_traits.set_initial_secondary_weapon_absolute_index((char)p.initial_secondary_weapon, true);
+    t.m_weapon_traits.set_initial_grenade_count_setting(p.grenade_count, true);
+    t.m_weapon_traits.set_recharging_grenades_setting(p.recharging_grenades, true);
+    t.m_weapon_traits.set_infinite_ammo_setting(p.infinite_ammo, true);
+    t.m_weapon_traits.set_weapon_pickup_allowed_setting(p.weapon_pickup, true);
+    t.m_movement_traits.set_speed_setting(p.speed, true);
+    t.m_movement_traits.set_gravity_setting(p.gravity, true);
+    t.m_movement_traits.set_vehicle_usage_setting(p.vehicle_usage, true);
+    t.m_appearance_traits.set_active_camo_setting(p.active_camo, true);
+    t.m_appearance_traits.set_waypoint_setting(p.waypoint, true);
+    t.m_appearance_traits.set_aura_setting(p.aura, true);
+    t.m_appearance_traits.set_forced_change_color_setting(p.forced_change_color, true);
+    t.m_sensor_traits.set_motion_tracker_setting(p.motion_tracker, true);
+    t.m_sensor_traits.set_motion_tracker_range_setting(p.motion_tracker_range, true);
+    return t;
+}
+
+static SwatPlayerTraitsC to_pod(const c_player_traits &t) {
+    SwatPlayerTraitsC p{};
+    p.damage_resistance = (unsigned char)t.m_shield_vitality_traits.m_damage_resistance.m_storage;
+    p.shield_recharge_rate = (unsigned char)t.m_shield_vitality_traits.m_shield_recharge_rate.m_storage;
+    p.vampirism = (unsigned char)t.m_shield_vitality_traits.m_vampirism.m_storage;
+    p.headshot_immunity = (unsigned char)t.m_shield_vitality_traits.m_headshot_immunity.m_storage;
+    p.shield_multiplier = (unsigned char)t.m_shield_vitality_traits.m_shield_multiplier.m_storage;
+    p.damage_modifier = (unsigned char)t.m_weapon_traits.m_damage_modifier.m_storage;
+    p.initial_primary_weapon = (signed char)t.m_weapon_traits.m_initial_primary_weapon;
+    p.initial_secondary_weapon = (signed char)t.m_weapon_traits.m_initial_secondary_weapon;
+    p.grenade_count = (short)t.m_weapon_traits.m_grenade_count.m_storage;
+    p.recharging_grenades = (unsigned char)t.m_weapon_traits.m_recharging_grenades.m_storage;
+    p.infinite_ammo = (unsigned char)t.m_weapon_traits.m_infinite_ammo.m_storage;
+    p.weapon_pickup = (unsigned char)t.m_weapon_traits.m_weapon_pickup.m_storage;
+    p.speed = (unsigned char)t.m_movement_traits.m_speed.m_storage;
+    p.gravity = (unsigned char)t.m_movement_traits.m_gravity.m_storage;
+    p.vehicle_usage = (unsigned char)t.m_movement_traits.m_vehicle_usage.m_storage;
+    p.active_camo = (unsigned char)t.m_appearance_traits.m_active_camo.m_storage;
+    p.waypoint = (unsigned char)t.m_appearance_traits.m_waypoint.m_storage;
+    p.aura = (unsigned char)t.m_appearance_traits.m_aura.m_storage;
+    p.forced_change_color = (unsigned char)t.m_appearance_traits.m_forced_change_color.m_storage;
+    p.motion_tracker = (unsigned short)t.m_sensor_traits.m_motion_tracker.m_storage;
+    p.motion_tracker_range = (unsigned short)t.m_sensor_traits.m_motion_tracker_range.m_storage;
+    return p;
+}
+
+static void load_slayer_scoring(const SwatSlayerScoringC &s) {
+    g_slayer_variant.m_score_to_win = s.score_to_win;
+    g_slayer_variant.m_kill_points = s.kill_points;
+    g_slayer_variant.m_assist_points = s.assist_points;
+    g_slayer_variant.m_death_points = s.death_points;
+    g_slayer_variant.m_suicide_points = s.suicide_points;
+    g_slayer_variant.m_betrayal_points = s.betrayal_points;
+    g_slayer_variant.m_leader_killed_points = s.leader_killed_points;
+    g_slayer_variant.m_elimination_points = s.elimination_points;
+    g_slayer_variant.m_assassination_points = s.assassination_points;
+    g_slayer_variant.m_headshot_points = s.headshot_points;
+    g_slayer_variant.m_melee_points = s.melee_points;
+    g_slayer_variant.m_sticky_points = s.sticky_points;
+    g_slayer_variant.m_splatter_points = s.splatter_points;
+    g_slayer_variant.m_killing_spree_points = s.killing_spree_points;
+}
+
+} // namespace swat_bridge
+
+static bool game_engine_team_is_enemy(swat_bridge::e_game_team team_a, swat_bridge::e_game_team team_b) {
+    return swat_bridge::g_engine_instance.team_is_enemy(team_a, team_b);
+}
+
+extern "C" void h3_swat_assemble_traits(
+    const swat_bridge::SwatPlayerTraitsC *base,
+    const swat_bridge::SwatPlayerTraitsC *leader,
+    int is_leader,
+    const swat_bridge::SwatPlayerTraitsC *powerup,
+    int has_powerup,
+    const swat_bridge::SwatPlayerTraitsC *respawn,
+    int in_respawn_grace,
+    swat_bridge::SwatPlayerTraitsC *out) {
+    using namespace swat_bridge;
+    c_player_traits traits;
+    traits.initialize();
+    g_variant.base_player_traits = from_pod(*base);
+    g_engine_instance.assemble_baseline_traits_for_player(0, &traits);
+    if (leader) {
+        g_slayer_variant.m_leader_traits = from_pod(*leader);
+        g_has_teams = false;
+        g_is_leader = is_leader != 0;
+        g_slayer_engine.apply_game_engine_traits_for_player(0, &traits);
+    }
+    if (has_powerup && powerup) {
+        c_player_traits pu = from_pod(*powerup);
+        traits.set(&pu, false);
+    }
+    if (in_respawn_grace && respawn) {
+        c_player_traits rp = from_pod(*respawn);
+        traits.set(&rp, false);
+    }
+    *out = to_pod(traits);
+}
+
+extern "C" void h3_swat_evaluate_traits(
+    const swat_bridge::SwatPlayerTraitsC *in,
+    swat_bridge::SwatResolvedTraitsC *out) {
+    using namespace swat_bridge;
+    c_player_traits t = from_pod(*in);
+    g_players[0] = player_datum{};
+    g_players[0].traits = t;
+    g_game_globals.options.game_mode = 2;
+
+    SwatResolvedTraitsC r{};
+    r.damage_resistance = t.m_shield_vitality_traits.get_damage_resistance_percentage();
+    r.body_damage_scale = compute_body_resistance_multiplier(&g_players[0]);
+    r.shield_recharge_rate = t.m_shield_vitality_traits.get_shield_recharge_rate_percentage();
+    r.max_shield_vitality = t.m_shield_vitality_traits.get_maximum_shield_vitality();
+    r.damage_modifier = t.m_weapon_traits.get_damage_modifier_percentage();
+    r.speed = t.m_movement_traits.get_speed();
+    r.gravity = t.m_movement_traits.get_gravity();
+    r.motion_tracker_range = t.m_sensor_traits.get_motion_tracker_range();
+    r.vampirism = compute_vampirism_percentage(&g_players[0]);
+    r.has_shield = game_engine_player_has_shield(0) ? 1 : 0;
+    r.headshot_immune = damage_player_is_immune_to_headshot(0) ? 1 : 0;
+    r.infinite_ammo = game_engine_player_grants_infinite_ammo(0) ? 1 : 0;
+    r.recharging_grenades = game_engine_default_player_update_recharging(&g_players[0]) ? 1 : 0;
+    r.weapon_pickup_allowed = t.m_weapon_traits.get_weapon_pickup_allowed() ? 1 : 0;
+    r.vehicle_usage = (unsigned char)t.m_movement_traits.m_vehicle_usage.m_storage;
+    r.active_camo = (unsigned char)t.m_appearance_traits.m_active_camo.m_storage;
+    r.waypoint = (unsigned char)t.m_appearance_traits.m_waypoint.m_storage;
+    r.motion_tracker_mode = (unsigned char)t.m_sensor_traits.m_motion_tracker.m_storage;
+    r.forced_change_color = (unsigned char)t.m_appearance_traits.m_forced_change_color.m_storage;
+    *out = r;
+}
+
+extern "C" float h3_swat_damage_modifier_against(
+    const swat_bridge::SwatPlayerTraitsC *attacker,
+    int friendly_fire_enabled,
+    int teams_enabled,
+    int attacker_team,
+    int victim_team,
+    int is_self) {
+    using namespace swat_bridge;
+    g_has_teams = teams_enabled != 0;
+    g_variant.social_options_flags = friendly_fire_enabled ? 1ul : 0ul;
+    g_players[0] = player_datum{};
+    g_players[0].configuration.host.team = attacker_team;
+    g_players[0].configuration.host.team_index = attacker_team;
+    g_players[0].traits = from_pod(*attacker);
+    g_players[1] = player_datum{};
+    g_players[1].configuration.host.team = victim_team;
+    g_players[1].configuration.host.team_index = victim_team;
+    return compute_damage_modifier_between(0, is_self ? 0 : 1);
+}
+
+extern "C" float h3_swat_scale_body_damage(
+    const swat_bridge::SwatPlayerTraitsC *victim,
+    float raw_body_damage,
+    int ignores_resistance) {
+    using namespace swat_bridge;
+    if (ignores_resistance) return raw_body_damage;
+    g_players[0] = player_datum{};
+    g_players[0].traits = from_pod(*victim);
+    return raw_body_damage * compute_body_resistance_multiplier(&g_players[0]);
+}
+
+extern "C" void h3_swat_starting_grenades(
+    const swat_bridge::SwatPlayerTraitsC *traits,
+    const unsigned char profile_grenades[4],
+    const unsigned char max_grenades[4],
+    unsigned char out_grenades[4]) {
+    using namespace swat_bridge;
+    c_player_traits t = from_pod(*traits);
+    compute_starting_grenades_impl(&t.m_weapon_traits, profile_grenades, max_grenades, out_grenades);
+}
+
+extern "C" void h3_swat_slayer_player_killed(
+    const swat_bridge::SwatSlayerScoringC *scoring,
+    int killer_valid,
+    int is_suicide,
+    int is_betrayal,
+    int victim_is_spectator,
+    unsigned int kill_flags,
+    int spree,
+    swat_bridge::SwatScoreDeltaC *out) {
+    using namespace swat_bridge;
+    load_slayer_scoring(*scoring);
+    g_score_deltas[0] = 0;
+    g_score_deltas[1] = 0;
+    g_players[0] = player_datum{};
+    g_players[1] = player_datum{};
+    g_players[1].flags = victim_is_spectator ? 2ul : 0ul;
+    if (is_suicide) g_players[0].flags = victim_is_spectator ? 2ul : 0ul;
+
+    long killer = killer_valid ? 0 : -1;
+    long victim = is_suicide ? 0 : 1;
+    c_flags<e_game_engine_kill_flags, long, 24> flags((long)kill_flags);
+    g_slayer_engine.player_killed_player(killer, -1, victim, is_betrayal != 0, flags, spree);
+    out->killer_score = (int)g_score_deltas[0];
+    out->victim_score = is_suicide ? 0 : (int)g_score_deltas[1];
+}
+
+extern "C" int h3_swat_slayer_player_assisted(const swat_bridge::SwatSlayerScoringC *scoring) {
+    using namespace swat_bridge;
+    load_slayer_scoring(*scoring);
+    g_score_deltas[0] = 0;
+    g_slayer_engine.player_assisted_with_kill(0);
+    return (int)g_score_deltas[0];
+}
+
+extern "C" void h3_swat_respawn_penalties_and_timer(
+    unsigned char respawn_time_s,
+    unsigned char suicide_penalty_s,
+    unsigned char betrayal_penalty_s,
+    unsigned char respawn_growth_s,
+    int teams_enabled,
+    int killer_team,
+    int victim_team,
+    int is_suicide,
+    int existing_victim_penalty_ticks,
+    int existing_killer_penalty_ticks,
+    int inherit_respawn_time,
+    int earliest_teammate_respawn_ticks,
+    int tick_hz,
+    swat_bridge::SwatRespawnResultC *victim_out,
+    int *killer_next_penalty_ticks) {
+    using namespace swat_bridge;
+    g_has_teams = teams_enabled != 0;
+    g_tick_hz = tick_hz > 0 ? tick_hz : 30;
+    g_variant.respawn_time_seconds = respawn_time_s;
+    g_variant.suicide_penalty_seconds = suicide_penalty_s;
+    g_variant.betrayal_penalty_seconds = betrayal_penalty_s;
+    g_variant.respawn_growth_seconds = respawn_growth_s;
+    g_variant.respawn_option_flags = inherit_respawn_time ? 1ul : 0ul;
+
+    g_players[0] = player_datum{};
+    g_players[0].configuration.host.team = killer_team;
+    g_players[0].respawn_penalty_ticks = existing_killer_penalty_ticks;
+    g_players[1] = player_datum{};
+    g_players[1].configuration.host.team = victim_team;
+    g_players[1].respawn_penalty_ticks = existing_victim_penalty_ticks;
+    g_players[2] = player_datum{};
+    g_players[2].configuration.host.team = victim_team;
+    g_players[2].respawn_timer = earliest_teammate_respawn_ticks > 0 ? earliest_teammate_respawn_ticks : 0;
+    g_players[3] = player_datum{};
+    g_players[3].configuration.host.team = _game_team_none;
+
+    long killer = 0;
+    long victim = is_suicide ? 0 : 1;
+    long player_index = victim;
+    player_datum *player = &g_players[victim];
+    if (is_suicide) {
+        player->configuration.host.team = victim_team;
+        player->respawn_penalty_ticks = existing_victim_penalty_ticks;
+    }
+
+    notifications_kill_apply_penalties(killer, victim, player);
+
+    // game_engine_notifications.cpp::game_engine_setup_player_for_respawn timer block:
+// @source source/game/game_engine_notifications.cpp|long respawn_ticks = game_seconds_to_ticks_round((float)notifications_current_game_variant()->respawn_time_seconds);|if (player->unit_index != -1)
+
+    victim_out->respawn_ticks = (int)ticks;
+    victim_out->next_penalty_ticks = (int)player->respawn_penalty_ticks;
+    if (killer_next_penalty_ticks) {
+        *killer_next_penalty_ticks = is_suicide ? (int)player->respawn_penalty_ticks
+                                                : (int)g_players[0].respawn_penalty_ticks;
+    }
+}
+
+// Convert tag selections to the resolved simulation handles at the boundary.
+// All rows keep tag order. The two lookup routines intentionally have
+// different defaults when a map object is absent from the selected set.
+namespace candy_adapter {
+struct Remap { int original_selection, replacement_selection; };
+using s_weapon_set_remap = Remap;
+using s_multiplayer_vehicle_set_remap = Remap;
+struct Set { struct { int count; const Remap* address; } remaps; };
+using s_weapon_set = Set;
+using s_multiplayer_vehicle_set = Set;
+static int resolved(int selection) { return selection; }
+struct Query {
+    Set table;
+    short weapon_set_absolute_index, vehicle_set_absolute_index;
+};
+static thread_local const Query *current;
+static const Query *current_game_variant() { return current; }
+static const Set* selected(int) { return &current->table; }
+static const Set* multiplayer_universal_data_vehicle_set_try_and_get(int i) { return selected(i); }
+static long multiplayer_universal_data_get_vehicle_selection_definition_index(int i) { return resolved(i); }
+namespace game_simulation { static bool game_is_authoritative() { return true; } }
+static long random_selection() { return -2; } // symbolic handle, unused by the four supplied variants
+#pragma push_macro("multiplayer_universal_data_get_weapon_selection_definition_index")
+#pragma push_macro("multiplayer_universal_data_get_random_weapon_definition_index")
+#pragma push_macro("multiplayer_universal_data_weapon_set_try_and_get")
+#define multiplayer_universal_data_get_weapon_selection_definition_index candy_adapter::resolved
+#define multiplayer_universal_data_get_random_weapon_definition_index candy_adapter::random_selection
+#define multiplayer_universal_data_weapon_set_try_and_get(i) candy_adapter::selected(i)
+// @source source/game/game_engine_candy_monitor.cpp|static __forceinline long remap_weapon_definition(long definition_index,|block
+// @source source/game/game_engine_candy_monitor.cpp|static __forceinline long remap_vehicle_definition(long definition_index,|block
+// @source source/game/game_engine_candy_monitor.cpp|long game_engine_remap_weapon_definition_index(long definition_index)|block
+// @source source/game/game_engine_candy_monitor.cpp|extern "C" long game_engine_remap_vehicle_definition_index(long definition_index)|block
+#pragma pop_macro("multiplayer_universal_data_weapon_set_try_and_get")
+#pragma pop_macro("multiplayer_universal_data_get_random_weapon_definition_index")
+#pragma pop_macro("multiplayer_universal_data_get_weapon_selection_definition_index")
+
+extern "C" int h3_variant_remap(int vehicle, short index, const Remap *rows, int count) {
+    Query q{{{count,rows}},index,index};
+    const auto *saved=current;
+    current=&q;
+    long result=vehicle ? game_engine_remap_vehicle_definition_index(0)
+                        : game_engine_remap_weapon_definition_index(0);
+    current=saved;
+    return result;
+}
+} // namespace candy_adapter

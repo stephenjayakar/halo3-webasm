@@ -1,0 +1,653 @@
+/* Call of Duty: Mobile inspired landscape touch controls, safe areas, and Halo 3 visor HUD integration. */
+
+@media (pointer: coarse) {
+  html, body {
+    height: 100dvh;
+    overscroll-behavior: none;
+    touch-action: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+#gl-canvas, #hud-canvas {
+  touch-action: none;
+}
+
+/* Re-enable natural vertical touch scrolling inside dialogs and menus. */
+#settings, #settings .settings-body,
+#game-options, #game-options .game-pane, #game-options #game-sections,
+#multiplayer, #room-form,
+#armor-overlay .armor-column,
+#arsenal-overlay .arsenal-panel,
+#pause-overlay .panel,
+#forge-list {
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ---------- Portrait rotate prompt (phone coarse pointer in portrait) ---------- */
+#rotate-prompt {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+           max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background: radial-gradient(circle at center, rgba(8, 24, 42, 0.94), rgba(3, 10, 18, 0.98));
+  color: #e6f6ff;
+}
+
+#rotate-prompt[hidden] {
+  display: none;
+}
+
+.rotate-card {
+  width: min(360px, 90vw);
+  padding: 24px 22px;
+  text-align: center;
+  background: linear-gradient(160deg, rgba(13, 35, 58, 0.95), rgba(6, 17, 30, 0.98));
+  border: 1px solid rgba(120, 210, 255, 0.45);
+  border-top: 3px solid #88d8ff;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+.rotate-icon {
+  width: 58px;
+  height: 36px;
+  margin: 0 auto 14px;
+  border: 2px solid #88e0ff;
+  border-radius: 6px;
+  position: relative;
+  animation: h3-tilt 2.2s ease-in-out infinite;
+}
+
+.rotate-icon::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  width: 3px;
+  height: 12px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: #88e0ff;
+}
+
+@keyframes h3-tilt {
+  0%, 100% { transform: rotate(-90deg); opacity: 0.7; }
+  45%, 70% { transform: rotate(0deg); opacity: 1; }
+}
+
+.rotate-card h2 {
+  font: 400 24px/1.15 "Local Title", "Segoe UI", sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #ffffff;
+  margin: 0 0 8px;
+}
+
+.rotate-card p {
+  font-size: 14px;
+  line-height: 1.4;
+  color: #b7d7ec;
+  margin: 0 0 18px;
+}
+
+.rotate-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---------- In-game CODM touch controls overlay ---------- */
+#touch-controls {
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+#touch-controls[hidden] {
+  display: none;
+}
+
+#touch-controls.is-dead .touch-right-cluster,
+#touch-controls.is-dead .touch-fire-left,
+#touch-controls.is-dead .touch-context,
+#touch-controls.is-dead .touch-weapon-dock,
+#touch-controls.is-dead .touch-stick,
+#touch-controls.is-dead .touch-stick-hint {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tc-ico {
+  width: 24px;
+  height: 24px;
+  display: block;
+  pointer-events: none;
+}
+
+.tc-ico-sm {
+  width: 15px;
+  height: 15px;
+  display: block;
+  pointer-events: none;
+}
+
+/* Top utility pills (open gap between top-left grenades and top-center shield bar) */
+.touch-top-bar {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  left: clamp(148px, 18.5vw, 232px);
+  display: flex;
+  gap: 5px;
+  pointer-events: auto;
+}
+
+.touch-pill {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(186, 232, 255, 0.34);
+  background: rgba(8, 20, 32, 0.52);
+  color: rgba(235, 248, 255, 0.92);
+  font: 700 10px/1 "Local Body", system-ui, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: auto;
+}
+
+.touch-pill.is-on,
+.touch-pill:active {
+  background: rgba(238, 166, 46, 0.68);
+  border-color: #ffe39e;
+  color: #ffffff;
+}
+
+/* Resting left-stick visual cue (placed just right of Halo 3's bottom-left 25m motion tracker) */
+.touch-stick-hint {
+  position: absolute;
+  left: calc(max(16px, env(safe-area-inset-left)) + 114px);
+  bottom: calc(max(14px, env(safe-area-inset-bottom)) + 16px);
+  width: 102px;
+  height: 102px;
+  border-radius: 50%;
+  border: 1.5px dashed rgba(135, 218, 255, 0.28);
+  background: rgba(8, 26, 44, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.touch-stick-hint.is-hidden {
+  opacity: 0;
+}
+
+.touch-stick-knob-hint {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(135, 218, 255, 0.34);
+  background: rgba(96, 198, 248, 0.14);
+}
+
+/* Active floating virtual joystick */
+.touch-stick {
+  position: absolute;
+  width: 118px;
+  height: 118px;
+  margin-left: -59px;
+  margin-top: -59px;
+  border-radius: 50%;
+  border: 2px solid rgba(138, 224, 255, 0.6);
+  background: radial-gradient(circle, rgba(24, 78, 118, 0.22), rgba(7, 22, 38, 0.42));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.touch-stick[hidden] {
+  display: none;
+}
+
+.touch-stick-knob {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 2px solid rgba(190, 242, 255, 0.9);
+  background: radial-gradient(circle at 35% 30%, rgba(154, 232, 255, 0.65), rgba(32, 112, 162, 0.58));
+  box-shadow: 0 0 12px rgba(96, 206, 255, 0.4);
+  will-change: transform;
+}
+
+/* Shared translucent CODM circular action buttons */
+.touch-btn {
+  position: absolute;
+  border-radius: 50%;
+  border: 1.5px solid rgba(220, 242, 255, 0.42);
+  background: rgba(10, 22, 34, 0.44);
+  color: rgba(244, 250, 255, 0.94);
+  font: 700 10px/1 "Local Body", system-ui, sans-serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  pointer-events: auto;
+  touch-action: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32), inset 0 0 8px rgba(255, 255, 255, 0.06);
+  transition: transform 0.06s ease-out, background 0.08s;
+}
+
+.tc-sub {
+  font: 800 8px/1 "Local Body", system-ui, sans-serif;
+  letter-spacing: 0.07em;
+  opacity: 0.86;
+  pointer-events: none;
+}
+
+.tc-sub:empty {
+  display: none;
+}
+
+.tc-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: rgba(8, 22, 36, 0.9);
+  border: 1px solid rgba(210, 240, 255, 0.65);
+  color: #ffffff;
+  font: 800 10px/16px "Local Body", system-ui, sans-serif;
+  text-align: center;
+  pointer-events: none;
+}
+
+.touch-btn.is-pressed {
+  background: rgba(255, 255, 255, 0.38);
+  border-color: #ffffff;
+  color: #ffffff;
+  transform: scale(0.93);
+}
+
+.touch-btn.is-on {
+  background: rgba(242, 178, 52, 0.56);
+  border-color: #ffe49c;
+  color: #ffffff;
+}
+
+/* CODM Upper-Left Dedicated Hip-Fire Button */
+.touch-fire-left {
+  left: max(18px, env(safe-area-inset-left));
+  bottom: calc(max(18px, env(safe-area-inset-bottom)) + 140px);
+  width: 54px;
+  height: 54px;
+  border-color: rgba(255, 194, 96, 0.62);
+  background: rgba(42, 24, 12, 0.46);
+  color: #ffe6bf;
+}
+
+.touch-fire-left.is-pressed {
+  background: rgba(255, 152, 48, 0.78);
+  border-color: #fff2d6;
+  color: #ffffff;
+}
+
+/* CODM Bottom-Center Dual Weapon Dock */
+.touch-weapon-dock {
+  position: absolute;
+  left: 50%;
+  bottom: max(6px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-wpn-slot {
+  min-width: 96px;
+  max-width: 126px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(190, 230, 255, 0.34);
+  background: rgba(8, 20, 32, 0.58);
+  color: rgba(212, 234, 248, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 700 10px/1 "Local Body", system-ui, sans-serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-wpn-slot[hidden] {
+  display: none;
+}
+
+.touch-wpn-slot.is-active {
+  border-color: rgba(146, 226, 255, 0.78);
+  border-bottom: 2px solid #88e2ff;
+  background: rgba(18, 52, 78, 0.66);
+  color: #ffffff;
+}
+
+.touch-wpn-slot.is-pressed {
+  background: rgba(86, 186, 238, 0.72);
+  color: #041624;
+  transform: scale(0.96);
+}
+
+.tc-wpn-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tc-wpn-ammo {
+  font-size: 10px;
+  opacity: 0.88;
+  font-variant-numeric: tabular-nums;
+}
+
+.tc-wpn-ammo:empty {
+  display: none;
+}
+
+/* Context strip (SWAP / PICKUP / DRIVE / EXIT / DUAL / EQUIP) floats cleanly above weapon dock */
+.touch-context {
+  position: absolute;
+  left: 50%;
+  bottom: calc(max(6px, env(safe-area-inset-bottom)) + 40px);
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.touch-ctx-btn {
+  min-width: 86px;
+  max-width: min(300px, 62vw);
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 18px;
+  border: 1.5px solid rgba(154, 232, 255, 0.8);
+  background: rgba(10, 36, 58, 0.82);
+  color: #effaff;
+  font: 700 11px/1 "Local Body", system-ui, sans-serif;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  touch-action: none;
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.45);
+}
+
+.touch-ctx-btn[hidden] {
+  display: none;
+}
+
+.touch-ctx-btn.equip {
+  border-color: rgba(255, 214, 108, 0.82);
+  background: rgba(54, 38, 10, 0.78);
+  color: #fff0c4;
+}
+
+.touch-ctx-btn.is-pressed {
+  background: rgba(94, 202, 252, 0.88);
+  color: #031522;
+  transform: scale(0.95);
+}
+
+/* CODM Right Thumb Ergonomic Arc (cleanly between top-right ammo HUD and bottom-right match score) */
+.touch-right-cluster {
+  position: absolute;
+  right: max(10px, env(safe-area-inset-right));
+  bottom: calc(max(8px, env(safe-area-inset-bottom)) + 58px);
+  width: 244px;
+  height: 214px;
+  pointer-events: none;
+}
+
+/* CODM Primary FIRE + Drag-to-Aim */
+.touch-fire {
+  right: 8px;
+  bottom: 58px;
+  width: 74px;
+  height: 74px;
+  border-width: 2px;
+  border-color: rgba(255, 192, 92, 0.8);
+  background: radial-gradient(circle, rgba(176, 86, 26, 0.42), rgba(46, 20, 10, 0.56));
+  color: #ffebd0;
+}
+
+.touch-fire .tc-ico {
+  width: 30px;
+  height: 30px;
+}
+
+.touch-fire.is-pressed,
+.touch-fire.is-auto-firing {
+  background: radial-gradient(circle, rgba(255, 152, 52, 0.84), rgba(196, 72, 18, 0.8));
+  border-color: #fff2d8;
+  color: #ffffff;
+}
+
+/* CODM Hybrid ADS / Scope Button (above Fire — Tap OR Hold + Drag-to-Aim) */
+.touch-zoom {
+  right: 10px;
+  bottom: 144px;
+  width: 52px;
+  height: 52px;
+}
+
+.touch-zoom .tc-ico {
+  width: 22px;
+  height: 22px;
+}
+
+/* CODM JUMP directly below Fire */
+.touch-jump {
+  right: 10px;
+  bottom: 0;
+  width: 50px;
+  height: 50px;
+}
+
+/* CODM CROUCH / BOOST bottom-left of Jump */
+.touch-crouch {
+  right: 72px;
+  bottom: 0;
+  width: 48px;
+  height: 48px;
+}
+
+/* CODM RELOAD directly left of Fire (pulses amber when ammo is low) */
+.touch-reload {
+  right: 94px;
+  bottom: 54px;
+  width: 48px;
+  height: 48px;
+}
+
+@keyframes tc-pulse-low {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 178, 56, 0.65); border-color: #ffd176; }
+  50% { box-shadow: 0 0 0 7px rgba(255, 178, 56, 0); border-color: #ff9c38; }
+}
+
+.touch-reload.is-low-ammo {
+  background: rgba(98, 54, 12, 0.56);
+  color: #ffe39c;
+  animation: tc-pulse-low 1.2s ease-in-out infinite;
+}
+
+/* CODM Quick-MELEE upper-left of Fire */
+.touch-melee {
+  right: 94px;
+  bottom: 112px;
+  width: 50px;
+  height: 50px;
+}
+
+.touch-melee.is-hot {
+  border-color: rgba(255, 206, 98, 0.85);
+  background: rgba(88, 54, 14, 0.56);
+  color: #ffeaad;
+}
+
+/* CODM GRENADE (tap to throw, swipe left/right to cycle type) */
+.touch-grenade {
+  right: 156px;
+  bottom: 62px;
+  width: 50px;
+  height: 50px;
+}
+
+.touch-grenade[data-nade="plasma"] { border-color: rgba(102, 206, 255, 0.72); color: #bfefff; }
+.touch-grenade[data-nade="spike"]  { border-color: rgba(255, 134, 114, 0.72); color: #ffd4cc; }
+.touch-grenade[data-nade="fire"]   { border-color: rgba(255, 178, 76, 0.78);  color: #ffe4b4; }
+.touch-grenade.is-empty { opacity: 0.48; }
+
+.touch-nade-cycle {
+  right: 164px;
+  bottom: 118px;
+  width: 32px;
+  height: 32px;
+  font-size: 14px;
+}
+
+/* Compact phones (very short landscape, e.g., iPhone SE 667x375 or Safari URL bar visible ~320px height) */
+@media (max-height: 370px) {
+  .touch-right-cluster {
+    bottom: calc(max(6px, env(safe-area-inset-bottom)) + 44px);
+    transform: scale(0.84);
+    transform-origin: bottom right;
+  }
+  .touch-stick-hint {
+    width: 86px;
+    height: 86px;
+    left: calc(max(12px, env(safe-area-inset-left)) + 98px);
+    bottom: calc(max(10px, env(safe-area-inset-bottom)) + 10px);
+  }
+  .touch-fire-left {
+    width: 46px;
+    height: 46px;
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 118px);
+  }
+  .touch-wpn-slot {
+    min-width: 82px;
+    height: 28px;
+    padding: 0 8px;
+    font-size: 9px;
+  }
+  .touch-context {
+    bottom: calc(max(6px, env(safe-area-inset-bottom)) + 36px);
+  }
+}
+
+/* ---------- Compact Landscape Phone Menus & Overlays ---------- */
+@media (max-height: 520px) {
+  #pause-overlay .panel {
+    width: min(520px, calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 24px));
+    max-height: 92dvh;
+    overflow-y: auto;
+    padding: 14px 18px;
+  }
+  #pause-overlay .eyebrow {
+    margin-bottom: 3px;
+  }
+  #pause-overlay h2 {
+    font-size: 18px;
+    margin-bottom: 10px;
+  }
+  #pause-overlay .btn-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  #pause-overlay #resume-btn,
+  #pause-overlay #lobby-btn {
+    grid-column: 1 / -1;
+    padding: 10px 14px;
+  }
+  #pause-overlay .sec-btn {
+    padding: 8px 10px;
+  }
+
+  #armor-overlay {
+    padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+             max(8px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    grid-template-columns: minmax(270px, 46%) 1fr;
+  }
+  #armor-overlay .armor-column {
+    max-height: 94dvh;
+    padding: 0.4rem 0.6rem 0.4rem 4px;
+  }
+  #armor-stage {
+    height: 92dvh;
+  }
+  .armor-actions {
+    margin-top: 10px;
+  }
+
+  #multiplayer {
+    max-height: 94dvh;
+    overflow: auto;
+  }
+  #room-form {
+    padding: 14px 18px;
+  }
+  #room-form label {
+    margin: 10px 0 4px;
+  }
+
+  #arsenal-overlay .arsenal-panel {
+    max-height: 92dvh;
+    padding: 14px 18px;
+  }
+  .arsenal-grid {
+    grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
+    gap: 6px;
+  }
+
+  #settings {
+    width: min(860px, calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 16px));
+    max-height: 94dvh;
+  }
+  #settings h2 {
+    padding: 8px var(--inset) 6px;
+    font-size: 20px;
+  }
+  #settings .settings-body {
+    padding: 10px var(--inset);
+  }
+  #settings .settings-columns label + label {
+    margin-top: 10px !important;
+  }
+  #settings-done {
+    padding: 0.4em 1.2em;
+  }
+}

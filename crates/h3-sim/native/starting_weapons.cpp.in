@@ -1,0 +1,51 @@
+// game_engine_add_starting_equipment, using the selected scenario's first
+// starting profile and multiplayer_globals in original selection order. Tag
+// references are resolved to sandbox weapon indices before crossing the ABI.
+namespace starting_weapons {
+struct WeaponRef { int index; };
+struct s_multiplayer_weapon_selection {float weight; WeaponRef weapon;};
+struct s_multiplayer_universal_globals_definition {
+    int weapon_selection_count;
+    s_multiplayer_weapon_selection *weapon_selections;
+};
+struct Block {int count; void *address;};
+struct s_multiplayer_globals_definition {Block universal;};
+enum e_weapon_set { _weapon_set_primary, _weapon_set_secondary };
+struct s_scenario_starting_profile {struct {WeaponRef weapon;} weapons[2];};
+struct scenario {Block starting_profiles;};
+struct Traits {signed char m_initial_primary_weapon,m_initial_secondary_weapon;};
+struct Context {
+    s_multiplayer_globals_definition globals;
+    scenario map;
+    unsigned long seed;
+};
+#if defined(__wasm__)
+static Context *current;
+#else
+static thread_local Context *current;
+#endif
+static s_multiplayer_globals_definition *multiplayer_globals_get(){return &current->globals;}
+static unsigned long *tls_random_seed(){return &current->seed;}
+#pragma push_macro("global_scenario")
+#define global_scenario (&current->map)
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short random_range(unsigned long *seed, short minimum, short maximum)|}
+// @source source/game/game_engine_util.cpp|long game_engine_weapon_item_definition_index_from_absolute_weapons_selection_block_index(short absolute_index,|}
+
+extern "C" void h3_starting_weapons(const s_multiplayer_weapon_selection *table,int count,
+    const int defaults[2],int primary,int secondary,unsigned *seed,int out[2]){
+    s_multiplayer_universal_globals_definition universal{count,const_cast<s_multiplayer_weapon_selection*>(table)};
+    s_scenario_starting_profile profile{{{{defaults[0]}},{{defaults[1]}}}};
+    Context ctx{{{1,&universal}},{{1,&profile}},*seed};
+    Context* saved=current;
+    current=&ctx;
+    Traits stored{(signed char)primary,(signed char)secondary};
+    const Traits* weapons=&stored;
+// @source source/game/game_engine_spawning.cpp|long weapon_definition_indices[2];|for (unsigned long index = 0; index < 2; index++)
+    out[0]=(int)weapon_definition_indices[0];
+    out[1]=(int)weapon_definition_indices[1];
+    *seed=(unsigned)ctx.seed;
+    current=saved;
+}
+#pragma pop_macro("global_scenario")
+} // namespace starting_weapons

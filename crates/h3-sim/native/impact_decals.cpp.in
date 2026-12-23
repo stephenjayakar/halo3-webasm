@@ -1,0 +1,981 @@
+// Compiled directly from the supplied Halo 3 source for environment impact decals:
+//   - source/effects/decals.cpp (s_decal_projection_builder::initialize,
+//     s_decal_projection_builder::build_projection, line_segment_intersects_unit_texture_tile,
+//     c_decal::get_fade, decals_fade_ratio, decals_camera_distance,
+//     decals_real_random_range_rotl, decals_cross_product3d, decals_projection_cross,
+//     decals_projection_dot_axis, decals_projection_pin_unit, decals_projection_negate_vector,
+//     decals_projection_offset_point, decals_transform_quad_point, decals_project_transform_point,
+//     decals_quad_point_from_line, decals_project_quad_point, decals_cross_product,
+//     decals_system_get_left_handed, decal_system_create projection/randomization,
+//     c_decal::create, c_decal::choose_sprite, c_decal_system::check_overlap,
+//     c_decal_system::frame_advance_all age/death)
+//   - source/effects/effects.cpp (effects_common_dot, effects_common_reflect,
+//     effects_common_normalize, build_common_effect_vectors, effect_get_part_to_world_matrix)
+//   - source/math/random_math.h, source/math/random_math_range.h
+//     (random_seed_next, _real_random_range, _random_range)
+//   - source/math/real_math.h, source/math/real_math.cpp, source/math/matrix_math.cpp
+//     (dot_product3d, magnitude_squared3d, magnitude_squared2d, scale_vector3d,
+//     point_from_line3d, add_points3d, distance_squared3d, point_in_sphere,
+//     normalize3d_with_default, matrix4x3_rotation_from_axis_and_angle,
+//     matrix4x3_inverse_transform_point)
+//   - source/math/function_definition_types.h (c_spline_function_compact::evaluate,
+//     c_linear_function_compact::evaluate)
+// Isolated in namespace impact_decals; stateless per-call ABI for native tests and WASM.
+
+namespace impact_decals {
+
+#pragma push_macro("memcpy")
+#pragma push_macro("sqrtf")
+#pragma push_macro("fabsf")
+#pragma push_macro("DECALS_MAX")
+#pragma push_macro("DECALS_MIN")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("MAX")
+#pragma push_macro("MIN")
+#undef DECALS_MAX
+#undef DECALS_MIN
+#undef TEST_BIT
+#undef MAX
+#undef MIN
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+#ifndef memcpy
+#define memcpy __builtin_memcpy
+#endif
+#define DECALS_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define DECALS_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define TEST_BIT(x, b) (((x) & (1ul << (b))) != 0)
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+
+static __forceinline float sine(float x) { return h3_sin(x); }
+static __forceinline float cosine(float x) { return h3_cos(x); }
+static __forceinline double sin(double x) { return (double)h3_sin((float)x); }
+static __forceinline unsigned long _rotl(unsigned long v, int shift) {
+    unsigned int u = (unsigned int)v;
+    int s = shift & 31;
+    return (unsigned long)(s == 0 ? u : ((u << s) | (u >> (32 - s))));
+}
+
+static constexpr float k_real_epsilon = 0.0001f;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float k_effects_common_epsilon = 0.0001f;
+static constexpr float rasterizer_states_mode_7_depth_bias = -0.0001f;
+
+union real_point2d {
+    struct { float x, y; };
+    float n[2];
+};
+
+union real_vector2d {
+    struct { float i, j; };
+    float n[2];
+};
+
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    float n[3];
+};
+
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    float n[3];
+};
+
+union real_vector4d {
+    struct { float x, y, z, w; };
+    struct { float i, j, k, l; };
+    float n[4];
+};
+
+struct real_plane3d {
+    real_vector3d n;
+    float d;
+};
+
+struct real_matrix3x3 {
+    union {
+        struct { real_vector3d forward, left, up; };
+        float m[3][3];
+    };
+};
+
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static constexpr real_vector3d k_global_forward3d{{1.0f, 0.0f, 0.0f}};
+static constexpr real_vector3d k_global_left3d{{0.0f, 1.0f, 0.0f}};
+static constexpr real_vector3d k_global_up3d{{0.0f, 0.0f, 1.0f}};
+static constexpr real_vector3d k_global_down3d{{0.0f, 0.0f, -1.0f}};
+static constexpr real_matrix4x3 k_global_identity4x3 = {
+    1.0f, { { { {{{1.0f, 0.0f, 0.0f}}, {{0.0f, 1.0f, 0.0f}}, {{0.0f, 0.0f, 1.0f}}} } } }, {{0.0f, 0.0f, 0.0f}}
+};
+static const real_vector3d *const global_forward3d = &k_global_forward3d;
+static const real_vector3d *const global_left3d = &k_global_left3d;
+static const real_vector3d *const global_up3d = &k_global_up3d;
+static const real_vector3d *const global_down3d = &k_global_down3d;
+static const real_matrix4x3 *const global_identity4x3 = &k_global_identity4x3;
+
+// ---- Math & PRNG primitives (@source) ----
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short _random_range(unsigned long *seed, const char *file, const char *function,|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, float lower, float upper)|}
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+static __forceinline float dot_product4d(const real_vector4d *a, const real_vector4d *b) {
+    return a->x * b->x + a->y * b->y + a->z * b->z + a->w * b->w;
+}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared2d(const real_vector2d *|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector, float scale, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_point3d *point_from_line3d(const real_point3d *point, const real_vector3d *vector, float t,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *point_from_line3d(const real_vector3d *point, const real_vector3d *vector, float t,|}
+// @source source/math/point_math.h|static __forceinline real_point3d *add_points3d(const real_point3d *a, const real_point3d *b, real_point3d *result)|}
+static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = b->x - a->x, dy = b->y - a->y, dz = b->z - a->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+// @source source/math/real_math.h|static __forceinline bool point_in_sphere(const real_point3d *point, const real_point3d *center, float radius)|}
+
+static float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) >= k_real_epsilon) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+    }
+    return len;
+}
+
+static __forceinline bool valid_real_normal3d(const real_vector3d *v) {
+    float len2 = v->i * v->i + v->j * v->j + v->k * v->k;
+    return fabsf(len2 - 1.0f) < 0.01f;
+}
+
+// @source source/math/real_math.cpp|float normalize3d_with_default(real_vector3d *v, const real_vector3d *fallback)|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_axis_and_angle(real_matrix4x3 *matrix, const real_vector3d *axis, float sine, float cosine)|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_inverse_transform_point(const real_matrix4x3 *matrix, const real_point3d *point,|}
+
+// Scalar mechanical translation of source/math/matrix_math.cpp::matrix4x3_compute_product
+// (original uses Xbox 360 VMX intrinsics __lvx / __vperm / __vmaddfp).
+static void matrix4x3_compute_product(const real_matrix4x3 *m1, const real_matrix4x3 *m2, real_matrix4x3 *out) {
+    real_matrix4x3 r;
+    r.scale = m1->scale * m2->scale;
+    auto mul_vec = [](const real_matrix3x3 &a, const real_vector3d &v) -> real_vector3d {
+        return {{
+            a.forward.i * v.i + a.left.i * v.j + a.up.i * v.k,
+            a.forward.j * v.i + a.left.j * v.j + a.up.j * v.k,
+            a.forward.k * v.i + a.left.k * v.j + a.up.k * v.k,
+        }};
+    };
+    r.rotation.forward = mul_vec(m1->rotation, m2->rotation.forward);
+    r.rotation.left = mul_vec(m1->rotation, m2->rotation.left);
+    r.rotation.up = mul_vec(m1->rotation, m2->rotation.up);
+    real_vector3d tp = mul_vec(m1->rotation, {{m2->position.x, m2->position.y, m2->position.z}});
+    r.position.x = m1->position.x + m1->scale * tp.i;
+    r.position.y = m1->position.y + m1->scale * tp.j;
+    r.position.z = m1->position.z + m1->scale * tp.k;
+    *out = r;
+}
+
+// ---- Effect vector helpers (@source source/effects/effects.cpp) ----
+
+// @source source/effects/effects.cpp|static __forceinline float effects_common_dot(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/effects/effects.cpp|static __forceinline real_vector3d *effects_common_reflect(const real_vector3d *incident, const real_vector3d *normal,|}
+// @source source/effects/effects.cpp|static __forceinline float effects_common_normalize(real_vector3d *vector)|}
+
+// ---- Decal types & core routines (@source source/effects/decals.cpp) ----
+
+struct s_fold {
+    long surface;
+    long instance_index;
+    long neighbor;
+    real_vector3d normal;
+    union {
+        real_point3d point;
+        real_vector3d point_offset;
+    };
+    real_vector3d axis;
+};
+
+struct s_decal_projection_builder {
+    real_matrix4x3 projection;
+    float projection_angle;
+    float projection_cosine;
+    float edge_angle;
+    float edge_cosine;
+    unsigned long flags;
+    s_decal_projection_builder() : flags(0) {}
+    void initialize(const real_matrix4x3 *, float, float, bool);
+    bool build_projection(const s_fold *fold);
+    __forceinline bool get_left_handed() const { return ((flags >> 3) & 1) != 0; }
+    __forceinline bool get_needs_renormalize() const { return ((flags >> 4) & 1) != 0; }
+    __forceinline void set_initialized(bool value) { if (value) flags |= 1; else flags &= ~1UL; }
+    __forceinline void set_built(bool value) { if (value) flags |= 2; else flags &= ~2UL; }
+    __forceinline void set_left_handed(bool value) { if (value) flags |= 8; else flags &= ~8UL; }
+    __forceinline void set_needs_renormalize(bool value) { if (value) flags |= 16; else flags &= ~16UL; }
+};
+
+struct s_decals_system_definition {
+    unsigned long flags;
+    unsigned long overlap_max_count;
+    float overlap_amount;
+    float near_distance;
+    float far_distance;
+    float radius_max;
+};
+
+struct c_decal_system {
+    unsigned long m_flags;
+    real_matrix4x3 m_projection;
+    float m_rotation;
+};
+
+struct c_decal {
+    float m_age;
+    float m_lifespan;
+    float m_fade_time;
+    real_point2d m_half_size;
+    float get_fade() const;
+};
+
+// @source source/effects/decals.cpp|void s_decal_projection_builder::initialize(const real_matrix4x3 *matrix, float angle, float edge, bool left_handed)|}
+// @source source/effects/decals.cpp|bool line_segment_intersects_unit_texture_tile(const real_point2d *p1, const real_point2d *p2)|}
+// @source source/effects/decals.cpp|float c_decal::get_fade() const|}
+// @source source/effects/decals.cpp|static __forceinline float decals_fade_ratio(const s_decals_system_definition *definition, float distance)|}
+// @source source/effects/decals.cpp|static __forceinline float decals_camera_distance(const real_point3d *a, const real_point3d *b)|}
+// @source source/effects/decals.cpp|static __forceinline float decals_real_random_range_rotl(unsigned long *seed, float lower, float upper)|}
+// @source source/effects/decals.cpp|static __forceinline void decals_cross_product(const real_vector3d *a, const real_vector3d *b, real_vector3d *out)|}
+// @source source/effects/decals.cpp|static __forceinline void decals_project_transform_point(const real_matrix4x3 *matrix, const real_point3d *point,|}
+// @source source/effects/decals.cpp|static __forceinline real_point3d *decals_quad_point_from_line(const real_point3d *point, const real_vector3d *vector,|}
+// @source source/effects/decals.cpp|static __forceinline void decals_project_quad_point(const real_plane3d *plane, const real_matrix4x3 *matrix,|}
+// @source source/effects/decals.cpp|static __forceinline real_vector3d *decals_cross_product3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/effects/decals.cpp|static __forceinline real_vector3d *decals_projection_cross(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/effects/decals.cpp|static __forceinline void decals_projection_dot_axis(const real_vector3d *a, const real_vector3d *b, float *out)|}
+// @source source/effects/decals.cpp|static __forceinline float decals_projection_pin_unit(float value)|}
+// @source source/effects/decals.cpp|static __forceinline void decals_projection_negate_vector(const real_vector3d *source, real_vector3d *result)|}
+// @source source/effects/decals.cpp|static __forceinline real_vector3d *decals_projection_offset_point(const real_vector3d *point, float distance,|}
+// @source source/effects/decals.cpp|bool s_decal_projection_builder::build_projection(const s_fold *fold)|}
+// @source source/effects/decals.cpp|static __forceinline bool decals_system_get_left_handed(const c_decal_system *system)|}
+// @source source/effects/decals.cpp|static const float decals_degrees_to_radians =|;
+// @source source/effects/decals.cpp|static __forceinline float decals_sine(float angle)|}
+
+// ---- Function definitions (@source source/math/function_definition_types.h) ----
+
+// @source source/math/function_definition_types.h|class c_spline_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_linear_function_compact|}
+;
+
+// ---- Public C ABI for Rust / WASM / verification ----
+
+struct ClipVertex {
+    float pos[3];
+    float uv[2];
+    float normal[3];
+    float tangent[3];
+    float binormal[3];
+};
+
+struct GpuVertex {
+    float pos[3];
+    float tile_uv[2];
+    float sprite_uv[2];
+    float normal[3];
+    float tangent[3];
+    float binormal[3];
+};
+
+static inline void pack_gpu_vertex(GpuVertex &dst, const ClipVertex &src,
+                                   const float sprite_uv[4], float u_tiles, float v_tiles) {
+    dst.pos[0] = src.pos[0]; dst.pos[1] = src.pos[1]; dst.pos[2] = src.pos[2];
+    dst.tile_uv[0] = src.uv[0]; dst.tile_uv[1] = src.uv[1];
+    dst.sprite_uv[0] = (src.uv[0] * sprite_uv[2] + sprite_uv[0]) * u_tiles;
+    dst.sprite_uv[1] = (src.uv[1] * sprite_uv[3] + sprite_uv[1]) * v_tiles;
+    dst.normal[0] = src.normal[0]; dst.normal[1] = src.normal[1]; dst.normal[2] = src.normal[2];
+    dst.tangent[0] = src.tangent[0]; dst.tangent[1] = src.tangent[1]; dst.tangent[2] = src.tangent[2];
+    dst.binormal[0] = src.binormal[0]; dst.binormal[1] = src.binormal[1]; dst.binormal[2] = src.binormal[2];
+}
+
+static inline void pack_matrix(const real_matrix4x3 &m, float out[13]) {
+    out[0] = m.scale;
+    out[1] = m.rotation.forward.i; out[2] = m.rotation.forward.j; out[3] = m.rotation.forward.k;
+    out[4] = m.rotation.left.i;    out[5] = m.rotation.left.j;    out[6] = m.rotation.left.k;
+    out[7] = m.rotation.up.i;      out[8] = m.rotation.up.j;      out[9] = m.rotation.up.k;
+    out[10] = m.position.x;        out[11] = m.position.y;        out[12] = m.position.z;
+}
+
+static inline real_matrix4x3 unpack_matrix(const float in[13]) {
+    real_matrix4x3 m{};
+    m.scale = in[0];
+    m.rotation.forward = {{in[1], in[2], in[3]}};
+    m.rotation.left = {{in[4], in[5], in[6]}};
+    m.rotation.up = {{in[7], in[8], in[9]}};
+    m.position = {{in[10], in[11], in[12]}};
+    return m;
+}
+
+// Compute orthonormal TBN matching source/effects/decals.cpp::decals_compute_vertex_basis.
+static inline void compute_basis(const real_vector3d &normal, const real_vector3d &up,
+                                 real_vector3d &out_t, real_vector3d &out_b) {
+    real_vector3d binormal = up;
+    decals_cross_product(&normal, &binormal, &out_t);
+    if (normalize3d(&out_t) < k_real_epsilon) {
+        const real_vector3d *fallback =
+            fabsf(dot_product3d(&normal, global_forward3d)) > 0.99f ? global_left3d : global_forward3d;
+        decals_cross_product(&normal, fallback, &out_t);
+        normalize3d_with_default(&out_t, fallback);
+    }
+    decals_cross_product(&out_t, &normal, &out_b);
+    normalize3d_with_default(&out_b, global_left3d);
+}
+
+// Sutherland-Hodgman polygon clip against linear predicate eval(v) >= 0.
+struct PolyVert {
+    real_point3d pos;
+    float u, v, depth;
+};
+
+static int clip_poly_plane(const PolyVert *in, int in_count, PolyVert *out, int axis, float sign, float bound) {
+    if (in_count <= 0) return 0;
+    auto eval = [&](const PolyVert &p) -> float {
+        float val = axis == 0 ? p.u : (axis == 1 ? p.v : p.depth);
+        return sign * val - bound;
+    };
+    int out_count = 0;
+    PolyVert prev = in[in_count - 1];
+    float prev_d = eval(prev);
+    for (int i = 0; i < in_count; ++i) {
+        PolyVert curr = in[i];
+        float curr_d = eval(curr);
+        bool prev_in = prev_d >= -1e-6f;
+        bool curr_in = curr_d >= -1e-6f;
+        if (prev_in != curr_in && out_count < 16) {
+            float denom = prev_d - curr_d;
+            float t = fabsf(denom) > 1e-8f ? (prev_d / denom) : 0.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            PolyVert mid{};
+            mid.pos.x = prev.pos.x + (curr.pos.x - prev.pos.x) * t;
+            mid.pos.y = prev.pos.y + (curr.pos.y - prev.pos.y) * t;
+            mid.pos.z = prev.pos.z + (curr.pos.z - prev.pos.z) * t;
+            mid.u = prev.u + (curr.u - prev.u) * t;
+            mid.v = prev.v + (curr.v - prev.v) * t;
+            mid.depth = prev.depth + (curr.depth - prev.depth) * t;
+            out[out_count++] = mid;
+        }
+        if (curr_in && out_count < 16) {
+            out[out_count++] = curr;
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    return out_count;
+}
+
+extern "C" int h3_impact_decal_should_skip(float skip_fraction, unsigned int *seed_io) {
+    // Matches source/effects/effects.cpp::effect_should_skip_event.
+    if (skip_fraction > 0.0f) {
+        unsigned long seed = seed_io ? (unsigned long)(*seed_io) : 1UL;
+        float roll = _real_random_range(&seed, 0.0f, 1.0f);
+        if (seed_io) *seed_io = (unsigned int)seed;
+        return roll < skip_fraction ? 1 : 0;
+    }
+    return 0;
+}
+
+extern "C" float h3_impact_decal_sample_delay(float delay_min, float delay_max, unsigned int *seed_io) {
+    // Matches source/effects/effects.cpp::effect_start_event delay_bounds.
+    if (delay_min == delay_max) return delay_min;
+    unsigned long seed = seed_io ? (unsigned long)(*seed_io) : 1UL;
+    float delay = _real_random_range(&seed, delay_min, delay_max);
+    if (seed_io) *seed_io = (unsigned int)seed;
+    return delay;
+}
+
+extern "C" void h3_impact_decal_resolve_direction(int location_id, unsigned int part_flags,
+                                                  const float normal[3], const float *direction,
+                                                  float out_forward[3]) {
+    // source/effects/effects.cpp::effect_get_part_to_world_matrix (bit 0: face down regardless of location)
+    if (part_flags & 1u) {
+        out_forward[0] = k_global_down3d.i;
+        out_forward[1] = k_global_down3d.j;
+        out_forward[2] = k_global_down3d.k;
+        return;
+    }
+    // source/effects/effects.cpp::build_common_effect_vectors
+    real_vector3d n{{normal[0], normal[1], normal[2]}};
+    normalize3d_with_default(&n, global_up3d);
+    real_vector3d neg_n{{-n.i, -n.j, -n.k}};
+    real_vector3d d = direction ? real_vector3d{{direction[0], direction[1], direction[2]}} : neg_n;
+    normalize3d_with_default(&d, &neg_n);
+    real_vector3d out = d;
+    switch (location_id) {
+        case 0: // normal
+            out = n;
+            break;
+        case 1: // forward
+            out = d;
+            break;
+        case 2: // backward
+            scale_vector3d(&d, -1.0f, &out);
+            break;
+        case 3: // reflection
+            effects_common_reflect(&d, &n, &out);
+            effects_common_normalize(&out);
+            break;
+        case 4: // gravity
+            out = *global_down3d;
+            break;
+        case 5: // up
+        case 6: // water_surface
+            out = *global_up3d;
+            break;
+        default:
+            out = d;
+            break;
+    }
+    out_forward[0] = out.i;
+    out_forward[1] = out.j;
+    out_forward[2] = out.k;
+}
+
+extern "C" void h3_impact_decal_build_system_projection(unsigned int def_flags,
+                                                        const float point[3],
+                                                        const float forward[3],
+                                                        const float *up_opt,
+                                                        unsigned int *seed_io,
+                                                        float out_matrix[13],
+                                                        unsigned int *out_sys_flags,
+                                                        float *out_rotation) {
+    // Matches source/effects/decals.cpp::decal_system_create (lines 2599-2645).
+    unsigned long seed = seed_io ? (unsigned long)(*seed_io) : 0x12345678UL;
+    c_decal_system sys{};
+    sys.m_flags = 0;
+    sys.m_projection.scale = 1.0f;
+    sys.m_projection.position = {{point[0], point[1], point[2]}};
+    sys.m_projection.rotation.forward = {{forward[0], forward[1], forward[2]}};
+    normalize3d_with_default(&sys.m_projection.rotation.forward, global_forward3d);
+    if (!up_opt) {
+        sys.m_projection.rotation.up =
+            fabsf(dot_product3d(global_up3d, &sys.m_projection.rotation.forward)) > 0.9999f
+                ? *global_left3d
+                : *global_up3d;
+    } else {
+        sys.m_projection.rotation.up = {{up_opt[0], up_opt[1], up_opt[2]}};
+        normalize3d(&sys.m_projection.rotation.up);
+    }
+    decals_cross_product3d(&sys.m_projection.rotation.up, &sys.m_projection.rotation.forward,
+                           &sys.m_projection.rotation.left);
+    normalize3d(&sys.m_projection.rotation.left);
+    decals_cross_product3d(&sys.m_projection.rotation.forward, &sys.m_projection.rotation.left,
+                           &sys.m_projection.rotation.up);
+
+    sys.m_rotation = 0.0f;
+    if (TEST_BIT(def_flags, 0))
+        sys.m_rotation = _real_random_range(&seed, 0.0f, 6.2831855f);
+    if ((def_flags >> 1) & 1u) {
+        random_seed_next(&seed);
+        if (TEST_BIT(seed, 31)) sys.m_flags |= 2;
+    }
+    if ((def_flags >> 2) & 1u) {
+        random_seed_next(&seed);
+        if (TEST_BIT(seed, 31)) sys.m_flags |= 4;
+    }
+
+    real_matrix4x3 rotation = *global_identity4x3;
+    matrix4x3_rotation_from_axis_and_angle(&rotation, global_forward3d,
+                                           decals_sine(sys.m_rotation), cosine(sys.m_rotation));
+    if ((sys.m_flags >> 1) & 1u)
+        decals_projection_negate_vector(&rotation.rotation.left, &rotation.rotation.left);
+    if ((sys.m_flags >> 2) & 1u)
+        decals_projection_negate_vector(&rotation.rotation.up, &rotation.rotation.up);
+    matrix4x3_compute_product(&sys.m_projection, &rotation, &sys.m_projection);
+
+    if (seed_io) *seed_io = (unsigned int)seed;
+    if (out_sys_flags) *out_sys_flags = (unsigned int)sys.m_flags;
+    if (out_rotation) *out_rotation = sys.m_rotation;
+    pack_matrix(sys.m_projection, out_matrix);
+}
+
+extern "C" int h3_impact_decal_check_overlap(const float point[3], float radius_max,
+                                             float overlap_amount, unsigned int overlap_max_count,
+                                             const float *existing_centers_xyz, int existing_count) {
+    // Matches source/effects/decals.cpp::c_decal_system::check_overlap.
+    if ((float)overlap_max_count > 0.0f) {
+        real_point3d p{{point[0], point[1], point[2]}};
+        float radius = radius_max;
+        float overlap_radius = radius - overlap_amount;
+        float check_r = overlap_radius + radius;
+        long count = 0;
+        for (int i = 0; i < existing_count; ++i) {
+            real_point3d other{{existing_centers_xyz[i * 3], existing_centers_xyz[i * 3 + 1], existing_centers_xyz[i * 3 + 2]}};
+            if (point_in_sphere(&p, &other, check_r))
+                count++;
+        }
+        return (float)count < (float)overlap_max_count ? 1 : 0;
+    }
+    return 1;
+}
+
+extern "C" void h3_impact_decal_sample_layer(float radius_min, float radius_max,
+                                             float decay_min, float decay_max,
+                                             float lifespan_min, float lifespan_max,
+                                             float bitmap_aspect, int has_sprite,
+                                             int seq_count, const int *seq_sprite_counts,
+                                             const float *sprite_bounds_xywh,
+                                             unsigned int *seed_io, float out_params[8]) {
+    // Matches source/effects/decals.cpp::c_decal::create and c_decal::choose_sprite.
+    unsigned long seed = seed_io ? (unsigned long)(*seed_io) : 0x12345678UL;
+    float radius = decals_real_random_range_rotl(&seed, radius_min, radius_max);
+    float aspect = bitmap_aspect > 0.0f ? bitmap_aspect : 1.0f;
+    float width = radius * aspect;
+    float fade_time = _real_random_range(&seed, decay_min, decay_max);
+    float lifespan = _real_random_range(&seed, lifespan_min, lifespan_max);
+    float u0 = 0.0f, v0 = 0.0f, du = 1.0f, dv = 1.0f;
+    if (has_sprite && seq_count > 0 && seq_sprite_counts && sprite_bounds_xywh) {
+        short seq_i = _random_range(&seed, 0, 0, 0, 0, (short)seq_count);
+        if (seq_i >= 0 && seq_i < seq_count) {
+            int offset = 0;
+            for (int s = 0; s < seq_i; ++s) offset += seq_sprite_counts[s];
+            int n_spr = seq_sprite_counts[seq_i];
+            if (n_spr > 0) {
+                short spr_i = _random_range(&seed, 0, 0, 0, 0, (short)n_spr);
+                if (spr_i >= 0 && spr_i < n_spr) {
+                    const float *b = &sprite_bounds_xywh[(offset + spr_i) * 4];
+                    u0 = b[0]; v0 = b[1]; du = b[2]; dv = b[3];
+                }
+            }
+        }
+    }
+    if (seed_io) *seed_io = (unsigned int)seed;
+    out_params[0] = width;
+    out_params[1] = radius;
+    out_params[2] = fade_time;
+    out_params[3] = lifespan;
+    out_params[4] = u0;
+    out_params[5] = v0;
+    out_params[6] = du;
+    out_params[7] = dv;
+}
+
+extern "C" int h3_impact_decal_step_age(float age, float dt, float lifespan, float *out_age) {
+    // Matches source/effects/decals.cpp::c_decal_system::frame_advance_all.
+    float next = dt > 0.0f ? age + dt : age;
+    if (out_age) *out_age = next;
+    return next > lifespan ? 0 : 1;
+}
+
+extern "C" float h3_impact_decal_eval_fade(float age, float lifespan, float fade_time,
+                                           float near_distance, float far_distance,
+                                           const float center[3], const float cam_pos[3]) {
+    c_decal decal{};
+    decal.m_age = age;
+    decal.m_lifespan = lifespan;
+    decal.m_fade_time = fade_time > 0.0f ? fade_time : 1e-6f;
+    float time_fade = decal.get_fade();
+    float dist_fade = 1.0f;
+    if (far_distance > near_distance && center && cam_pos) {
+        s_decals_system_definition def{};
+        def.near_distance = near_distance;
+        def.far_distance = far_distance;
+        real_point3d a{{center[0], center[1], center[2]}};
+        real_point3d b{{cam_pos[0], cam_pos[1], cam_pos[2]}};
+        float dist = decals_camera_distance(&a, &b);
+        dist_fade = decals_fade_ratio(&def, dist);
+    }
+    return time_fade * dist_fade;
+}
+
+extern "C" int h3_impact_decal_build_floating_quad(const float sys_matrix[13],
+                                                   unsigned int sys_flags,
+                                                   const float hit_point[3],
+                                                   const float hit_normal[3],
+                                                   float half_width,
+                                                   float half_radius,
+                                                   float clamp_angle_deg,
+                                                   float cull_angle_deg,
+                                                   ClipVertex out_quad[4]) {
+    // Matches source/effects/decals.cpp::decals_build_collision_batch + decals_build_floating_quad.
+    real_matrix4x3 proj = unpack_matrix(sys_matrix);
+    c_decal_system sys{};
+    sys.m_flags = sys_flags;
+    s_fold fold{};
+    fold.normal = {{hit_normal[0], hit_normal[1], hit_normal[2]}};
+    normalize3d_with_default(&fold.normal, global_up3d);
+    fold.point = {{hit_point[0], hit_point[1], hit_point[2]}};
+    decals_cross_product(&proj.rotation.forward, &fold.normal, &fold.axis);
+    normalize3d(&fold.axis);
+    if (!valid_real_normal3d(&fold.axis)) {
+        decals_cross_product(&proj.rotation.up, &fold.normal, &fold.axis);
+        normalize3d(&fold.axis);
+    }
+    s_decal_projection_builder pb;
+    pb.initialize(&proj, cull_angle_deg * decals_degrees_to_radians,
+                  clamp_angle_deg * decals_degrees_to_radians,
+                  decals_system_get_left_handed(&sys));
+    if (!pb.build_projection(&fold)) return 0;
+
+    real_plane3d plane{};
+    plane.n = fold.normal;
+    plane.d = fold.point.x * plane.n.i + fold.point.y * plane.n.j + fold.point.z * plane.n.k;
+    real_vector3d tangent, binormal;
+    compute_basis(plane.n, pb.projection.rotation.up, tangent, binormal);
+
+    for (long i = 0; i < 4; ++i) {
+        float ty = (float)(i & 1);
+        float tx = (float)(long)((unsigned long)i >> 1);
+        real_point3d local{{0.0f, (tx - 0.5f) * half_width * 2.0f, (ty - 0.5f) * half_radius * 2.0f}};
+        real_point3d wp{};
+        decals_project_transform_point(&pb.projection, &local, &wp);
+        decals_project_quad_point(&plane, &pb.projection, &wp);
+        wp.x += plane.n.i * 0.001f;
+        wp.y += plane.n.j * 0.001f;
+        wp.z += plane.n.k * 0.001f;
+        out_quad[i].pos[0] = wp.x; out_quad[i].pos[1] = wp.y; out_quad[i].pos[2] = wp.z;
+        out_quad[i].uv[0] = tx; out_quad[i].uv[1] = ty;
+        out_quad[i].normal[0] = plane.n.i; out_quad[i].normal[1] = plane.n.j; out_quad[i].normal[2] = plane.n.k;
+        out_quad[i].tangent[0] = tangent.i; out_quad[i].tangent[1] = tangent.j; out_quad[i].tangent[2] = tangent.k;
+        out_quad[i].binormal[0] = binormal.i; out_quad[i].binormal[1] = binormal.j; out_quad[i].binormal[2] = binormal.k;
+    }
+    return 1;
+}
+
+extern "C" int h3_impact_decal_build_floating_quad_gpu(const float sys_matrix[13],
+                                                       unsigned int sys_flags,
+                                                       const float hit_point[3],
+                                                       const float hit_normal[3],
+                                                       float half_width,
+                                                       float half_radius,
+                                                       float clamp_angle_deg,
+                                                       float cull_angle_deg,
+                                                       const float sprite_uv[4],
+                                                       float u_tiles,
+                                                       float v_tiles,
+                                                       GpuVertex out_tris[6]) {
+    ClipVertex quad[4];
+    if (!h3_impact_decal_build_floating_quad(sys_matrix, sys_flags, hit_point, hit_normal,
+                                             half_width, half_radius, clamp_angle_deg,
+                                             cull_angle_deg, quad)) {
+        return 0;
+    }
+    float ut = u_tiles > 0.0f ? u_tiles : 1.0f;
+    float vt = v_tiles > 0.0f ? v_tiles : 1.0f;
+    static constexpr int k_strip_to_tris[6] = {0, 1, 2, 2, 1, 3};
+    for (int i = 0; i < 6; ++i) {
+        pack_gpu_vertex(out_tris[i], quad[k_strip_to_tris[i]], sprite_uv, ut, vt);
+    }
+    return 6;
+}
+
+extern "C" int h3_impact_decal_clip_triangles(const float sys_matrix[13],
+                                              unsigned int sys_flags,
+                                              float half_width,
+                                              float half_radius,
+                                              float max_depth,
+                                              float clamp_angle_deg,
+                                              float cull_angle_deg,
+                                              const float *tri_positions_xyz,
+                                              int tri_count,
+                                              ClipVertex *out_verts,
+                                              int max_out_verts) {
+    // Projects & clips world-space BSP triangles onto the decal [0,1]x[0,1] UV tile
+    // using @source s_decal_projection_builder::build_projection and matrix4x3_inverse_transform_point.
+    real_matrix4x3 base_proj = unpack_matrix(sys_matrix);
+    c_decal_system sys{};
+    sys.m_flags = sys_flags;
+    bool left_handed = decals_system_get_left_handed(&sys);
+    float cull_rad = cull_angle_deg * decals_degrees_to_radians;
+    float clamp_rad = clamp_angle_deg * decals_degrees_to_radians;
+    float inv_w = half_width > 1e-6f ? 1.0f / (half_width * 2.0f) : 0.0f;
+    float inv_h = half_radius > 1e-6f ? 1.0f / (half_radius * 2.0f) : 0.0f;
+    if (inv_w == 0.0f || inv_h == 0.0f) return 0;
+
+    int written = 0;
+    PolyVert buf_a[16], buf_b[16];
+    for (int t = 0; t < tri_count; ++t) {
+        const float *p0 = &tri_positions_xyz[t * 9];
+        const float *p1 = p0 + 3;
+        const float *p2 = p0 + 6;
+        real_vector3d e1{{p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}};
+        real_vector3d e2{{p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]}};
+        real_vector3d tn{};
+        decals_cross_product(&e1, &e2, &tn);
+        if (normalize3d(&tn) < k_real_epsilon) continue;
+
+        s_fold fold{};
+        fold.normal = tn;
+        fold.point = base_proj.position;
+        decals_cross_product(&base_proj.rotation.forward, &fold.normal, &fold.axis);
+        normalize3d(&fold.axis);
+        if (!valid_real_normal3d(&fold.axis)) {
+            decals_cross_product(&base_proj.rotation.up, &fold.normal, &fold.axis);
+            normalize3d(&fold.axis);
+        }
+
+        s_decal_projection_builder pb;
+        pb.initialize(&base_proj, cull_rad, clamp_rad, left_handed);
+        if (!pb.build_projection(&fold)) continue;
+
+        for (int k = 0; k < 3; ++k) {
+            const float *pk = p0 + k * 3;
+            real_point3d wp{{pk[0], pk[1], pk[2]}};
+            real_point3d lp{};
+            matrix4x3_inverse_transform_point(&pb.projection, &wp, &lp);
+            buf_a[k].pos = wp;
+            buf_a[k].u = lp.y * inv_w + 0.5f;
+            buf_a[k].v = lp.z * inv_h + 0.5f;
+            buf_a[k].depth = lp.x;
+        }
+
+        // Quick reject if all vertices fall outside one clip half-space.
+        int n = 3;
+        n = clip_poly_plane(buf_a, n, buf_b, 0,  1.0f,  0.0f);        // u >= 0
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 0, -1.0f, -1.0f);        // u <= 1
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_a, n, buf_b, 1,  1.0f,  0.0f);        // v >= 0
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 1, -1.0f, -1.0f);        // v <= 1
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_a, n, buf_b, 2,  1.0f, -max_depth);   // depth >= -max_depth
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 2, -1.0f, -max_depth);   // depth <= +max_depth
+        if (n < 3) continue;
+
+        real_vector3d tangent, binormal;
+        compute_basis(tn, pb.projection.rotation.up, tangent, binormal);
+
+        for (int i = 1; i + 1 < n; ++i) {
+            if (written + 3 > max_out_verts) return written;
+            const PolyVert *tri[3] = {&buf_a[0], &buf_a[i], &buf_a[i + 1]};
+            for (int c = 0; c < 3; ++c) {
+                ClipVertex &dst = out_verts[written++];
+                dst.pos[0] = tri[c]->pos.x + tn.i * 0.001f;
+                dst.pos[1] = tri[c]->pos.y + tn.j * 0.001f;
+                dst.pos[2] = tri[c]->pos.z + tn.k * 0.001f;
+                dst.uv[0] = tri[c]->u;
+                dst.uv[1] = tri[c]->v;
+                dst.normal[0] = tn.i; dst.normal[1] = tn.j; dst.normal[2] = tn.k;
+                dst.tangent[0] = tangent.i; dst.tangent[1] = tangent.j; dst.tangent[2] = tangent.k;
+                dst.binormal[0] = binormal.i; dst.binormal[1] = binormal.j; dst.binormal[2] = binormal.k;
+            }
+        }
+    }
+    return written;
+}
+
+extern "C" int h3_impact_decal_clip_triangles_gpu(const float sys_matrix[13],
+                                                  unsigned int sys_flags,
+                                                  float half_width,
+                                                  float half_radius,
+                                                  float max_depth,
+                                                  float clamp_angle_deg,
+                                                  float cull_angle_deg,
+                                                  const float sprite_uv[4],
+                                                  float u_tiles,
+                                                  float v_tiles,
+                                                  const float *tri_positions_xyz,
+                                                  int tri_count,
+                                                  GpuVertex *out_verts,
+                                                  int max_out_verts) {
+    // Projects & clips world-space BSP triangles onto the decal [0,1]x[0,1] UV tile
+    // and packs GPU-ready 16-float vertices directly in C++ @source.
+    real_matrix4x3 base_proj = unpack_matrix(sys_matrix);
+    c_decal_system sys{};
+    sys.m_flags = sys_flags;
+    bool left_handed = decals_system_get_left_handed(&sys);
+    float cull_rad = cull_angle_deg * decals_degrees_to_radians;
+    float clamp_rad = clamp_angle_deg * decals_degrees_to_radians;
+    float inv_w = half_width > 1e-6f ? 1.0f / (half_width * 2.0f) : 0.0f;
+    float inv_h = half_radius > 1e-6f ? 1.0f / (half_radius * 2.0f) : 0.0f;
+    if (inv_w == 0.0f || inv_h == 0.0f) return 0;
+    float ut = u_tiles > 0.0f ? u_tiles : 1.0f;
+    float vt = v_tiles > 0.0f ? v_tiles : 1.0f;
+
+    int written = 0;
+    PolyVert buf_a[16], buf_b[16];
+    for (int t = 0; t < tri_count; ++t) {
+        const float *p0 = &tri_positions_xyz[t * 9];
+        const float *p1 = p0 + 3;
+        const float *p2 = p0 + 6;
+        real_vector3d e1{{p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}};
+        real_vector3d e2{{p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]}};
+        real_vector3d tn{};
+        decals_cross_product(&e1, &e2, &tn);
+        if (normalize3d(&tn) < k_real_epsilon) continue;
+
+        s_fold fold{};
+        fold.normal = tn;
+        fold.point = base_proj.position;
+        decals_cross_product(&base_proj.rotation.forward, &fold.normal, &fold.axis);
+        normalize3d(&fold.axis);
+        if (!valid_real_normal3d(&fold.axis)) {
+            decals_cross_product(&base_proj.rotation.up, &fold.normal, &fold.axis);
+            normalize3d(&fold.axis);
+        }
+
+        s_decal_projection_builder pb;
+        pb.initialize(&base_proj, cull_rad, clamp_rad, left_handed);
+        if (!pb.build_projection(&fold)) continue;
+
+        for (int k = 0; k < 3; ++k) {
+            const float *pk = p0 + k * 3;
+            real_point3d wp{{pk[0], pk[1], pk[2]}};
+            real_point3d lp{};
+            matrix4x3_inverse_transform_point(&pb.projection, &wp, &lp);
+            buf_a[k].pos = wp;
+            buf_a[k].u = lp.y * inv_w + 0.5f;
+            buf_a[k].v = lp.z * inv_h + 0.5f;
+            buf_a[k].depth = lp.x;
+        }
+
+        int n = 3;
+        n = clip_poly_plane(buf_a, n, buf_b, 0,  1.0f,  0.0f);
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 0, -1.0f, -1.0f);
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_a, n, buf_b, 1,  1.0f,  0.0f);
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 1, -1.0f, -1.0f);
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_a, n, buf_b, 2,  1.0f, -max_depth);
+        if (n < 3) continue;
+        n = clip_poly_plane(buf_b, n, buf_a, 2, -1.0f, -max_depth);
+        if (n < 3) continue;
+
+        real_vector3d tangent, binormal;
+        compute_basis(tn, pb.projection.rotation.up, tangent, binormal);
+
+        for (int i = 1; i + 1 < n; ++i) {
+            if (written + 3 > max_out_verts) return written;
+            const PolyVert *tri[3] = {&buf_a[0], &buf_a[i], &buf_a[i + 1]};
+            for (int c = 0; c < 3; ++c) {
+                ClipVertex cv{};
+                cv.pos[0] = tri[c]->pos.x + tn.i * 0.001f;
+                cv.pos[1] = tri[c]->pos.y + tn.j * 0.001f;
+                cv.pos[2] = tri[c]->pos.z + tn.k * 0.001f;
+                cv.uv[0] = tri[c]->u;
+                cv.uv[1] = tri[c]->v;
+                cv.normal[0] = tn.i; cv.normal[1] = tn.j; cv.normal[2] = tn.k;
+                cv.tangent[0] = tangent.i; cv.tangent[1] = tangent.j; cv.tangent[2] = tangent.k;
+                cv.binormal[0] = binormal.i; cv.binormal[1] = binormal.j; cv.binormal[2] = binormal.k;
+                pack_gpu_vertex(out_verts[written++], cv, sprite_uv, ut, vt);
+            }
+        }
+    }
+    return written;
+}
+
+static inline float eval_multipart_raw(int fn_type, float input, int part_count,
+                                       const int *part_types,
+                                       const float *domain_maxs,
+                                       const float *coeffs_x4,
+                                       int clamp_unit) {
+    float result = 0.0f;
+    if (fn_type == 8 && part_count > 0 && part_types && domain_maxs && coeffs_x4) {
+        for (int i = 0; i < part_count; ++i) {
+            if (input <= domain_maxs[i]) {
+                const float *c = &coeffs_x4[i * 4];
+                if (part_types[i] == 4) {
+                    struct { float slope, offset; } lin{c[0], c[1]};
+                    result = reinterpret_cast<const c_linear_function_compact *>(&lin)->evaluate(input);
+                } else if (part_types[i] == 7) {
+                    real_vector4d coef{{c[0], c[1], c[2], c[3]}};
+                    result = reinterpret_cast<const c_spline_function_compact *>(&coef)->evaluate(input);
+                }
+                break;
+            }
+        }
+    }
+    if (clamp_unit) {
+        result = DECALS_MIN(DECALS_MAX(result, k_real_zero), k_real_one);
+    }
+    return result;
+}
+
+extern "C" float h3_impact_decal_eval_multipart(float input, int part_count,
+                                                const int *part_types,
+                                                const float *domain_maxs,
+                                                const float *coeffs_x4,
+                                                int clamp_unit,
+                                                float lower, float upper) {
+    // Matches source/math/function_definitions.cpp::c_multi_part_function_compact::evaluate
+    // and map_to_output_range_legacy using @source c_linear/c_spline evaluators.
+    float result = eval_multipart_raw(8, input, part_count, part_types, domain_maxs, coeffs_x4, clamp_unit);
+    return lower + (upper - lower) * result;
+}
+
+extern "C" float h3_impact_decal_eval_scalar_function(int fn_type, float input, int part_count,
+                                                      const int *part_types,
+                                                      const float *domain_maxs,
+                                                      const float *coeffs_x4,
+                                                      int clamp_unit, int constant,
+                                                      float lower, float upper) {
+    float val = eval_multipart_raw(fn_type, input, part_count, part_types, domain_maxs, coeffs_x4, clamp_unit);
+    if (constant) return val;
+    return lower + (upper - lower) * val;
+}
+
+extern "C" void h3_impact_decal_eval_color_function(int fn_type, float input, int part_count,
+                                                    const int *part_types,
+                                                    const float *domain_maxs,
+                                                    const float *coeffs_x4,
+                                                    int clamp_unit, int color_count,
+                                                    const float *colors_rgb, float out_rgb[3]) {
+    // Matches source/math/function_definitions.cpp::c_function_definition::map_to_color_range_legacy
+    // on H3ID float-decoded color stops.
+    if (color_count <= 0 || !colors_rgb) {
+        out_rgb[0] = 1.0f; out_rgb[1] = 1.0f; out_rgb[2] = 1.0f;
+        return;
+    }
+    if (color_count == 1) {
+        out_rgb[0] = colors_rgb[0]; out_rgb[1] = colors_rgb[1]; out_rgb[2] = colors_rgb[2];
+        return;
+    }
+    float val = eval_multipart_raw(fn_type, input, part_count, part_types, domain_maxs, coeffs_x4, clamp_unit);
+    float frac = DECALS_MIN(DECALS_MAX(val, k_real_zero), k_real_one);
+    float scaled = frac * (float)(color_count - 1);
+    int idx = (int)scaled;
+    if (idx < 0) idx = 0;
+    if (idx > color_count - 2) idx = color_count - 2;
+    float f = scaled - (float)idx;
+    const float *a = &colors_rgb[idx * 3];
+    const float *b = &colors_rgb[(idx + 1) * 3];
+    out_rgb[0] = a[0] + (b[0] - a[0]) * f;
+    out_rgb[1] = a[1] + (b[1] - a[1]) * f;
+    out_rgb[2] = a[2] + (b[2] - a[2]) * f;
+}
+
+extern "C" int h3_impact_decal_segment_hits_tile(const float p1[2], const float p2[2]) {
+    real_point2d a{{p1[0], p1[1]}}, b{{p2[0], p2[1]}};
+    return line_segment_intersects_unit_texture_tile(&a, &b) ? 1 : 0;
+}
+
+#pragma pop_macro("MIN")
+#pragma pop_macro("MAX")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("DECALS_MIN")
+#pragma pop_macro("DECALS_MAX")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("memcpy")
+
+} // namespace impact_decals

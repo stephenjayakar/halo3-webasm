@@ -1,0 +1,1532 @@
+// Halo 3 Capture the Flag (engine_type = 1) objective controller compiled
+// directly from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/math/random_math.h: random_seed_next
+// - source/math/real_math.h: distance_squared3d
+// - source/items/multiplayer_weapon_tracker.h: s_multiplayer_weapon_tracker
+// - source/game/game_engine.cpp:
+//   game_engine_multiplayer_weapon_reset,
+//   game_engine_multiplayer_weapon_get_internal,
+//   game_engine_multiplayer_weapon_get,
+//   game_engine_multiplayer_weapons_delete_all
+// - source/game/game_engine_notifications.cpp:
+//   game_engine_multiplayer_weapon_register,
+//   game_engine_multiplayer_weapon_deregister,
+//   game_engine_multiplayer_weapon_picked_up
+// - source/items/items.cpp:
+//   game_engine_multiplayer_weapon_drop_internal
+// - source/game/game_engine_util.cpp:
+//   game_engine_get_carried_multiplayer_weapon_index
+// - source/game/game_engine_team.cpp:
+//   game_engine_is_team_active, game_engine_team_index_to_team_designator,
+//   game_engine_next_active_team, game_engine_next_inactive_team,
+//   game_engine_build_valid_team_mapping, game_engine_recompute_active_teams
+// - source/game/game_engine_area_set.cpp:
+//   c_area_set_compare_by_order_index
+// - source/game/game_engine_assault.cpp:
+//   c_area_set<t_area_type, k_area_count>::player_in_set
+// - source/game/game_engine_ctf.cpp:
+//   c_ctf_engine::{get_type, get_sudden_death_time, initialize_object_data,
+//   initialize_for_new_round, initialize_for_new_map, game_starting,
+//   emit_game_start_event, emit_object_returned_event, player_activated,
+//   process_player_holding_object, update_object, multiplayer_weapon_register,
+//   multiplayer_weapon_picked_up, multiplayer_weapon_dropped,
+//   is_team_near_object, get_defending_team_index, allow_weapon_pickup,
+//   prepare_for_new_state, apply_game_engine_traits_for_player,
+//   validate_team_designator_for_new_map, team_flag_is_at_home,
+//   object_should_exist, verify_state, update, player_killed_player,
+//   player_killed_player_get_kill_message, player_update,
+//   get_time_left_in_ticks},
+//   get_flag_spawn_position, create_all_flags, ensure_all_flags_exist,
+//   flag_reset, player_score, side_switch_ctf_generate_side_event,
+//   side_switch_ctf_switch_sides, team_near_object,
+//   player_within_distance_of_position, player_in_enemy_area,
+//   c_area_set<c_area, 3>::{initialize, update_areas}, create_flag,
+//   game_engine_ctf_team_has_flag_carrier
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#pragma clang diagnostic ignored "-Wswitch"
+#pragma clang diagnostic ignored "-Wtautological-undefined-compare"
+
+namespace objective_ctf {
+
+#ifndef offsetof
+#define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
+#define NONE (-1)
+#define TEST_BIT(flags, bit) ((((flags) >> (bit)) & 1) != 0)
+#define SET_BIT(flags, bit, val) do { if (val) (flags) |= (1u << (bit)); else (flags) &= ~(1u << (bit)); } while (0)
+#define UNIT_PAD(a, b) char pad_##a[(b) - (a)]
+#define TAG_GET(unused, type, idx) ctf_tag_get_weapon_def(idx)
+
+typedef unsigned char byte;
+typedef unsigned short word;
+typedef float real;
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+static __forceinline void *memcpy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
+
+static void qsort(void *base, unsigned long nmemb, unsigned long size,
+                  int (*compar)(const void *, const void *)) {
+    char *arr = (char *)base;
+    char tmp[16];
+    if (size > sizeof(tmp)) return;
+    for (unsigned long i = 1; i < nmemb; ++i) {
+        memcpy(tmp, arr + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && compar(arr + (j - 1) * size, tmp) > 0) {
+            memcpy(arr + j * size, arr + (j - 1) * size, size);
+            --j;
+        }
+        memcpy(arr + j * size, tmp, size);
+    }
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+union real_point3d {
+    float n[3];
+    struct { float x, y, z; };
+};
+union real_vector3d {
+    float n[3];
+    struct { float i, j, k; };
+};
+struct real_matrix4x3 {
+    float scale;
+    real_vector3d forward;
+    real_vector3d left;
+    real_vector3d up;
+    real_point3d position;
+};
+struct real_rgb_color {
+    float red, green, blue;
+};
+struct real_argb_color {
+    float alpha, red, green, blue;
+};
+struct real_rectangle2d {
+    float x0, x1, y0, y1;
+};
+
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b,
+                                                         real_vector3d *result) {
+    result->i = b->x - a->x;
+    result->j = b->y - a->y;
+    result->k = b->z - a->z;
+    return result;
+}
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+
+// @source source/math/real_math.h|static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b)|}
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+
+enum e_game_team : long {
+    _game_team_none = -1,
+    _game_team_default = 0,
+};
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_none = 8,
+};
+enum e_game_engine_type : long {
+    _game_engine_type_ctf = 1,
+};
+enum e_game_engine : long {
+    _game_engine_ctf = 1,
+};
+enum e_game_engine_kill_flags : long {
+    _game_engine_kill_flag_none = 0,
+};
+enum e_game_results_statistic : long {
+    _game_results_statistic_games_played = 0,
+    _game_results_statistic_ctf_flag_scores = 16,
+    _game_results_statistic_ctf_flag_grabs = 17,
+    _game_results_statistic_ctf_flag_carrier_kills = 18,
+};
+enum e_game_results_event_carry_type : long {
+    _game_results_event_carry_type_ctf = 1,
+};
+enum e_game_engine_end_condition : long {
+    game_engine_ctf_end_condition_20 = 20,
+};
+enum {
+    k_maximum_teams = 8,
+    k_ctf_flag_count = 9,
+    _weapon_multiplayer_inventory_flag = 7,
+    k_unit_obj_base = 0,
+    k_zone_obj_base = 16,
+    k_flag_obj_base = 48,
+    k_max_objects = 64,
+};
+
+enum e_ctf_option_a { _ctf_option_a_default = 0 };
+enum e_ctf_option_b { _ctf_option_b_default = 0 };
+enum e_ctf_option_c { _ctf_option_c_default = 0 };
+enum e_ctf_variant_flags {
+    _ctf_variant_flags_0 = 0,
+    k_ctf_variant_flags = 1,
+};
+
+struct c_player_traits {
+    int applied;
+    void set(const c_player_traits *, bool) { applied = 1; }
+};
+
+struct c_game_engine_ctf_variant {
+    c_flags_no_init<e_ctf_variant_flags, signed char, k_ctf_variant_flags> m_flags;
+    c_enum<e_ctf_option_a, signed char, 0, 301> m_option_a;
+    c_enum<e_ctf_option_b, signed char, 0, 301> m_option_b;
+    c_enum<e_ctf_option_c, signed char, 0, 301> m_option_c;
+    unsigned short m_option_d;
+    unsigned short m_option_e;
+    short m_option_f;
+    short m_option_g;
+    c_player_traits m_carrier_traits;
+    __forceinline const c_player_traits *get_carrier_traits() const { return &m_carrier_traits; }
+};
+
+// @source source/items/multiplayer_weapon_tracker.h|struct s_multiplayer_weapon_tracker|static_assert(offsetof(s_multiplayer_weapon_tracker, carrier_player_index) == 0xc,
+
+template <typename T, long k_count>
+struct c_static_array {
+    T m_storage[k_count];
+    __forceinline T *begin() { return m_storage; }
+    __forceinline T *end() { return m_storage + k_count; }
+    __forceinline T &operator[](long index) { return m_storage[index]; }
+    __forceinline const T &operator[](long index) const { return m_storage[index]; }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long type;
+    long shader;
+    float width;
+    float depth;
+    float height;
+    float neg_height;
+    real_matrix4x3 matrix;
+    float radius;
+};
+
+struct c_area {
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    real_argb_color m_color;
+    long m_object_index;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+    void set_selected(bool) {}
+    bool is_selected() const { return false; }
+};
+
+static_assert(sizeof(c_area) == 0x64, "objective_ctf c_area size");
+
+template <class t_area, long k_area_count>
+class c_area_set {
+public:
+    __forceinline t_area *begin() { return m_areas.begin(); }
+    __forceinline t_area *end() { return m_areas.begin() + m_area_count; }
+    __forceinline long get_area_count() { return m_area_count; }
+    __forceinline t_area &operator[](long index) { return m_areas[index]; }
+    __forceinline bool exist() const { return m_area_count > 0; }
+    void initialize(long type_flags, long area_flags, e_multiplayer_team_designator team_designator);
+    t_area *find_selected_area() { return 0; }
+    bool player_in_set(long player_index, t_area **area_out);
+    void update_areas();
+
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+};
+
+static_assert(sizeof(c_area_set<c_area, 3>) == 0x13c, "objective_ctf c_area_set<c_area,3> size");
+
+struct s_ctf_game_engine_globals {
+    long flags;
+    word active_teams;
+    word ever_active_teams;
+    word valid_team_mask;
+    word designator_mask;
+    short team_mapping[9];
+    short round_count_e10a;
+    long game_engine_index;
+    long multiplayer_weapon_count;
+    s_multiplayer_weapon_tracker multiplayer_weapons[8];
+
+    // Exact relative layout from goal_areas through shorts_f850 preserved so
+    // get_shared_globals() and initialize_for_new_map()'s memset match original offsets.
+    c_area_set<c_area, 3> goal_areas[9];
+    c_area_set<c_area, 3> flag_spawn_areas[9];
+    bool suppress_returned_event;
+    bool flag_returned;
+    char pad_f7c6[2];
+    long defending_team;
+    long sudden_death_timer;
+    long ending_timer;
+    word flags_f7d4;
+    word variant_flags;
+    long flag_object_index[9];
+    short timers_f7fc[9];
+    char pad_f80e[2];
+    long flag_emblem_player[9];
+    byte bytes_f834[9];
+    char pad_f83d[1];
+    short shorts_f83e[9];
+    short shorts_f850[9];
+    char pad_tail[2];
+};
+
+struct s_ctf_shared_globals {
+    UNIT_PAD(0, 0x1640);
+    long sudden_death_timer;
+    long ending_timer;
+    word flags;
+};
+
+static_assert(offsetof(s_ctf_game_engine_globals, sudden_death_timer) -
+                  offsetof(s_ctf_game_engine_globals, goal_areas) ==
+              offsetof(s_ctf_shared_globals, sudden_death_timer),
+              "objective_ctf shared globals sudden_death_timer offset");
+static_assert(offsetof(s_ctf_game_engine_globals, flags_f7d4) -
+                  offsetof(s_ctf_game_engine_globals, goal_areas) ==
+              offsetof(s_ctf_shared_globals, flags),
+              "objective_ctf shared globals flags offset");
+
+struct c_object_identifier {
+    long m_type;
+    __forceinline long get_type() const { return m_type; }
+};
+
+struct s_ctf_object_owner_data {
+    unsigned short team_designator;
+};
+
+struct s_multiplayer_object_properties {
+    signed char spawn_sequence;
+};
+
+struct s_ctf_object_datum {
+    long definition_index;
+    unsigned long object_flags;
+    long parent_object_index;
+    byte location;
+    real_point3d position;
+    c_object_identifier identifier;
+    short multiplayer_data_offset;
+    bool item_in_inventory;
+    long item_inventory_unit_index;
+    long unit_player_index;
+    short multiplayer_weapon_identifier;
+    word parent_seat_index;
+    signed char current_weapon;
+    long weapons[4];
+    // Unified weapon/item/unit/zone fields for @source weapon tracker & area sorting
+    union {
+        unsigned long flags;
+        c_flags_no_init<long, unsigned long, 32> weapon_flags;
+    };
+    struct {
+        long unit_object_index;
+        long relevance_time;
+        long toss_unit_index;
+    } item;
+    struct {
+        long player_index;
+        long weapon_object_indices[4];
+    } unit;
+    s_ctf_object_owner_data owner_data;
+    s_multiplayer_object_properties multiplayer_properties;
+    long scenario_datum_index;
+    long map_variant_index;
+    int zone_kind;
+    int in_use;
+};
+
+using weapon_datum = s_ctf_object_datum;
+using unit_datum = s_ctf_object_datum;
+using object_datum = s_ctf_object_datum;
+
+struct s_object_header {
+    unsigned short flags;
+    char object_type;
+    s_ctf_object_datum *datum;
+};
+
+struct s_player_configuration {
+    struct {
+        long team_index;
+    } host;
+};
+
+struct player_datum {
+    unsigned long flags;
+    long unit_index;
+    s_player_configuration configuration;
+    s_player_configuration desired_configuration;
+};
+
+struct s_data_array {
+    void *data;
+    long count;
+};
+
+struct s_ctf_weapon_definition {
+    short multiplayer_weapon_type;
+};
+using weapon_definition = s_ctf_weapon_definition;
+
+struct s_multiplayer_constants {
+    float flag_touch_return_radius;
+    float flag_enemy_contest_radius;
+    float flag_enemy_contest_fallback_radius;
+};
+struct s_multiplayer_runtime_globals_definition {
+    struct { const void *address; } multiplayer_constants;
+};
+struct s_multiplayer_globals_definition {
+    struct { const void *address; } runtime;
+};
+struct cache_file_tag_instance {
+    const void *definition;
+};
+struct s_game_globals {
+    long multiplayer_globals_index;
+};
+struct s_game_time_globals {
+    short ticks_per_second;
+};
+struct s_scenario_stub {
+    unsigned long flags;
+};
+struct s_game_engine_event_data {
+    long type;
+    long event;
+    long identifier;
+    long flags;
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data;
+    short data_word;
+};
+struct s_game_results_event {
+    long type;
+    signed char player_indices[2];
+    struct {
+        long carry_type;
+        long carry_value;
+        unsigned long time;
+        real_point3d score_position;
+    } carry;
+};
+struct s_game_results_globals_stub {
+    bool active;
+    bool finished;
+};
+struct s_current_game_results_stub {
+    unsigned long end_reason;
+};
+struct s_ctf_unit_index {
+    long value;
+};
+struct s_collision_test_flags {
+    long a;
+    long b;
+};
+struct collision_result {
+    int dummy;
+};
+struct object_placement_data {
+    long definition_index;
+    real_point3d position;
+};
+struct s_identity4x3 {
+    real_vector3d forward;
+    real_vector3d up;
+};
+struct s_game_variant_active {
+    const c_game_engine_ctf_variant *ctf;
+    bool can_be_cast_to(e_game_engine engine_type, const void **variant) const {
+        if (engine_type == _game_engine_ctf) {
+            *variant = ctf;
+            return true;
+        }
+        return false;
+    }
+};
+struct c_game_variant {
+    s_game_variant_active active;
+    const s_game_variant_active *get_active_variant() const { return &active; }
+};
+struct game_options {
+    long game_mode;
+    long game_simulation;
+    c_game_variant game_variant;
+};
+struct s_tls_game_globals {
+    game_options options;
+    bool game_finished;
+};
+
+// Persistent match state stored entirely inside the 32 KB caller buffer.
+// Contains zero pointers; trivially relocatable POD.
+struct State {
+    int initialized;
+    unsigned long random_seed;
+    s_ctf_game_engine_globals globals;
+    s_ctf_object_datum objects[k_max_objects];
+    player_datum players[16];
+    float item_velocity[9][3];
+};
+
+static_assert(sizeof(State) <= 32768, "objective_ctf::State must fit in 32768 bytes");
+
+class c_game_engine {
+public:
+    // The adapter never deletes through this interface. Keep it trivially
+    // destructible so a freestanding WASM instance needs no __cxa_atexit.
+    virtual long get_type() const { return 0; }
+    virtual bool initialize_for_new_map() const { return true; }
+    virtual bool initialize_for_new_round() const { return true; }
+    virtual bool validate_team_designator_for_new_map(e_multiplayer_team_designator) const { return false; }
+    virtual void player_activated(long) const {}
+    virtual void game_starting() const {}
+    virtual void update() const {}
+    virtual void player_update(long) const {}
+    virtual void apply_game_engine_traits_for_player(long, c_player_traits *) const {}
+    virtual bool allow_weapon_pickup(long, long) const { return true; }
+    virtual void multiplayer_weapon_register(long) const {}
+    virtual void multiplayer_weapon_deregister(long) const {}
+    virtual void multiplayer_weapon_picked_up(long, long) const {}
+    virtual void multiplayer_weapon_dropped(long, long) const {}
+    virtual long get_time_left_in_ticks(long time, bool, bool) const { return time; }
+    virtual e_game_team get_defending_team_index() const { return _game_team_none; }
+    virtual void player_killed_player(long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) const {}
+    virtual long player_killed_player_get_kill_message(long, long, bool) const { return -1; }
+    virtual void prepare_for_new_state(long) const {}
+    virtual void emit_game_start_event(long) const {}
+    virtual long get_object_definition_index() const { return 1; }
+    virtual void process_player_holding_object(long, long) const {}
+    virtual bool update_object(const s_multiplayer_weapon_tracker *) const { return false; }
+    virtual void initialize_object_data(long) const {}
+    virtual short get_sudden_death_time() const { return 0; }
+    virtual void emit_object_returned_event(long, bool) const {}
+    virtual bool object_should_exist(long) const { return false; }
+    virtual bool is_team_near_object(long, float) const { return false; }
+    virtual bool verify_state() const { return true; }
+};
+
+class c_ctf_engine : public c_game_engine {
+public:
+    virtual long get_type() const;
+    virtual bool initialize_for_new_map() const;
+    virtual bool initialize_for_new_round() const;
+    virtual bool validate_team_designator_for_new_map(e_multiplayer_team_designator team_designator) const;
+    virtual void player_activated(long player_index) const;
+    virtual void game_starting() const;
+    virtual void update() const;
+    virtual void player_update(long player_index) const;
+    virtual void apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const;
+    virtual bool allow_weapon_pickup(long player_index, long object_index) const;
+    virtual void multiplayer_weapon_register(long weapon_index) const;
+    virtual void multiplayer_weapon_picked_up(long weapon_index, long unit_index) const;
+    virtual void multiplayer_weapon_dropped(long weapon_index, long unit_index) const;
+    virtual long get_time_left_in_ticks(long time, bool advance, bool sudden_death) const;
+    virtual e_game_team get_defending_team_index() const;
+    virtual void player_killed_player(long killer_player_index, long object_index, long victim_player_index,
+                                      bool betrayal, c_flags<e_game_engine_kill_flags, long, 24> kill_flags,
+                                      long damage) const;
+    virtual long player_killed_player_get_kill_message(long killer_player_index, long killed_player_index,
+                                                       bool is_betrayal) const;
+    virtual void prepare_for_new_state(long state) const;
+    virtual void emit_game_start_event(long player_index) const;
+
+    virtual void process_player_holding_object(long player_index, long identifier) const;
+    virtual bool update_object(const s_multiplayer_weapon_tracker *tracker) const;
+    virtual void initialize_object_data(long identifier) const;
+    virtual short get_sudden_death_time() const;
+    virtual void emit_object_returned_event(long identifier, bool returned) const;
+    virtual bool object_should_exist(long identifier) const;
+    virtual bool is_team_near_object(long object_index, float radius) const;
+    virtual bool verify_state() const;
+
+    static bool team_flag_is_at_home(e_multiplayer_team_designator team, long *flag_weapon_index);
+};
+
+// Call-scoped runtime context (rebound every h3_objective_ctf invocation, never persisted).
+struct Context {
+    match_io::Frame *io;
+    State *st;
+    c_game_engine *engines[11];
+    s_object_header object_headers[k_max_objects];
+    s_data_array object_header_array;
+    s_data_array player_array;
+    s_tls_game_globals game_globals;
+    s_game_time_globals time_globals;
+    s_scenario_stub scenario;
+    s_game_globals tag_game_globals;
+    s_multiplayer_constants mp_constants;
+    s_multiplayer_runtime_globals_definition mp_runtime;
+    s_multiplayer_globals_definition mp_globals;
+    s_ctf_weapon_definition weapon_defs[2];
+    cache_file_tag_instance tag_instances[3];
+    s_game_results_globals_stub results_globals;
+    s_current_game_results_stub current_results;
+    s_identity4x3 identity;
+    const c_game_engine_ctf_variant *ctf_variant_ptr;
+};
+
+#if defined(__wasm__)
+#define CTF_CTX static
+#else
+#define CTF_CTX static thread_local
+#endif
+CTF_CTX Context *g_ctx = 0;
+#undef CTF_CTX
+
+using s_game_engine_globals = s_ctf_game_engine_globals;
+
+#define game_engine_globals (&g_ctx->st->globals)
+#define ctf_state (&g_ctx->st->globals)
+#define game_engines (g_ctx->engines)
+#define global_scenario_get() (&g_ctx->scenario)
+#define global_game_globals (&g_ctx->tag_game_globals)
+#define global_tag_instances (g_ctx->tag_instances)
+#define object_header_data (&g_ctx->object_header_array)
+#define g_game_results_globals (g_ctx->results_globals)
+#define g_current_game_results (g_ctx->current_results)
+#define global_identity4x3 (&g_ctx->identity)
+#define ctf_variant (g_ctx->ctf_variant_ptr)
+
+static __forceinline long datum_index_to_absolute_index(long index) { return index & 0xffff; }
+static __forceinline s_data_array *tls_object_header_data() { return &g_ctx->object_header_array; }
+static __forceinline s_data_array *tls_player_data() { return &g_ctx->player_array; }
+static __forceinline s_tls_game_globals *tls_game_globals() { return &g_ctx->game_globals; }
+static __forceinline s_game_time_globals *tls_game_time_globals() { return &g_ctx->time_globals; }
+static __forceinline s_ctf_game_engine_globals *tls_game_engine_globals() { return &g_ctx->st->globals; }
+static __forceinline unsigned long *tls_random_seed() { return &g_ctx->st->random_seed; }
+static __forceinline long game_tick_rate() { return g_ctx->time_globals.ticks_per_second; }
+static __forceinline bool game_engine_running() { return true; }
+static __forceinline bool game_engine_has_teams() { return g_ctx->io->teams != 0; }
+static __forceinline bool game_engine_in_round() { return true; }
+static __forceinline bool game_is_predicted() { return false; }
+static __forceinline long game_engine_get_round() { return g_ctx->io->round; }
+static __forceinline const c_game_engine *current_game_engine() { return g_ctx->engines[1]; }
+static __forceinline const c_game_engine *current_game_engine_entry() { return g_ctx->engines[1]; }
+static __forceinline const c_game_engine *get_current_entry() { return g_ctx->engines[1]; }
+static __forceinline const c_game_engine *game_engine_get() { return g_ctx->engines[1]; }
+
+static __forceinline const s_ctf_weapon_definition *ctf_tag_get_weapon_def(long def_idx) {
+    return (const s_ctf_weapon_definition *)g_ctx->tag_instances[datum_index_to_absolute_index(def_idx)].definition;
+}
+
+template <typename T>
+static __forceinline T *datum_get(s_data_array *arr, long index) {
+    return &((T *)arr->data)[datum_index_to_absolute_index(index)];
+}
+static __forceinline void *datum_try_and_get_inline(s_data_array *arr, long index) {
+    if (index < 0 || index >= arr->count) return 0;
+    return &((s_object_header *)arr->data)[index];
+}
+static __forceinline s_ctf_object_datum *object_get(long object_index) {
+    return ((s_object_header *)g_ctx->object_header_array.data)[datum_index_to_absolute_index(object_index)].datum;
+}
+static __forceinline s_ctf_object_datum *inventory_object_get(long object_index) {
+    return object_get(object_index);
+}
+static __forceinline s_ctf_object_datum *object_get_and_verify_type(long object_index, long) {
+    return object_get(object_index);
+}
+static __forceinline const void *object_header_block_get(const object_datum *obj,
+                                                         const s_multiplayer_object_properties *prop) {
+    (void)obj;
+    return prop;
+}
+static __forceinline void object_get_origin(long object_index, real_point3d *origin) {
+    *origin = object_get(object_index)->position;
+}
+static __forceinline void object_set_position_direct(long object_index, const real_point3d *pos,
+                                                     const real_vector3d *, const real_vector3d *,
+                                                     long, bool) {
+    object_get(object_index)->position = *pos;
+}
+static __forceinline void object_reset_after_teleport(long) {}
+static __forceinline void render_object_invalidate_render_state(long) {}
+static __forceinline void object_detach(long object_index) {
+    object_get(object_index)->parent_object_index = NONE;
+}
+static __forceinline void object_attach_to_marker_with_type(long parent_index, long, long child_index, long) {
+    s_ctf_object_datum *child = object_get(child_index);
+    child->parent_object_index = parent_index;
+    child->item.unit_object_index = NONE;
+    child->item_in_inventory = false;
+}
+static __forceinline void object_set_base_change_color_by_index(long, long, const real_rgb_color *) {}
+static __forceinline real_rgb_color network_get_team_color(e_game_team) {
+    return real_rgb_color{1.0f, 1.0f, 1.0f};
+}
+static __forceinline void object_placement_data_new(object_placement_data *p, long def_idx, long, long) {
+    p->definition_index = def_idx;
+    p->position.x = p->position.y = p->position.z = 0.0f;
+}
+static long object_new(const object_placement_data *p) {
+    for (long i = k_flag_obj_base; i < k_max_objects; ++i) {
+        if (!g_ctx->st->objects[i].in_use) {
+            s_ctf_object_datum &o = g_ctx->st->objects[i];
+            memset(&o, 0, sizeof(o));
+            o.in_use = 1;
+            o.definition_index = p->definition_index;
+            o.parent_object_index = NONE;
+            o.location = 0;
+            o.position = p->position;
+            o.identifier.m_type = 2; // weapon
+            o.multiplayer_data_offset = NONE;
+            o.item_inventory_unit_index = NONE;
+            o.unit_player_index = NONE;
+            o.multiplayer_weapon_identifier = NONE;
+            o.parent_seat_index = 0xffff;
+            o.current_weapon = NONE;
+            o.weapons[0] = o.weapons[1] = o.weapons[2] = o.weapons[3] = NONE;
+            o.item.unit_object_index = NONE;
+            o.item.relevance_time = NONE;
+            o.item.toss_unit_index = NONE;
+            o.unit.player_index = NONE;
+            o.unit.weapon_object_indices[0] = o.unit.weapon_object_indices[1] =
+                o.unit.weapon_object_indices[2] = o.unit.weapon_object_indices[3] = NONE;
+            g_ctx->object_headers[i].flags = 0;
+            g_ctx->object_headers[i].object_type = 2;
+            g_ctx->object_headers[i].datum = &o;
+            return i;
+        }
+    }
+    return NONE;
+}
+static void object_delete(long object_index) {
+    if (object_index >= k_flag_obj_base && object_index < k_max_objects) {
+        g_ctx->st->objects[object_index].in_use = 0;
+        g_ctx->st->objects[object_index].multiplayer_weapon_identifier = NONE;
+    }
+}
+
+static __forceinline void unit_force_drop_inventory_weapon(long unit_index, long weapon_index, bool, long);
+static __forceinline void game_engine_multiplayer_weapon_drop_internal(long item_index, long inventory_context);
+
+static __forceinline void simulation_action_game_engine_globals_update(unsigned long) {}
+static __forceinline void ctf_sim_action_object_update(long, unsigned long) {}
+static __forceinline void simulation_action_object_create(long) {}
+static __forceinline void game_results_statistic_increment(long, e_game_team, long, long) {}
+static __forceinline void game_results_statistic_set(long, e_game_team, long, long) {}
+static __forceinline void game_results_notify_active_teams_changed() {}
+static __forceinline void game_results_insert_carry_event(long, long, short) {}
+static __forceinline bool game_results_get_player_position(long, real_point3d *) { return false; }
+static __forceinline void game_results_insert_event(const s_game_results_event *) {}
+static __forceinline unsigned long _time64(void *) { return 0; }
+static __forceinline void game_engine_initialize_team_area_sets(c_area_set<c_area, 3> *) {}
+static __forceinline void player_force_spawn(long player) { match_io::force_respawn(g_ctx->io, player); }
+static __forceinline void player_set_configuration(long, const s_player_configuration *) {}
+static __forceinline void game_engine_handle_player_killed(
+    const void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline void action_submit_event(long unit_index, long) {
+    s_ctf_object_datum *unit = object_get(unit_index);
+    for (long i = 0; i < 4; ++i) {
+        if (unit->weapons[i] != NONE) {
+            long w = unit->weapons[i];
+            unit_force_drop_inventory_weapon(unit_index, w, true, 0);
+        }
+    }
+}
+static __forceinline void update_flag_emblem(long) {}
+static inline bool collision_test_vector(s_collision_test_flags, bool, const real_point3d *start,
+                                       const real_vector3d *delta, long, long, long, collision_result *) {
+    const auto &s=match_io::scene;
+    return s.cast && s.cast(s.mesh,start->n,delta->n)!=0;
+}
+// @source source/physics/collisions.cpp|inline bool collision_test_line(s_collision_test_flags flags, bool test_exit,|}
+// @source source/physics/collisions.cpp|bool collision_test_line(s_collision_test_flags flags, const real_point3d *point0,|}
+
+static __forceinline void game_engine_send_event(const s_game_engine_event_data *ev) {
+    match_io::Frame *io = g_ctx->io;
+    if (io->event_count < 16) {
+        int slot = io->event_count++;
+        int team = (int)ev->effect_team_index;
+        if (team == -1 && ev->cause_team_index != -1) team = (int)ev->cause_team_index;
+        io->capture(slot, ev);
+        io->events[slot][0] = (int)ev->event;
+        io->events[slot][1] = (int)ev->cause_player_index;
+        io->events[slot][2] = (int)ev->effect_player_index;
+        io->events[slot][3] = team;
+    }
+}
+
+static __forceinline void ctf_handle_time_messages(long msg, long, long cause_player, long effect_player, int *) {
+    match_io::Frame *io = g_ctx->io;
+    s_game_engine_event_data ev{};
+    ev.type = 1;
+    ev.event = msg;
+    ev.identifier = -1;
+    ev.flags = -1;
+    ev.cause_player_index = cause_player;
+    ev.cause_team_index = (cause_player >= 0 && cause_player < io->player_count) ? io->players[cause_player].team : -1;
+    ev.effect_player_index = effect_player;
+    ev.effect_team_index = (effect_player >= 0 && effect_player < io->player_count) ? io->players[effect_player].team : -1;
+    ev.data = 0;
+    ev.data_word = -1;
+    game_engine_send_event(&ev);
+}
+
+static __forceinline bool ctf_adjust_player_score(long player_index, long delta) {
+    match_io::Frame *io = g_ctx->io;
+    if (player_index >= 0 && player_index < io->player_count) {
+        io->players[player_index].score += (int)delta;
+        int team = io->players[player_index].team;
+        if (io->teams && team >= 0 && team < 2) {
+            io->team_score[team] += (int)delta;
+        }
+        return true;
+    }
+    return false;
+}
+
+static __forceinline void game_engine_end_round_with_winner(long winner, bool, e_game_engine_end_condition) {
+    g_ctx->io->round_over = 1;
+    g_ctx->io->winning_team = (int)winner;
+}
+
+static __forceinline bool game_engine_game_object_has_fallen_too_far(long weapon_index) {
+    s_ctf_object_datum *w = object_get(weapon_index);
+    return ((w->object_flags >> 8) & 1) != 0;
+}
+
+static __forceinline void calculate_influence_boundary_geometry(long object_index, c_area *area, long) {
+    long z = object_index - k_zone_obj_base;
+    if (z >= 0 && z < g_ctx->io->zone_count) {
+        const match_io::Zone &zone = g_ctx->io->zones[z];
+        area->m_boundary_geometry.type = zone.shape;
+        area->m_boundary_geometry.width = zone.width;
+        area->m_boundary_geometry.depth = zone.length;
+        area->m_boundary_geometry.height = zone.positive_height;
+        area->m_boundary_geometry.neg_height = zone.negative_height;
+        area->m_boundary_geometry.matrix.position.x = zone.pos[0];
+        area->m_boundary_geometry.matrix.position.y = zone.pos[1];
+        area->m_boundary_geometry.matrix.position.z = zone.pos[2];
+        area->m_boundary_geometry.radius = zone.width;
+    }
+}
+
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *geometry) {
+    const c_area *area = (const c_area *)geometry;
+    long z = area->m_object_index - k_zone_obj_base;
+    if (z >= 0 && z < g_ctx->io->zone_count && player_index >= 0 && player_index < g_ctx->io->player_count) {
+        return ((g_ctx->io->zones[z].inside >> player_index) & 1u) != 0;
+    }
+    return false;
+}
+
+template <typename T>
+struct c_data_iterator {
+    struct {
+        s_data_array *data;
+        long index;
+        long absolute_index;
+    } m_iterator;
+    T *m_datum;
+    bool next() {
+        long next_idx = m_iterator.index + 1;
+        if (next_idx < m_iterator.data->count) {
+            m_iterator.index = next_idx;
+            m_iterator.absolute_index = next_idx;
+            m_datum = &((T *)m_iterator.data->data)[next_idx];
+            return true;
+        }
+        return false;
+    }
+    T *get_datum() const { return m_datum; }
+};
+
+class c_player_in_game_iterator {
+    long m_index;
+public:
+    void begin() { m_index = -1; }
+    bool next() {
+        if (m_index + 1 < g_ctx->io->player_count) {
+            ++m_index;
+            return true;
+        }
+        return false;
+    }
+    long get_index() const { return m_index; }
+    player_datum *get_datum() const { return &g_ctx->st->players[m_index]; }
+};
+
+class c_player_with_unit_iterator {
+    long m_index;
+public:
+    void begin() { m_index = -1; }
+    bool next() {
+        while (++m_index < g_ctx->io->player_count) {
+            if (g_ctx->st->players[m_index].unit_index != NONE) return true;
+        }
+        return false;
+    }
+    long get_index() const { return m_index; }
+    player_datum *get_datum() const { return &g_ctx->st->players[m_index]; }
+};
+
+class c_ctf_area_object_iterator {
+    unsigned long m_match_flags;
+    long m_zone_index;
+public:
+    void begin(unsigned long, unsigned long match_flags) {
+        m_match_flags = match_flags;
+        m_zone_index = -1;
+    }
+    bool next() {
+        while (++m_zone_index < g_ctx->io->zone_count) {
+            int kind = g_ctx->io->zones[m_zone_index].kind;
+            if ((m_match_flags & 0x100u) && kind == 15) return true;
+            if ((m_match_flags & 0x400u) && kind == 17) return true;
+        }
+        return false;
+    }
+    long get_index() const { return k_zone_obj_base + m_zone_index; }
+};
+
+static __forceinline e_game_team game_engine_team_designator_to_team_index(e_multiplayer_team_designator designator) {
+    return (e_game_team)tls_game_engine_globals()->team_mapping[designator];
+}
+
+// Forward declarations for mutually recursive original routines
+void game_engine_multiplayer_weapon_register(long weapon_index, short multiplayer_weapon_identifier);
+void game_engine_multiplayer_weapon_deregister(long weapon_index);
+void game_engine_multiplayer_weapon_picked_up(long weapon_index, long unit_index);
+void game_engine_multiplayer_weapon_reset(long weapon_index, const real_point3d *position);
+s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get_internal(long identifier);
+const s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get(short id);
+void game_engine_multiplayer_weapons_delete_all(void);
+void game_engine_handle_new_team_mapping();
+void game_engine_build_valid_team_mapping(void);
+void game_engine_recompute_active_teams(void);
+void create_all_flags(void);
+void create_flag(long flag_index);
+void flag_reset(long flag_object_index, bool returned);
+void player_score(long player_index, e_game_team team);
+void side_switch_ctf_generate_side_event(long player_index);
+void side_switch_ctf_switch_sides(e_game_team team);
+bool team_near_object(long object_index, float distance, bool include_all);
+bool player_within_distance_of_position(long player_index, const real_point3d *point, float distance_squared);
+
+// ---- Imported team & area helpers ----
+// @source source/game/game_engine_team.cpp|bool game_engine_is_team_active(enum e_game_team _sym_p0)|}
+// @source source/game/game_engine_team.cpp|static __forceinline bool game_engine_is_team_designator_valid(e_multiplayer_team_designator designator)|}
+// @source source/game/game_engine_team.cpp|static __forceinline e_game_team game_engine_next_team(e_game_team team, bool active)|}
+// @source source/game/game_engine_team.cpp|e_multiplayer_team_designator game_engine_team_index_to_team_designator(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_active_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_inactive_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|static __forceinline const c_game_engine *game_engine_team_inline_current_engine(void)|}
+// @source source/game/game_engine_team.cpp|void game_engine_build_valid_team_mapping(void)|}
+// @source source/game/game_engine_team.cpp|void game_engine_handle_new_team_mapping()|}
+// @source source/game/game_engine_team.cpp|void game_engine_recompute_active_teams(void)|}
+
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+template <typename t_area_type, long k_area_count>
+// @source source/game/game_engine_assault.cpp|bool c_area_set<t_area_type, k_area_count>::player_in_set(long player_index, t_area_type **area_out)|}
+
+// Redirect :: global-scope qualifiers in @source fragments into namespace objective_ctf
+#pragma push_macro("game_engine_is_team_active")
+#pragma push_macro("game_engine_adjust_player_score")
+#pragma push_macro("game_engine_handle_time_messages")
+#pragma push_macro("simulation_action_object_update")
+#define game_engine_is_team_active objective_ctf::game_engine_is_team_active
+#define game_engine_adjust_player_score objective_ctf::ctf_adjust_player_score
+#define game_engine_handle_time_messages objective_ctf::ctf_handle_time_messages
+#define simulation_action_object_update objective_ctf::ctf_sim_action_object_update
+
+// ---- Imported multiplayer weapon tracker ----
+// @source source/game/game_engine.cpp|void game_engine_multiplayer_weapon_reset(long weapon_index, const real_point3d *position)|}
+// @source source/game/game_engine.cpp|s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get_internal(long identifier)|}
+// @source source/game/game_engine.cpp|const s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get(short id)|}
+// @source source/game/game_engine.cpp|void game_engine_multiplayer_weapons_delete_all(void)|}
+// @source source/game/game_engine_notifications.cpp|static __forceinline s_multiplayer_weapon_tracker *notifications_multiplayer_weapon_tracker_get(long index)|}
+// @source source/game/game_engine_notifications.cpp|void game_engine_multiplayer_weapon_register(long weapon_index, short multiplayer_weapon_identifier)|}
+// @source source/game/game_engine_notifications.cpp|void game_engine_multiplayer_weapon_deregister(long weapon_index)|}
+// @source source/game/game_engine_notifications.cpp|void game_engine_multiplayer_weapon_picked_up(long weapon_index, long unit_index)|}
+// @source source/items/items.cpp|void game_engine_multiplayer_weapon_drop_internal(long item_index, long inventory_context)|}
+// @source source/game/game_engine_util.cpp|long game_engine_get_carried_multiplayer_weapon_index(long player_index, long weapon_type)|}
+
+static __forceinline void unit_force_drop_inventory_weapon(long unit_index, long weapon_index, bool, long) {
+    if (unit_index != NONE) {
+        s_ctf_object_datum *unit = object_get(unit_index);
+        for (long i = 0; i < 4; ++i) {
+            if (unit->weapons[i] == weapon_index) {
+                unit->weapons[i] = NONE;
+                unit->unit.weapon_object_indices[i] = NONE;
+            }
+        }
+        unit->current_weapon = NONE;
+    }
+    s_ctf_object_datum *weapon = object_get(weapon_index);
+    weapon->parent_object_index = NONE;
+    weapon->item.unit_object_index = NONE;
+    weapon->item_in_inventory = false;
+    game_engine_multiplayer_weapon_drop_internal(weapon_index, unit_index);
+}
+
+// ---- Imported CTF helpers & engine ----
+// @source source/game/game_engine_ctf.cpp|static __forceinline long game_engine_next_active_team(long team)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_object_datum *ctf_object_get(long object_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline player_datum *ctf_player_get(long player_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool side_switch_ctf()|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool neutral_flag_ctf()|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool game_engine_ctf_is_predicted()|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline long ctf_flag_identifier_to_team_index(short identifier)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_game_engine_globals *ctf_globals_get()|}
+// @source source/game/game_engine_ctf.cpp|template <typename T, unsigned int N> static __forceinline T &ctf_array_element(T (&array)[N], long index)|}
+
+// @source source/game/game_engine_ctf.cpp|long c_ctf_engine::get_type() const|}
+// @source source/game/game_engine_ctf.cpp|short c_ctf_engine::get_sudden_death_time() const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::initialize_object_data(long identifier) const|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::initialize_for_new_round() const|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::game_starting() const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_initialize_event(long event_type, long type,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_set_event_cause_player_and_team(long player_index,|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::emit_game_start_event(long player_index) const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline e_game_team game_engine_ctf_flag_identifier_to_team_index(short identifier)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::emit_object_returned_event(long identifier, bool returned) const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::player_activated(long player_index) const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_insert_score_event(long player_index, long identifier)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline long game_engine_ctf_inventory_weapon(long unit_index, short slot)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::process_player_holding_object(long player_index, long identifier) const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline const s_multiplayer_constants *game_engine_ctf_get_constants()|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool game_engine_ctf_object_is_outside_map(const s_ctf_object_datum *weapon)|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::update_object(const s_multiplayer_weapon_tracker *tracker) const|}
+// @source source/game/game_engine_ctf.cpp|long c_ctf_engine::player_killed_player_get_kill_message(long killer_player_index, long killed_player_index,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_flag_update_color(long weapon_index)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::multiplayer_weapon_register(long weapon_index) const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline short ctf_weapon_get_multiplayer_type(long weapon_index)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::multiplayer_weapon_picked_up(long weapon_index, long unit_index) const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::multiplayer_weapon_dropped(long weapon_index, long unit_index) const|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::is_team_near_object(long object_index, float distance) const|}
+// @source source/game/game_engine_ctf.cpp|e_game_team c_ctf_engine::get_defending_team_index() const|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::allow_weapon_pickup(long player_index, long object_index) const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool ctf_player_has_flag(long player_index)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::prepare_for_new_state(long state) const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::validate_team_designator_for_new_map(e_multiplayer_team_designator team_designator) const|}
+// @source source/game/game_engine_ctf.cpp|extern "C" unsigned char get_flag_spawn_position(int team, real_point3d *__restrict out_position, c_area **out_point)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline const c_ctf_engine *ctf_current_game_engine()|}
+// @source source/game/game_engine_ctf.cpp|void create_all_flags(void)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool ctf_flag_should_exist(long flag_index)|}
+// @source source/game/game_engine_ctf.cpp|bool ensure_all_flags_exist(void)|}
+// @source source/game/game_engine_ctf.cpp|void flag_reset(long flag_object_index, bool returned)|}
+// @source source/game/game_engine_ctf.cpp|void player_score(long player_index, e_game_team team)|}
+// @source source/game/game_engine_ctf.cpp|void side_switch_ctf_generate_side_event(long player_index)|}
+// @source source/game/game_engine_ctf.cpp|void side_switch_ctf_switch_sides(e_game_team team)|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::team_flag_is_at_home(e_multiplayer_team_designator team_designator,|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::object_should_exist(long identifier) const|}
+// @source source/game/game_engine_ctf.cpp|bool team_near_object(long object_index, float distance, bool include_all)|}
+// @source source/game/game_engine_ctf.cpp|bool player_within_distance_of_position(long player_index, const real_point3d *point, float distance_squared)|}
+// @source source/game/game_engine_ctf.cpp|bool c_ctf_engine::verify_state() const|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_object_datum *ctf_object_try_and_get_and_verify_type(long object_index,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_object_owner_data *game_engine_ctf_object_get_owner_data(long object_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_object_header *game_engine_ctf_object_get_header(long object_index)|}
+// @source source/game/game_engine_ctf.cpp|extern "C" bool player_in_enemy_area(long player_index, c_area **area)|}
+template <typename t_area_type, long k_area_count>
+// @source source/game/game_engine_ctf.cpp|void c_area_set<t_area_type, k_area_count>::initialize(long type_flags, long area_flags,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline long game_engine_ctf_area_get_object_index(const c_area &area)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_area_set_object_index(c_area &area, long index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline void game_engine_ctf_area_calculate_boundary_geometry(c_area &area)|}
+// @source source/game/game_engine_ctf.cpp|template <typename t_area_type, long k_area_count> void c_area_set<t_area_type, k_area_count>::update_areas()|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::update() const|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::player_killed_player(long killer_player_index, long object_index, long victim_player_index,|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline bool ctf_game_is_finished()|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_object_datum *ctf_unit_get(long unit_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_unit_index ctf_player_unit_get(const player_datum *player)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline long ctf_unit_inventory_get_weapon(long unit_index, short inventory_index)|}
+// @source source/game/game_engine_ctf.cpp|void c_ctf_engine::player_update(long player_index) const|}
+// @source source/game/game_engine_ctf.cpp|void create_flag(long flag_index)|}
+// @source source/game/game_engine_ctf.cpp|static __forceinline s_ctf_shared_globals *get_shared_globals()|}
+// @source source/game/game_engine_ctf.cpp|long c_ctf_engine::get_time_left_in_ticks(long time, bool advance, bool sudden_death) const|}
+
+#pragma pop_macro("simulation_action_object_update")
+#pragma pop_macro("game_engine_handle_time_messages")
+#pragma pop_macro("game_engine_adjust_player_score")
+#pragma pop_macro("game_engine_is_team_active")
+
+static void bind_object_headers(Context &ctx) {
+    for (long i = 0; i < k_max_objects; ++i) {
+        ctx.object_headers[i].flags = 0;
+        ctx.object_headers[i].object_type = (char)ctx.st->objects[i].identifier.m_type;
+        ctx.object_headers[i].datum = &ctx.st->objects[i];
+    }
+    ctx.object_header_array.data = ctx.object_headers;
+    ctx.object_header_array.count = k_max_objects;
+}
+
+static void sync_inputs_from_frame(Context &ctx) {
+    match_io::Frame *io = ctx.io;
+    State *st = ctx.st;
+
+    bind_object_headers(ctx);
+
+    // Sync players and their units
+    ctx.player_array.data = st->players;
+    ctx.player_array.count = io->player_count;
+    for (int p = 0; p < io->player_count; ++p) {
+        player_datum &pd = st->players[p];
+        pd.flags = 1u; // active in game
+        pd.configuration.host.team_index = io->players[p].team;
+        pd.desired_configuration.host.team_index = io->players[p].team;
+        bool dying_this_tick = (!io->players[p].alive && io->players[p].killed_by != -2);
+        pd.unit_index = (io->players[p].alive || dying_this_tick) ? (k_unit_obj_base + p) : NONE;
+
+        s_ctf_object_datum &u = st->objects[k_unit_obj_base + p];
+        u.in_use = (io->players[p].alive || dying_this_tick) ? 1 : 0;
+        u.identifier.m_type = 0; // biped
+        u.parent_object_index = NONE;
+        u.position.x = io->players[p].pos[0];
+        u.position.y = io->players[p].pos[1];
+        u.position.z = io->players[p].pos[2];
+        u.unit_player_index = p;
+        u.unit.player_index = p;
+        u.parent_seat_index = io->players[p].vehicle ? 0 : 0xffff;
+        if (!io->players[p].alive && !dying_this_tick) {
+            u.current_weapon = NONE;
+            u.weapons[0] = u.weapons[1] = u.weapons[2] = u.weapons[3] = NONE;
+            u.unit.weapon_object_indices[0] = u.unit.weapon_object_indices[1] =
+                u.unit.weapon_object_indices[2] = u.unit.weapon_object_indices[3] = NONE;
+        }
+    }
+
+    // Sync zones
+    for (int z = 0; z < io->zone_count && z < 32; ++z) {
+        s_ctf_object_datum &zo = st->objects[k_zone_obj_base + z];
+        zo.in_use = 1;
+        zo.identifier.m_type = 6; // scenery (non-biped for verify_state)
+        zo.parent_object_index = NONE;
+        zo.position.x = io->zones[z].pos[0];
+        zo.position.y = io->zones[z].pos[1];
+        zo.position.z = io->zones[z].pos[2];
+        zo.multiplayer_data_offset = (short)offsetof(s_ctf_object_datum, owner_data);
+        zo.owner_data.team_designator = (unsigned short)io->zones[z].team;
+        zo.multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+        zo.scenario_datum_index = z;
+        zo.map_variant_index = 0;
+        zo.zone_kind = io->zones[z].kind;
+    }
+
+    // Sync dropped flag loose-body transforms and outside-map flags from parent
+    for (long i = 0; i < st->globals.multiplayer_weapon_count; ++i) {
+        const s_multiplayer_weapon_tracker &tr = st->globals.multiplayer_weapons[i];
+        if (tr.id >= 0 && tr.id < 9) {
+            const match_io::Item &item = io->items[tr.id];
+            s_ctf_object_datum *w = object_get(tr.weapon_index);
+            if (tr.carrier_player_index == NONE && (st->globals.bytes_f834[tr.id] & 1) != 0 && item.state == 3) {
+                w->position.x = item.pos[0];
+                w->position.y = item.pos[1];
+                w->position.z = item.pos[2];
+                st->item_velocity[tr.id][0] = item.velocity[0];
+                st->item_velocity[tr.id][1] = item.velocity[1];
+                st->item_velocity[tr.id][2] = item.velocity[2];
+            } else if (tr.carrier_player_index != NONE && tr.carrier_player_index < io->player_count) {
+                w->position.x = io->players[tr.carrier_player_index].pos[0];
+                w->position.y = io->players[tr.carrier_player_index].pos[1];
+                w->position.z = io->players[tr.carrier_player_index].pos[2];
+            }
+            if (item.outside != 0)
+                w->object_flags |= (1u << 8);
+            else
+                w->object_flags &= ~(1u << 8);
+        }
+    }
+
+    bind_object_headers(ctx);
+}
+
+static void export_outputs_to_frame(Context &ctx, const c_ctf_engine &engine) {
+    match_io::Frame *io = ctx.io;
+    State *st = ctx.st;
+
+    // Player roles and role traits
+    for (int p = 0; p < io->player_count; ++p) {
+        c_player_traits pt;
+        pt.applied = 0;
+        engine.apply_game_engine_traits_for_player(p, &pt);
+        io->players[p].role = ctf_player_has_flag(p) ? 1 : 0;
+        io->players[p].traits = pt.applied ? 1 : 0;
+        io->players[p].force_team = -1;
+        io->players[p].enemies = -1;
+    }
+
+    // Export items (stable slot == flag identifier 0..8)
+    bool slot_present[16];
+    memset(slot_present, 0, sizeof(slot_present));
+    long touch_return_ticks = ((short)ctf_variant->m_option_d) * ctx.time_globals.ticks_per_second;
+
+    for (long i = 0; i < st->globals.multiplayer_weapon_count; ++i) {
+        const s_multiplayer_weapon_tracker &tr = st->globals.multiplayer_weapons[i];
+        if (tr.id < 0 || tr.id >= 9) continue;
+        slot_present[tr.id] = true;
+        match_io::Item &item = io->items[tr.id];
+        s_ctf_object_datum *w = object_get(tr.weapon_index);
+        bool away = (st->globals.bytes_f834[tr.id] & 1) != 0;
+
+        item.kind = 1; // flag
+        item.team = tr.id;
+        item.carrier = (int)tr.carrier_player_index;
+        if (tr.carrier_player_index != NONE) {
+            item.state = 2; // held
+            item.pos[0] = io->players[tr.carrier_player_index].pos[0];
+            item.pos[1] = io->players[tr.carrier_player_index].pos[1];
+            item.pos[2] = io->players[tr.carrier_player_index].pos[2];
+            item.velocity[0] = item.velocity[1] = item.velocity[2] = 0.0f;
+        } else if (!away) {
+            item.state = 1; // at spawn
+            item.pos[0] = w->position.x;
+            item.pos[1] = w->position.y;
+            item.pos[2] = w->position.z;
+            item.velocity[0] = item.velocity[1] = item.velocity[2] = 0.0f;
+        } else {
+            item.state = 3; // dropped
+            item.pos[0] = w->position.x;
+            item.pos[1] = w->position.y;
+            item.pos[2] = w->position.z;
+            item.velocity[0] = st->item_velocity[tr.id][0];
+            item.velocity[1] = st->item_velocity[tr.id][1];
+            item.velocity[2] = st->item_velocity[tr.id][2];
+        }
+
+        // Home zone index
+        item.home = -1;
+        e_multiplayer_team_designator des =
+            neutral_flag_ctf() ? _multiplayer_team_designator_none
+                               : game_engine_team_index_to_team_designator((e_game_team)tr.id);
+        if (des >= 0 && des < 9 && st->globals.flag_spawn_areas[des].get_area_count() > 0) {
+            long obj = st->globals.flag_spawn_areas[des][0].get_object_index();
+            if (obj >= k_zone_obj_base && obj < k_zone_obj_base + io->zone_count) {
+                item.home = (int)(obj - k_zone_obj_base);
+            }
+        }
+
+        // Pickup eligibility bitmask
+        unsigned elig = 0;
+        if (tr.carrier_player_index == NONE) {
+            for (int p = 0; p < io->player_count; ++p) {
+                if (io->players[p].alive && !io->players[p].vehicle &&
+                    game_engine_get_carried_multiplayer_weapon_index(p, 1) == NONE &&
+                    engine.allow_weapon_pickup(p, tr.weapon_index)) {
+                    elig |= (1u << p);
+                }
+            }
+        }
+        item.eligible = elig;
+
+        // Touch return progress (0..1) matching get_hud_interface_state
+        if (away && tr.carrier_player_index == NONE && touch_return_ticks > 0 &&
+            st->globals.flag_object_index[tr.id] > 0) {
+            float prog = (float)st->globals.flag_object_index[tr.id] / (float)touch_return_ticks;
+            if (prog > 1.0f) prog = 1.0f;
+            item.progress = prog;
+        } else {
+            item.progress = 0.0f;
+        }
+    }
+
+    for (int s = 0; s < 16; ++s) {
+        if (!slot_present[s]) {
+            io->items[s].kind = 0;
+            io->items[s].state = 0;
+            io->items[s].carrier = -1;
+            io->items[s].home = -1;
+            io->items[s].eligible = 0;
+            io->items[s].progress = 0.0f;
+        }
+    }
+
+    // Export zone active/owner state
+    for (int z = 0; z < io->zone_count && z < 32; ++z) {
+        match_io::Zone &zone = io->zones[z];
+        zone.active = 0;
+        zone.owner = -1;
+        zone.progress = 0.0f;
+        if (zone.kind == 15) {
+            if (zone.team == 8) {
+                if (engine.object_should_exist(8)) {
+                    zone.active = 1;
+                    zone.owner = -1;
+                }
+            } else if (zone.team >= 0 && zone.team < 8) {
+                long team_idx = game_engine_team_designator_to_team_index((e_multiplayer_team_designator)zone.team);
+                if (team_idx >= 0 && engine.object_should_exist(team_idx)) {
+                    zone.active = 1;
+                    zone.owner = (int)team_idx;
+                }
+            }
+        } else if (zone.kind == 17) {
+            if (zone.team >= 0 && zone.team < 8) {
+                long team_idx = game_engine_team_designator_to_team_index((e_multiplayer_team_designator)zone.team);
+                if (team_idx >= 0 && game_engine_is_team_active((e_game_team)team_idx)) {
+                    zone.active = 1;
+                    zone.owner = (int)team_idx;
+                }
+            }
+        }
+    }
+
+    io->seed = (unsigned)st->random_seed;
+}
+
+static void step(match_io::Frame *io, void *memory) {
+    State *st = (State *)memory;
+    c_ctf_engine engine;
+    c_game_engine_ctf_variant variant;
+    memset(&variant, 0, sizeof(variant));
+    variant.m_flags.set(_ctf_variant_flags_0, io->options[0] != 0);
+    variant.m_option_a = (e_ctf_option_a)(signed char)io->options[1];
+    variant.m_option_b = (e_ctf_option_b)(signed char)io->options[2];
+    variant.m_option_c = (e_ctf_option_c)(signed char)io->options[3];
+    variant.m_option_f = (short)io->options[4];
+    variant.m_option_e = (unsigned short)(short)io->options[5];
+    variant.m_option_g = (short)io->options[6];
+    variant.m_option_d = (unsigned short)(short)io->options[7];
+
+    Context ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.io = io;
+    ctx.st = st;
+    ctx.engines[1] = &engine;
+    ctx.game_globals.options.game_mode = 2;
+    ctx.game_globals.options.game_simulation = 2;
+    ctx.game_globals.options.game_variant.active.ctf = &variant;
+    ctx.game_globals.game_finished = false;
+    ctx.time_globals.ticks_per_second = 30;
+    ctx.scenario.flags = 0;
+    // Exact values from multiplayer/multiplayer_globals.multiplayer_globals
+    ctx.mp_constants.flag_touch_return_radius = 3.5f;
+    ctx.mp_constants.flag_enemy_contest_radius = 2.0f;
+    ctx.mp_constants.flag_enemy_contest_fallback_radius = 4.0f;
+    ctx.mp_runtime.multiplayer_constants.address = &ctx.mp_constants;
+    ctx.mp_globals.runtime.address = &ctx.mp_runtime;
+    ctx.tag_game_globals.multiplayer_globals_index = 0;
+    ctx.weapon_defs[0].multiplayer_weapon_type = 0;
+    ctx.weapon_defs[1].multiplayer_weapon_type = 1; // flag
+    ctx.tag_instances[0].definition = &ctx.mp_globals;
+    ctx.tag_instances[1].definition = &ctx.weapon_defs[1];
+    ctx.tag_instances[2].definition = &ctx.weapon_defs[0];
+    ctx.identity.forward.i = 1.0f;
+    ctx.identity.up.k = 1.0f;
+    ctx.ctf_variant_ptr = &variant;
+
+    g_ctx = &ctx;
+
+    io->event_count = 0;
+    io->custom_team_score = 0;
+
+    if (io->initialize != 0) {
+        if (!st->initialized || io->round == 0) {
+            memset(st, 0, sizeof(State));
+            st->initialized = 1;
+            st->random_seed = io->seed ? (unsigned long)io->seed : 1u;
+            st->globals.game_engine_index = 1;
+            st->globals.flags = io->teams ? 8 : 0;
+            sync_inputs_from_frame(ctx);
+            engine.initialize_for_new_map();
+            game_engine_recompute_active_teams();
+            if (side_switch_ctf()) {
+                long def = (io->defending >= 0 && game_engine_is_team_active((e_game_team)io->defending))
+                               ? io->defending
+                               : game_engine_next_active_team(-1);
+                st->globals.defending_team = def;
+            }
+            game_engine_build_valid_team_mapping();
+            engine.initialize_for_new_round();
+            engine.game_starting();
+            engine.emit_game_start_event(-1);
+            if (side_switch_ctf()) {
+                if (io->defending >= 0 && io->defending != st->globals.defending_team &&
+                    game_engine_is_team_active((e_game_team)io->defending)) {
+                    side_switch_ctf_switch_sides((e_game_team)io->defending);
+                    engine.initialize_for_new_round();
+                } else {
+                    side_switch_ctf_generate_side_event(-1);
+                }
+            }
+        } else {
+            st->globals.round_count_e10a = (short)io->round;
+            st->globals.flags = io->teams ? 8 : 0;
+            if (io->seed) st->random_seed = (unsigned long)io->seed;
+            sync_inputs_from_frame(ctx);
+            game_engine_recompute_active_teams();
+            st->globals.flags_f7d4 |= 1;
+            game_engine_multiplayer_weapons_delete_all();
+            st->globals.flags_f7d4 &= ~1;
+            for (int p = 0; p < 16; ++p) {
+                s_ctf_object_datum &u = st->objects[k_unit_obj_base + p];
+                u.current_weapon = NONE;
+                u.weapons[0] = u.weapons[1] = u.weapons[2] = u.weapons[3] = NONE;
+                u.unit.weapon_object_indices[0] = u.unit.weapon_object_indices[1] =
+                    u.unit.weapon_object_indices[2] = u.unit.weapon_object_indices[3] = NONE;
+            }
+            engine.initialize_for_new_round();
+            if (side_switch_ctf()) {
+                if (io->defending >= 0 && game_engine_is_team_active((e_game_team)io->defending)) {
+                    side_switch_ctf_switch_sides((e_game_team)io->defending);
+                } else {
+                    engine.prepare_for_new_state(1);
+                }
+                engine.initialize_for_new_round();
+            } else {
+                game_engine_build_valid_team_mapping();
+                engine.initialize_for_new_round();
+                create_all_flags();
+            }
+        }
+        io->overtime = 0;
+        io->round_over = 0;
+        io->winning_team = -1;
+        export_outputs_to_frame(ctx, engine);
+        g_ctx = 0;
+        return;
+    }
+
+    if (io->seed) st->random_seed = (unsigned long)io->seed;
+    st->globals.flags = io->teams ? 8 : 0;
+    sync_inputs_from_frame(ctx);
+    game_engine_recompute_active_teams();
+
+    // 1. Process kills before dropping dead carriers' flags so carrier-kill / flag-kill detection sees carried flag
+    for (int p = 0; p < io->player_count; ++p) {
+        if (io->players[p].killed_by != -2) {
+            long killer = io->players[p].killed_by;
+            bool betrayal = (killer >= 0 && killer < io->player_count && killer != p &&
+                             io->teams && io->players[killer].team == io->players[p].team);
+            c_flags<e_game_engine_kill_flags, long, 24> kf;
+            kf.clear();
+            engine.player_killed_player(killer, NONE, p, betrayal, kf, 0);
+        }
+    }
+
+    // 2. Process flag drops (carrier died or released flag), then detach dead units
+    for (long i = 0; i < st->globals.multiplayer_weapon_count; ++i) {
+        const s_multiplayer_weapon_tracker &tr = st->globals.multiplayer_weapons[i];
+        long carrier = tr.carrier_player_index;
+        if (carrier >= 0 && carrier < io->player_count) {
+            if (!io->players[carrier].alive || io->players[carrier].drop != 0) {
+                long weapon_index = tr.weapon_index;
+                long unit_index = k_unit_obj_base + carrier;
+                s_ctf_object_datum *w = object_get(weapon_index);
+                w->position.x = io->players[carrier].pos[0];
+                w->position.y = io->players[carrier].pos[1];
+                w->position.z = io->players[carrier].pos[2];
+                if (tr.id >= 0 && tr.id < 9) {
+                    st->item_velocity[tr.id][0] = io->players[carrier].velocity[0];
+                    st->item_velocity[tr.id][1] = io->players[carrier].velocity[1];
+                    st->item_velocity[tr.id][2] = io->players[carrier].velocity[2];
+                }
+                unit_force_drop_inventory_weapon(unit_index, weapon_index, true, 0);
+            }
+        }
+    }
+    for (int p = 0; p < io->player_count; ++p) {
+        if (!io->players[p].alive) {
+            st->players[p].unit_index = NONE;
+            s_ctf_object_datum &u = st->objects[k_unit_obj_base + p];
+            u.in_use = 0;
+            u.current_weapon = NONE;
+            u.weapons[0] = u.weapons[1] = u.weapons[2] = u.weapons[3] = NONE;
+            u.unit.weapon_object_indices[0] = u.unit.weapon_object_indices[1] =
+                u.unit.weapon_object_indices[2] = u.unit.weapon_object_indices[3] = NONE;
+        }
+    }
+
+    // 3. Process flag pickups (eligible alive on-foot player touching flag with interact held)
+    for (long i = 0; i < st->globals.multiplayer_weapon_count; ++i) {
+        const s_multiplayer_weapon_tracker &tr = st->globals.multiplayer_weapons[i];
+        if (tr.carrier_player_index == NONE && tr.id >= 0 && tr.id < 9) {
+            unsigned touching = io->items[tr.id].touching;
+            for (int p = 0; p < io->player_count; ++p) {
+                if (((touching >> p) & 1u) != 0 && io->players[p].alive && !io->players[p].vehicle &&
+                    io->players[p].interact != 0 &&
+                    game_engine_get_carried_multiplayer_weapon_index(p, 1) == NONE &&
+                    engine.allow_weapon_pickup(p, tr.weapon_index)) {
+                    long unit_index = k_unit_obj_base + p;
+                    s_ctf_object_datum *u = object_get(unit_index);
+                    s_ctf_object_datum *w = object_get(tr.weapon_index);
+                    u->weapons[0] = tr.weapon_index;
+                    u->unit.weapon_object_indices[0] = tr.weapon_index;
+                    u->current_weapon = 0;
+                    w->parent_object_index = unit_index;
+                    w->item.unit_object_index = unit_index;
+                    w->item_in_inventory = true;
+                    w->position.x = io->players[p].pos[0];
+                    w->position.y = io->players[p].pos[1];
+                    w->position.z = io->players[p].pos[2];
+                    game_engine_multiplayer_weapon_picked_up(tr.weapon_index, unit_index);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Engine update (areas, verify_state, touch return, timed reset, out-of-bounds reset, side-switch check)
+    engine.update();
+
+    // 5. Player updates (captures, flag-at-home checks, capture respawns)
+    for (int p = 0; p < io->player_count; ++p) {
+        engine.player_update(p);
+    }
+
+    // 6. Sudden death / overtime evaluation
+    if (io->seconds > 0) {
+        long limit_ticks = (long)io->seconds * (long)ctx.time_globals.ticks_per_second;
+        long elapsed = (io->round == 0 && io->tick > 0) ? ((long)io->tick - 1) : (long)io->tick;
+        long raw_left = limit_ticks - elapsed;
+        if (raw_left < 0) raw_left = 0;
+        long adjusted = engine.get_time_left_in_ticks(raw_left, true, true);
+        io->overtime = ((st->globals.flags_f7d4 & 2) != 0 && adjusted > 0) ? 1 : 0;
+    } else {
+        io->overtime = 0;
+    }
+
+    export_outputs_to_frame(ctx, engine);
+    g_ctx = 0;
+}
+
+#undef ctf_variant
+#undef global_identity4x3
+#undef g_current_game_results
+#undef g_game_results_globals
+#undef object_header_data
+#undef global_tag_instances
+#undef global_game_globals
+#undef global_scenario_get
+#undef game_engines
+#undef ctf_state
+#undef game_engine_globals
+#undef TAG_GET
+#undef UNIT_PAD
+#undef SET_BIT
+#undef TEST_BIT
+#undef NONE
+
+} // namespace objective_ctf
+
+#pragma clang diagnostic pop
+
+extern "C" void h3_objective_ctf(match_io::Frame *io, void *memory) {
+    objective_ctf::step(io, memory);
+}

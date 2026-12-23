@@ -1,0 +1,1596 @@
+// Halo 3 vehicle seat entry/boarding/exit root-blending & node-matrix pipeline
+// compiled directly from the supplied decompilation without custom gameplay math.
+//
+// Imported verbatim via @source:
+// - source/math/real_math.cpp:
+//     real_math_lerp, orientation_interpolate, quaternions_interpolate,
+//     quaternion_normalize
+// - source/math/matrix_math.cpp:
+//     k_literal_f3f800000, k_literal_f00000000,
+//     matrix3x3_rotation_from_quaternion, matrix3x3_rotation_to_quaternion,
+//     matrix4x3_from_orientation, matrix4x3_to_orientation,
+//     matrix4x3_inverse, matrix4x3_rotation_from_vectors, matrix4x3_identity
+// - source/animations/animation_interpolation.h:
+//     enum e_interpolation_type, class c_interpolator_control
+// - source/animations/animation_interpolation.cpp:
+//     k_standard_interpolation_time, interpolator_enabled, ease_in_ease_out,
+//     ease_in_ease_out_heavy, c_interpolator_control::update,
+//     c_interpolator_control::get_ratio, interpolator_interpolating_on,
+//     interpolator_disable, c_interpolator_control::set_status
+// - source/animations/animation_manager.cpp:
+//     c_animation_manager::start_interpolation,
+//     animation_manager_update_interpolator
+// - source/units/unit_animation.cpp:
+//     unit_animation_compute_interpolation_time
+// - source/objects/object_types.cpp:
+//     k_object_types_ratio_epsilon,
+//     object_type_preprocess_node_orientations (interpolator overload)
+// - source/objects/objects.cpp:
+//     object_can_interpolate, object_start_interpolation,
+//     objects_matrix4x3_translation, objects_matrix4x3_scale,
+//     object_compute_origin_matrix, object_detach_from_node,
+//     internal_object_compute_animated_node_orientations,
+//     object_compute_node_matrices_non_recursive
+// - port/app/features/high_hz_interpolation.cpp:
+//     tick_blend_fraction
+// - source/motor/motor_animation.cpp:
+//     struct s_motor_enter_seat_node_orientations,
+//     motor_enter_seat_object_reset_interpolation,
+//     motor_enter_seat_unit_reset_seat_acceleration_data,
+//     motor_animation_recommend_state_change_settings,
+//     motor_animation_set_mode_weapons_and_state,
+//     motor_animation_fix_pill,
+//     motor_task_enter_seat_internal
+//
+// Documented Xbox 360 VMX128 platform boundary adapters:
+// - matrix4x3_compute_product (source/math/matrix_math.cpp:63) uses VMX128
+//   intrinsics (__lvx/__vmaddfp/__vperm). Provided below as an exact scalar
+//   4x3 rigid-scale product supporting in-place aliasing (a == result or b == result).
+// - matrix4x3_multiply_by_orientation (source/math/matrix_math.cpp:805) uses
+//   VMX128 intrinsics to convert orientation to matrix4x3 and multiply.
+//   Provided below as matrix4x3_from_orientation + matrix4x3_compute_product.
+// - __dcbt (Xbox 360 cache prefetch in object_compute_node_matrices_non_recursive)
+//   is a no-op on native x64 and WebAssembly.
+
+namespace seat_root_bridge {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("fabsf")
+#pragma push_macro("fabs")
+#pragma push_macro("sqrtf")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("PIN")
+#pragma push_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma push_macro("memcpy")
+#pragma push_macro("memset")
+#pragma push_macro("XMemCpy")
+#pragma push_macro("offsetof")
+#ifndef offsetof
+#define offsetof(T, M) __builtin_offsetof(T, M)
+#endif
+#ifndef NULL
+#define NULL nullptr
+#endif
+#ifndef NONE
+#define NONE (-1)
+#endif
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef fabs
+#define fabs __builtin_fabs
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef PIN
+#define PIN(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
+#endif
+
+static constexpr int MAX_NODES = 32;
+static constexpr int MAX_SLOTS = 16;
+
+static constexpr float k_real_epsilon = 0.0001f;
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_half = 0.5f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float rasterizer_states_mode_7_depth_bias = -0.0001f;
+
+static __forceinline void *seat_root_memset(void *dst, int val, unsigned long n) {
+    unsigned char *p = (unsigned char *)dst;
+    for (unsigned long i = 0; i < n; ++i) p[i] = (unsigned char)val;
+    return dst;
+}
+static __forceinline void *seat_root_memcpy(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (unsigned long i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+#define memset seat_root_bridge::seat_root_memset
+#define memcpy seat_root_bridge::seat_root_memcpy
+#define XMemCpy seat_root_bridge::seat_root_memcpy
+
+static __forceinline void __dcbt(long, const void *) {}
+
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_quaternion {
+    real_vector3d v;
+    float w;
+};
+struct real_orientation {
+    real_quaternion rotation;
+    real_point3d translation;
+    float scale;
+};
+static_assert(sizeof(real_orientation) == 32, "seat_root_real_orientation_size");
+
+struct real_matrix3x3 {
+    union {
+        struct {
+            real_vector3d forward;
+            real_vector3d left;
+            real_vector3d up;
+        };
+        float m[3][3];
+    };
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct {
+            real_vector3d forward;
+            real_vector3d left;
+            real_vector3d up;
+        };
+    };
+    real_point3d position;
+};
+static_assert(sizeof(real_matrix4x3) == 52, "seat_root_real_matrix4x3_size");
+
+static constexpr real_vector3d k_zero_vector3d{{{0.0f, 0.0f, 0.0f}}};
+static constexpr const real_vector3d *global_zero_vector3d = &k_zero_vector3d;
+static constexpr real_orientation k_identity_orientation{
+    {{{0.0f, 0.0f, 0.0f}}, 1.0f},
+    {{0.0f, 0.0f, 0.0f}},
+    1.0f
+};
+static constexpr const real_orientation *global_identity_orientation = &k_identity_orientation;
+static constexpr real_matrix4x3 make_identity_matrix4x3() {
+    real_matrix4x3 m{};
+    m.scale = 1.0f;
+    m.rotation.forward.i = 1.0f;
+    m.rotation.left.j = 1.0f;
+    m.rotation.up.k = 1.0f;
+    return m;
+}
+static constexpr real_matrix4x3 k_real_math_identity_matrix_storage = make_identity_matrix4x3();
+
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k;
+    return r;
+}
+static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real_vector3d *r) {
+    r->i = -a->i; r->j = -a->j; r->k = -a->k;
+    return r;
+}
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (len > k_real_epsilon) {
+        float inv = 1.0f / len;
+        v->i *= inv; v->j *= inv; v->k *= inv;
+        return len;
+    }
+    return 0.0f;
+}
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z;
+    return p;
+}
+
+static __forceinline float game_tick_length() { return 1.0f / 30.0f; }
+
+// Forward declarations for verbatim math slices
+void quaternions_interpolate(const real_quaternion *a, const real_quaternion *b, float t, real_quaternion *result);
+void quaternion_normalize(real_quaternion *quaternion);
+
+// @source source/math/real_math.cpp|static __forceinline float real_math_lerp(float a, float b, float t)|}
+// @source source/math/real_math.cpp|extern "C" void orientation_interpolate(const real_orientation *a, const real_orientation *b, float t,|}
+// @source source/math/real_math.cpp|void quaternions_interpolate(const real_quaternion *a, const real_quaternion *b, float t, real_quaternion *result)|}
+// @source source/math/real_math.cpp|void quaternion_normalize(real_quaternion *quaternion)|}
+
+// @source source/math/matrix_math.cpp|const float k_literal_f3f800000 =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f00000000 =|;
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_rotation_from_quaternion(|}
+// @source source/math/matrix_math.cpp|real_quaternion *matrix3x3_rotation_to_quaternion(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_to_orientation(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_from_orientation(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_inverse(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_identity(|}
+
+// Scalar boundary adapter for VMX128 source/math/matrix_math.cpp::matrix4x3_compute_product.
+static void matrix4x3_compute_product(const real_matrix4x3 *a, const real_matrix4x3 *b, real_matrix4x3 *result) {
+    real_matrix4x3 tmp_a, tmp_b;
+    if (a == result) { tmp_a = *a; a = &tmp_a; }
+    if (b == result) { tmp_b = *b; b = &tmp_b; }
+    result->scale = a->scale * b->scale;
+    const auto &af = a->rotation.forward;
+    const auto &al = a->rotation.left;
+    const auto &au = a->rotation.up;
+    const auto &bf = b->rotation.forward;
+    const auto &bl = b->rotation.left;
+    const auto &bu = b->rotation.up;
+    result->rotation.forward.i = af.i * bf.i + al.i * bf.j + au.i * bf.k;
+    result->rotation.forward.j = af.j * bf.i + al.j * bf.j + au.j * bf.k;
+    result->rotation.forward.k = af.k * bf.i + al.k * bf.j + au.k * bf.k;
+    result->rotation.left.i    = af.i * bl.i + al.i * bl.j + au.i * bl.k;
+    result->rotation.left.j    = af.j * bl.i + al.j * bl.j + au.j * bl.k;
+    result->rotation.left.k    = af.k * bl.i + al.k * bl.j + au.k * bl.k;
+    result->rotation.up.i      = af.i * bu.i + al.i * bu.j + au.i * bu.k;
+    result->rotation.up.j      = af.j * bu.i + al.j * bu.j + au.j * bu.k;
+    result->rotation.up.k      = af.k * bu.i + al.k * bu.j + au.k * bu.k;
+    float px = af.i * b->position.x + al.i * b->position.y + au.i * b->position.z;
+    float py = af.j * b->position.x + al.j * b->position.y + au.j * b->position.z;
+    float pz = af.k * b->position.x + al.k * b->position.y + au.k * b->position.z;
+    result->position.x = px * a->scale + a->position.x;
+    result->position.y = py * a->scale + a->position.y;
+    result->position.z = pz * a->scale + a->position.z;
+}
+
+// Scalar boundary adapter for VMX128 source/math/matrix_math.cpp::matrix4x3_multiply_by_orientation.
+static void matrix4x3_multiply_by_orientation(const real_matrix4x3 *matrix, const real_orientation *orientation,
+                                              real_matrix4x3 *result) {
+    real_matrix4x3 ori_mat;
+    matrix4x3_from_orientation(&ori_mat, orientation);
+    matrix4x3_compute_product(matrix, &ori_mat, result);
+}
+
+// Trivial bitfield matching Halo 3 c_static_flags<255>.
+template <long k_maximum_count>
+class c_static_flags {
+public:
+    static constexpr long k_word_count = (k_maximum_count + 31) / 32;
+    unsigned long m_storage[k_word_count];
+    void clear() {
+        for (long i = 0; i < k_word_count; ++i) m_storage[i] = 0;
+    }
+    bool is_clear() const {
+        for (long i = 0; i < k_word_count; ++i) if (m_storage[i] != 0) return false;
+        return true;
+    }
+    bool test(long bit) const {
+        if (bit < 0 || bit >= k_maximum_count) return false;
+        return ((m_storage[bit >> 5] >> (bit & 31)) & 1ul) != 0;
+    }
+    void set(long bit, bool value) {
+        if (bit < 0 || bit >= k_maximum_count) return;
+        if (value) m_storage[bit >> 5] |= (1ul << (bit & 31));
+        else m_storage[bit >> 5] &= ~(1ul << (bit & 31));
+    }
+};
+
+// @source source/animations/animation_interpolation.h|enum e_interpolation_type|// Data defined in tu/blamlibxbox/animation_interpolation.cpp
+// @source source/animations/animation_interpolation.cpp|const float k_standard_interpolation_time =|;
+// @source source/animations/animation_interpolation.cpp|static __forceinline bool interpolator_enabled(|}
+// @source source/animations/animation_interpolation.cpp|static __forceinline float ease_in_ease_out(float ratio)|}
+// @source source/animations/animation_interpolation.cpp|static __forceinline float ease_in_ease_out_heavy(float ratio)|}
+// @source source/animations/animation_interpolation.cpp|bool c_interpolator_control::update()|}
+// @source source/animations/animation_interpolation.cpp|float c_interpolator_control::get_ratio() const|}
+// @source source/animations/animation_interpolation.cpp|static __forceinline bool interpolator_interpolating_on(|}
+// @source source/animations/animation_interpolation.cpp|static __forceinline void interpolator_disable(|}
+// @source source/animations/animation_interpolation.cpp|void c_interpolator_control::set_status(bool on, float duration)|}
+
+// @source port/app/features/high_hz_interpolation.cpp|float tick_blend_fraction(long previous_tick, long tick, float leftover)|}
+
+// @source source/units/unit_animation.cpp|float unit_animation_compute_interpolation_time(|}
+
+// @source source/objects/object_types.cpp|static const float k_object_types_ratio_epsilon =|;
+// @source source/objects/object_types.cpp|extern "C" void object_type_preprocess_node_orientations(const c_interpolator_control *control,|}
+
+// @source source/motor/motor_animation.cpp|struct s_motor_enter_seat_node_orientations|}
+;
+
+struct s_tag_reference { long index; };
+struct s_tag_block {
+    long count;
+    void *address;
+};
+#define TAG_BLOCK_GET_ELEMENT(block, index, type) (&((type *)((block)->address))[(index)])
+
+struct render_model_node {
+    short parent_node_index;
+    real_point3d default_translation;
+    real_quaternion default_rotation;
+    real_matrix4x3 default_inverse_matrix;
+};
+
+struct render_model_definition {
+    s_tag_block nodes;
+};
+
+struct s_model_definition {
+    long render_model_index;
+    c_static_flags<255> node_mask;
+};
+
+struct s_object_definition {
+    long object_type;
+    s_tag_reference model;
+};
+
+struct s_object_block_reference {
+    short size;
+    short offset;
+};
+
+struct s_animation_goal_settings {
+    long mode;
+    long weapon_class;
+    long weapon_type;
+    long state;
+};
+
+struct s_animation_state_change_flags {
+    unsigned short storage;
+    void clear() { storage = 0; }
+    unsigned short get_unsafe() const { return storage; }
+    void set_unsafe(unsigned short v) { storage = v; }
+};
+
+struct s_animation_state_change_settings {
+    s_animation_goal_settings goals;
+    s_animation_state_change_flags flags;
+    float interpolation_time;
+};
+
+struct s_state_animation_view {
+    bool world_relative;
+    bool animation_is_world_relative() const { return world_relative; }
+};
+
+struct s_objects_element_array;
+struct c_animation_manager {
+    long m_graph_tag_index;
+    long m_object_index;
+    s_animation_goal_settings m_previous_goal;
+    s_animation_goal_settings m_current_goal;
+    c_interpolator_control m_interpolator;
+    bool m_state_finished;
+    bool m_world_relative;
+
+    bool valid() const { return m_graph_tag_index != -1; }
+    bool state_channel_finished() const { return m_state_finished; }
+    void get_current_settings(s_animation_state_change_settings *settings) const {
+        settings->goals = m_current_goal;
+        settings->flags.clear();
+        settings->interpolation_time = 0.0f;
+    }
+    bool recommend_state_change(long mode, long weapon_class, long weapon_type, long state, long flags,
+                                unsigned long, s_animation_state_change_settings *settings) const {
+        settings->goals.mode = (mode == 226) ? m_current_goal.mode : mode;
+        settings->goals.weapon_class = (weapon_class == 226) ? m_current_goal.weapon_class : weapon_class;
+        settings->goals.weapon_type = (weapon_type == 226) ? m_current_goal.weapon_type : weapon_type;
+        settings->goals.state = (state == 226) ? m_current_goal.state : state;
+        settings->flags.set_unsafe((unsigned short)flags);
+        settings->interpolation_time = k_standard_interpolation_time;
+        return true;
+    }
+    bool start_interpolation(float duration, long node_count, real_orientation *orientations,
+                             real_orientation *source);
+    void get_node_orientations(const render_model_definition *render_model, float blend_ratio,
+                               const c_static_flags<255> *node_mask, long node_count,
+                               real_orientation *node_orientations, long, long object_index);
+};
+
+// @source source/animations/animation_manager.cpp|bool c_animation_manager::start_interpolation(float duration, long node_count,|}
+// @source source/animations/animation_manager.cpp|bool animation_manager_update_interpolator(c_animation_manager *manager)|}
+
+enum {
+    _unit_flag_reset_seat_acceleration = 26,
+    _unit_flag_no_dual_wield_update = 27,
+    _unit_seat_driver_bit = 2,
+    _unit_seat_hide_inventory_bit = 30,
+};
+
+struct unit_flags_t {
+    unsigned long bits;
+    void set(long bit, bool value) {
+        if (value) bits |= (1ul << bit);
+        else bits &= ~(1ul << bit);
+    }
+    bool test(long bit) const { return ((bits >> bit) & 1ul) != 0; }
+};
+
+struct unit_seat {
+    long label;
+    long marker_name;
+    unsigned long flags;
+    bool test_flag(long bit) const { return ((flags >> bit) & 1ul) != 0; }
+};
+
+struct unit_seat_block {
+    unit_seat *address;
+    unit_seat &operator[](long i) { return address[i]; }
+};
+
+struct unit_definition {
+    unit_seat_block seats;
+};
+
+struct c_character_physics_component {
+    enum e_mode { _mode_none = 0, _mode_sentinel = 4 };
+    e_mode m_mode;
+    e_mode get_mode() const { return m_mode; }
+    bool is_sentinel_mode() const { return m_mode == _mode_sentinel; }
+};
+
+struct action_request {
+    long action;
+    struct { bool immediate; bool exit; } exit_vehicle;
+};
+
+struct object_marker {
+    short node_index;
+    real_matrix4x3 node_to_marker;
+    real_matrix4x3 matrix;
+};
+
+// Shared object_datum layout used by objects.cpp and motor_animation_fix_pill.
+// Embedded trailing blocks allow ((char *)object + object->*.offset) to work
+// identically to Halo 3's contiguous object datum allocation.
+struct object_datum {
+    union {
+        long definition_index;
+        long definition;
+    };
+    long parent_object_index;
+    short parent_node_index;
+    long object_type;
+    long havok_component_index;
+    long gamestate_index;
+    unsigned long flags;
+    unsigned short flags_d6;
+    float scale;
+    real_point3d position;
+    real_vector3d forward;
+    real_vector3d up;
+    s_object_block_reference animation;
+    s_object_block_reference node_orientations;
+    s_object_block_reference original_node_orientations;
+    s_object_block_reference node_matrices;
+};
+
+struct unit_sub_datum {
+    unit_flags_t m_unit_flags;
+    real_vector3d seat_acceleration;
+    real_vector3d facing_vector;
+    short parent_seat_index;
+    short current_weapon_index;
+    long hidden_weapon_index;
+    long weapon_object_indices[4];
+    long actor_index;
+    long player_index;
+    unsigned char seat_exit_queued;
+    long kind;
+};
+
+struct biped_sub_datum {
+    c_character_physics_component physics;
+};
+
+// Both biped_datum and unit_datum begin with object_datum at offset 0 so
+// ((char *)unit + unit->object.*.offset) and ((char *)object + object->*.offset)
+// address the exact same embedded blocks.
+struct SeatRootObject {
+    object_datum object;
+    unit_sub_datum unit;
+    biped_sub_datum biped;
+    c_animation_manager animation_storage;
+    real_orientation node_orientations_storage[MAX_NODES];
+    real_orientation original_node_orientations_storage[MAX_NODES];
+    real_matrix4x3 node_matrices_storage[MAX_NODES];
+};
+using biped_datum = SeatRootObject;
+using unit_datum = SeatRootObject;
+
+static_assert(offsetof(SeatRootObject, object) == 0, "seat_root_object_at_zero");
+static_assert(sizeof(SeatRootObject) < 32767, "seat_root_offsets_fit_in_short");
+
+struct s_object_header {
+    void *datum;
+    long object_type;
+};
+
+struct SeatRootState {
+    SeatRootObject unit;
+    SeatRootObject vehicle;
+    s_object_header headers[2];
+    s_object_definition unit_obj_def;
+    s_model_definition unit_model_def;
+    render_model_definition unit_render_model;
+    render_model_node nodes[MAX_NODES];
+    unit_definition vehicle_def;
+    unit_seat vehicle_seat;
+    real_matrix4x3 seat_marker_matrix;
+    real_orientation clip_orientations[MAX_NODES];
+    s_state_animation_view state_anim_view;
+    long node_count;
+    long pending_entrance_state;
+    bool allow_state_interp;
+    bool last_interp_restarted;
+    bool initialized;
+    float prev_tick_ratio;
+    float curr_tick_ratio;
+    long prev_ratio_tick;
+    long curr_ratio_tick;
+    float last_display_ratio;
+    real_orientation display_node_orientations[MAX_NODES];
+    real_matrix4x3 display_node_matrices[MAX_NODES];
+};
+
+#ifdef __wasm__
+static SeatRootState *g_active = nullptr;
+#else
+static thread_local SeatRootState *g_active = nullptr;
+#endif
+
+static constexpr bool enable_player_transitions = true;
+
+static __forceinline void seat_root_bind_offsets(SeatRootObject *obj, long node_count) {
+    obj->object.animation.offset = (short)offsetof(SeatRootObject, animation_storage);
+    obj->object.animation.size = (short)sizeof(c_animation_manager);
+    obj->object.node_orientations.offset = (short)offsetof(SeatRootObject, node_orientations_storage);
+    obj->object.node_orientations.size = (short)(node_count * (long)sizeof(real_orientation));
+    obj->object.original_node_orientations.offset = (short)offsetof(SeatRootObject, original_node_orientations_storage);
+    obj->object.original_node_orientations.size = (short)(node_count * (long)sizeof(real_orientation));
+    obj->object.node_matrices.offset = (short)offsetof(SeatRootObject, node_matrices_storage);
+    obj->object.node_matrices.size = (short)(node_count * (long)sizeof(real_matrix4x3));
+}
+
+static __forceinline void seat_root_rebind_pointers(SeatRootState *st) {
+    st->headers[0] = {&st->unit, 0};
+    st->headers[1] = {&st->vehicle, 1};
+    st->unit_render_model.nodes.count = st->node_count;
+    st->unit_render_model.nodes.address = st->nodes;
+    st->vehicle_def.seats.address = &st->vehicle_seat;
+    seat_root_bind_offsets(&st->unit, st->node_count);
+    seat_root_bind_offsets(&st->vehicle, 1);
+}
+
+// Engine boundary helpers mapped onto g_active.
+static __forceinline s_object_header *object_header_get(long object_index) {
+    return &g_active->headers[object_index];
+}
+static __forceinline void *object_get_and_verify_type(long object_index, long) {
+    return g_active->headers[object_index].datum;
+}
+static __forceinline void *tag_get(unsigned long group, long index) {
+    if (group == 'unit') return (index == 1) ? (void *)&g_active->vehicle_def : (void *)&g_active->unit_obj_def;
+    if (group == 'obje') return (void *)&g_active->unit_obj_def;
+    if (group == 'hlmt') return (void *)&g_active->unit_model_def;
+    if (group == 'mode') return (void *)&g_active->unit_render_model;
+    return nullptr;
+}
+static __forceinline void object_wake(long) {}
+static __forceinline void objects_flags_set(unsigned long *flags, long bit, bool value) {
+    if (value) *flags |= (1ul << bit);
+    else *flags &= ~(1ul << bit);
+}
+static __forceinline bool objects_physics_flags_test(const object_datum *, long) { return false; }
+static __forceinline bool objects_biped_flags_test(long, long) { return false; }
+struct c_havok_component {
+    void body_slam_object_node_matrices(c_static_flags<255> *, float) {}
+};
+static __forceinline c_havok_component *objects_havok_component_get(long) { return nullptr; }
+static __forceinline float biped_get_physics_model_node_matrix_z_offset(long) { return 0.0f; }
+static __forceinline real_orientation *object_get_node_orientations(s_objects_element_array *, long) {
+    return g_active->unit.node_orientations_storage;
+}
+static __forceinline const real_matrix4x3 *objects_get_node_matrix(long object_index, short node_index) {
+    SeatRootObject *obj = (SeatRootObject *)g_active->headers[object_index].datum;
+    return &obj->node_matrices_storage[node_index >= 0 ? node_index : 0];
+}
+static __forceinline bool objects_node_orientations_frozen(long) { return false; }
+static __forceinline long motor_system_is_relaxed(long) { return 0; }
+static __forceinline void object_initialize_node_orientations(s_objects_element_array *, long count, char (*out)[32]) {
+    real_orientation *dst = (real_orientation *)out;
+    for (long i = 0; i < count; ++i) dst[i] = k_identity_orientation;
+}
+static __forceinline bool objects_has_animation_manager(long object_index) { return object_index == 0; }
+static __forceinline bool animation_node_flags_are_empty(const c_static_flags<255> *flags) { return flags->is_clear(); }
+static __forceinline void objects_build_render_only_node_flags(c_static_flags<255> *out, const c_static_flags<255> *, long) {
+    out->clear();
+}
+static __forceinline const s_state_animation_view *objects_animation_manager_get_state_animation(const c_animation_manager *m) {
+    g_active->state_anim_view.world_relative = m->m_world_relative;
+    return &g_active->state_anim_view;
+}
+static __forceinline bool simulation_get_object_interpolated_position(long, real_point3d *) { return false; }
+static __forceinline bool simulation_get_object_interpolated_orientation(long, real_vector3d *, real_vector3d *) { return false; }
+static __forceinline void object_type_preprocess_root_node_matrix(long, real_matrix4x3 *) {}
+static __forceinline void objects_postprocess_biped_node_matrices(long, long, real_matrix4x3 *) {}
+static __forceinline long bit_vector_find_highest_bit(const unsigned long *bits, long count) {
+    for (long i = count - 1; i >= 0; --i) {
+        if ((bits[i >> 5] >> (i & 31)) & 1ul) return i;
+    }
+    return -1;
+}
+static __forceinline void object_apply_function_overlay_node_orientations(long, const render_model_definition *,
+                                                                          c_animation_manager *,
+                                                                          const c_static_flags<255> *, long,
+                                                                          real_orientation *) {}
+static __forceinline void object_type_preprocess_node_orientations(long, const c_static_flags<255> *, long,
+                                                                   real_orientation *) {}
+
+void c_animation_manager::get_node_orientations(const render_model_definition *, float,
+                                                const c_static_flags<255> *, long node_count,
+                                                real_orientation *node_orientations, long, long) {
+    long n = MIN(node_count, g_active->node_count);
+    for (long i = 0; i < n; ++i) node_orientations[i] = g_active->clip_orientations[i];
+}
+
+// Verbatim objects.cpp interpolation, origin, detach, and node-matrix routines.
+// @source source/objects/objects.cpp|static __forceinline bool object_can_interpolate(long object_index)|}
+// @source source/objects/objects.cpp|bool object_start_interpolation(long object_index, float interpolation_time)|}
+// @source source/objects/objects.cpp|static __forceinline void objects_matrix4x3_translation(real_matrix4x3 *matrix, const real_point3d *translation)|}
+// @source source/objects/objects.cpp|static __forceinline void objects_matrix4x3_scale(real_matrix4x3 *matrix, float scale)|}
+// @source source/objects/objects.cpp|void object_compute_origin_matrix(long object_index, const real_point3d *position,|}
+// @source source/objects/objects.cpp|void internal_object_compute_animated_node_orientations(long object_index, float blend_ratio,|}
+// @source source/objects/objects.cpp|void object_compute_node_matrices_non_recursive(long object_index)|}
+
+static __forceinline void object_compute_node_matrices(long object_index) {
+    object_compute_node_matrices_non_recursive(object_index);
+}
+
+static __forceinline void object_set_position_direct(long object_index, const real_point3d *position,
+                                                     const real_vector3d *forward, const real_vector3d *up,
+                                                     const void *, bool) {
+    object_datum *obj = (object_datum *)object_get_and_verify_type(object_index, -1);
+    if (position) obj->position = *position;
+    if (forward) obj->forward = *forward;
+    if (up) obj->up = *up;
+}
+
+// @source source/objects/objects.cpp|void object_detach_from_node(long object_index, const real_matrix4x3 *node_matrix)|}
+
+// Motor state-change execution: mirrors c_animation_manager::execute_state_change
+// interpolation trigger (source/animations/animation_manager.cpp:604-606).
+static bool motor_animation_execute_state_change_settings(long object_index,
+                                                          const s_animation_state_change_settings *settings, bool) {
+    unit_datum *object = (unit_datum *)object_header_get(object_index)->datum;
+    c_animation_manager *manager = (c_animation_manager *)((char *)object + object->object.animation.offset);
+    manager->m_previous_goal = manager->m_current_goal;
+    manager->m_current_goal = settings->goals;
+    if (manager->m_object_index != -1 && settings->interpolation_time > 0.0001f &&
+        !(bool)((settings->flags.get_unsafe() >> 11) & 1) && g_active->allow_state_interp) {
+        g_active->last_interp_restarted = object_start_interpolation(manager->m_object_index, settings->interpolation_time);
+    }
+    return true;
+}
+
+// @source source/motor/motor_animation.cpp|bool motor_animation_recommend_state_change_settings(|}
+// @source source/motor/motor_animation.cpp|bool motor_animation_set_mode_weapons_and_state(|}
+
+// motor_animation_fix_pill helpers (portable across 32-bit WASM & 64-bit native).
+static __forceinline object_datum *motor_animation_fix_pill_unit_get(long object_index) {
+    return (object_datum *)object_header_get(object_index)->datum;
+}
+static __forceinline render_model_definition *motor_animation_fix_pill_render_model_get(long model_index) {
+    s_model_definition *model = (s_model_definition *)tag_get('hlmt', model_index);
+    render_model_definition *result = 0;
+    if (model->render_model_index != NONE)
+        result = (render_model_definition *)tag_get('mode', model->render_model_index);
+    return result;
+}
+static __forceinline void *motor_animation_fix_pill_block_element_get(const long *block, long index, long size) {
+    const s_tag_block *tb = (const s_tag_block *)block;
+    return (char *)tb->address + index * size;
+}
+static __forceinline real_matrix4x3 *motor_animation_fix_pill_node_matrix_get(long object_index, short node) {
+    object_datum *object = motor_animation_fix_pill_unit_get(object_index);
+    return (real_matrix4x3 *)((char *)object + object->node_matrices.offset) + node;
+}
+static __forceinline real_orientation *
+motor_animation_fix_pill_orientation_get(const object_datum *object, const s_object_block_reference *reference,
+                                         long size, long *count) {
+    *count = reference->size / size;
+    return (real_orientation *)((char *)object + reference->offset);
+}
+
+// @source source/motor/motor_animation.cpp|bool motor_animation_fix_pill(long object_index, long mode, long state)|}
+
+// motor_task_enter_seat_internal boundary helpers.
+static __forceinline biped_datum *motor_enter_seat_object_get(long object_index) {
+    return (biped_datum *)object_header_get(object_index)->datum;
+}
+static __forceinline long motor_enter_seat_object_get_type(long object_index) {
+    return object_header_get(object_index)->object_type;
+}
+static __forceinline c_character_physics_component::e_mode motor_enter_seat_mover_get_physics_mode(long object_index) {
+    biped_datum *object = motor_enter_seat_object_get(object_index);
+    if (object->object.object_type == 0) return object->biped.physics.get_mode();
+    return c_character_physics_component::_mode_none;
+}
+static __forceinline void motor_animation_posture_exit_end(long, long, long, long, long) {}
+static __forceinline long motor_animation_default_ground_mode(long) { return 138; }
+static __forceinline void biped_enter_default_physics(long) {}
+static __forceinline void motor_task_interrupt(long, long, long) {}
+static __forceinline bool unit_can_enter_seat(long, long, short, void *, void *, void *) { return true; }
+static __forceinline long unit_get_best_seat_entrance_animation(long, long, short, void *, void *) {
+    return g_active->pending_entrance_state;
+}
+static __forceinline void action_submit_event(long, long) {}
+static __forceinline void internal_object_get_markers_by_string_id(long, long, object_marker *out, long, bool) {
+    out->node_index = 0;
+    matrix4x3_identity(&out->node_to_marker);
+    out->matrix = g_active->seat_marker_matrix;
+}
+static __forceinline void object_attach_to_marker_with_type(long vehicle_index, long, long unit_index, long) {
+    SeatRootObject *child = (SeatRootObject *)g_active->headers[unit_index].datum;
+    SeatRootObject *parent = (SeatRootObject *)g_active->headers[vehicle_index].datum;
+    parent->node_matrices_storage[0] = g_active->seat_marker_matrix;
+    child->object.parent_object_index = vehicle_index;
+    child->object.parent_node_index = 0;
+    child->object.position = {{0.0f, 0.0f, 0.0f}};
+    child->object.forward = {{1.0f, 0.0f, 0.0f}};
+    child->object.up = {{0.0f, 0.0f, 1.0f}};
+    child->object.scale = 1.0f;
+}
+static __forceinline void simulation_action_object_update(long, unsigned long) {}
+static __forceinline void unit_update_driver_and_gunner(long) {}
+static __forceinline long motor_enter_seat_unit_inventory_get_weapon(long, short) { return NONE; }
+static __forceinline bool motor_enter_seat_weapon_must_be_readied(long) { return false; }
+static __forceinline bool unit_can_use_weapon_in_seat(long, long, long) { return true; }
+static __forceinline bool motor_enter_seat_weapon_is_support_weapon(long) { return false; }
+static __forceinline void motor_animation_clear_action_request(action_request *r) { memset(r, 0, sizeof(*r)); }
+static __forceinline bool action_submit(long, const action_request *) { return true; }
+static __forceinline void unit_action_weapon_put_away_end(long, bool) {}
+static __forceinline void item_hide_inventory(long) {}
+static __forceinline void unit_action_weapon_set_unarmed_animation(long, bool) {}
+static __forceinline void game_engine_unit_entered_vehicle(long, long) {}
+static __forceinline void unit_unzoom(long, bool) {}
+static __forceinline void actor_handle_seat_exit(long, long, short) {}
+static __forceinline void ai_player_handle_seat_enter(long, long, short) {}
+static __forceinline void player_set_facing(long, const real_vector3d *) {}
+static __forceinline long unit_seat_get_occupant(long, short) { return NONE; }
+static __forceinline void unit_correct_dual_wield_state(long, short, bool, bool, bool) {}
+
+// @source source/motor/motor_animation.cpp|static __forceinline void motor_enter_seat_object_reset_interpolation(long object_index)|}
+// @source source/motor/motor_animation.cpp|static __forceinline void motor_enter_seat_unit_reset_seat_acceleration_data(long unit_index)|}
+// @source source/motor/motor_animation.cpp|bool motor_task_enter_seat_internal(long unit_index, long vehicle_index, short seat_index,|}
+
+// Column-major 4x4 <-> Halo 3 real_matrix4x3 conversion helpers.
+static __forceinline void mat16_to_matrix4x3(const float *m, real_matrix4x3 *out) {
+    out->scale = 1.0f;
+    out->rotation.forward.i = m[0];
+    out->rotation.forward.j = m[1];
+    out->rotation.forward.k = m[2];
+    out->rotation.left.i    = m[4];
+    out->rotation.left.j    = m[5];
+    out->rotation.left.k    = m[6];
+    out->rotation.up.i      = m[8];
+    out->rotation.up.j      = m[9];
+    out->rotation.up.k      = m[10];
+    out->position.x         = m[12];
+    out->position.y         = m[13];
+    out->position.z         = m[14];
+}
+
+static __forceinline void matrix4x3_to_mat16(const real_matrix4x3 *in, float *m) {
+    float s = in->scale;
+    m[0]  = in->rotation.forward.i * s;
+    m[1]  = in->rotation.forward.j * s;
+    m[2]  = in->rotation.forward.k * s;
+    m[3]  = 0.0f;
+    m[4]  = in->rotation.left.i * s;
+    m[5]  = in->rotation.left.j * s;
+    m[6]  = in->rotation.left.k * s;
+    m[7]  = 0.0f;
+    m[8]  = in->rotation.up.i * s;
+    m[9]  = in->rotation.up.j * s;
+    m[10] = in->rotation.up.k * s;
+    m[11] = 0.0f;
+    m[12] = in->position.x;
+    m[13] = in->position.y;
+    m[14] = in->position.z;
+    m[15] = 1.0f;
+}
+
+static __forceinline void load_orientations(long count, const float *pos3, const float *quat4, real_orientation *dst) {
+    for (long i = 0; i < count; ++i) {
+        dst[i].rotation.v.i = quat4[i * 4 + 0];
+        dst[i].rotation.v.j = quat4[i * 4 + 1];
+        dst[i].rotation.v.k = quat4[i * 4 + 2];
+        dst[i].rotation.w   = quat4[i * 4 + 3];
+        dst[i].translation.x = pos3[i * 3 + 0];
+        dst[i].translation.y = pos3[i * 3 + 1];
+        dst[i].translation.z = pos3[i * 3 + 2];
+        dst[i].scale = 1.0f;
+    }
+}
+
+static __forceinline float interpolator_effective_ratio(const c_interpolator_control &ic) {
+    return (ic.enabled() && !ic.finished()) ? ic.get_ratio() : 1.0f;
+}
+
+static __forceinline bool display_is_blending(const SeatRootState *st) {
+    const c_interpolator_control &ic = st->unit.animation_storage.m_interpolator;
+    return ic.enabled() ||
+           st->prev_tick_ratio < 1.0f - k_object_types_ratio_epsilon ||
+           st->curr_tick_ratio < 1.0f - k_object_types_ratio_epsilon;
+}
+
+static __forceinline void sync_display_from_sim(SeatRootState *st) {
+    st->last_display_ratio = st->curr_tick_ratio;
+    long n = st->node_count;
+    for (long i = 0; i < n; ++i) {
+        st->display_node_orientations[i] = st->unit.node_orientations_storage[i];
+        st->display_node_matrices[i] = st->unit.node_matrices_storage[i];
+    }
+}
+
+static void compute_display_pose(SeatRootState *st, float display_alpha) {
+    float t = (st->curr_ratio_tick > st->prev_ratio_tick)
+                  ? tick_blend_fraction(st->prev_ratio_tick, st->curr_ratio_tick, display_alpha)
+                  : 1.0f;
+    float display_ratio = PIN(real_math_lerp(st->prev_tick_ratio, st->curr_tick_ratio, t), 0.0f, 1.0f);
+    st->last_display_ratio = display_ratio;
+
+    long n = st->node_count;
+    float sim_ratio = interpolator_effective_ratio(st->unit.animation_storage.m_interpolator);
+    if (fabsf(display_ratio - sim_ratio) < k_object_types_ratio_epsilon) {
+        for (long i = 0; i < n; ++i) {
+            st->display_node_orientations[i] = st->unit.node_orientations_storage[i];
+            st->display_node_matrices[i] = st->unit.node_matrices_storage[i];
+        }
+        return;
+    }
+
+    for (long i = 0; i < n; ++i) {
+        if (fabsf(display_ratio - 1.0f) >= k_object_types_ratio_epsilon) {
+            orientation_interpolate(&st->unit.original_node_orientations_storage[i],
+                                    &st->clip_orientations[i], display_ratio,
+                                    &st->display_node_orientations[i]);
+        } else {
+            st->display_node_orientations[i] = st->clip_orientations[i];
+        }
+    }
+
+    const real_matrix4x3 *parent_matrix = nullptr;
+    if (st->unit.object.parent_object_index != NONE) {
+        parent_matrix = objects_get_node_matrix(st->unit.object.parent_object_index,
+                                                st->unit.object.parent_node_index);
+    }
+    real_matrix4x3 origin_mat;
+    object_compute_origin_matrix(0, &st->unit.object.position, &st->unit.object.forward, &st->unit.object.up,
+                                 1.0f, false, parent_matrix, false, &origin_mat);
+    for (long i = 0; i < n; ++i) {
+        short p = st->nodes[i].parent_node_index;
+        const real_matrix4x3 *base = (p >= 0 && p < i) ? &st->display_node_matrices[p] : &origin_mat;
+        matrix4x3_multiply_by_orientation(base, &st->display_node_orientations[i], &st->display_node_matrices[i]);
+    }
+}
+
+static __forceinline void export_orientations_and_matrices(long n,
+                                                           const real_orientation *orientations,
+                                                           const real_matrix4x3 *matrices,
+                                                           float *out_local_pos3,
+                                                           float *out_local_quat4,
+                                                           float *out_local_scale,
+                                                           float *out_world_mat16) {
+    for (long i = 0; i < n; ++i) {
+        const real_orientation &ori = orientations[i];
+        if (out_local_pos3) {
+            out_local_pos3[i * 3 + 0] = ori.translation.x;
+            out_local_pos3[i * 3 + 1] = ori.translation.y;
+            out_local_pos3[i * 3 + 2] = ori.translation.z;
+        }
+        if (out_local_quat4) {
+            out_local_quat4[i * 4 + 0] = ori.rotation.v.i;
+            out_local_quat4[i * 4 + 1] = ori.rotation.v.j;
+            out_local_quat4[i * 4 + 2] = ori.rotation.v.k;
+            out_local_quat4[i * 4 + 3] = ori.rotation.w;
+        }
+        if (out_local_scale) {
+            out_local_scale[i] = ori.scale;
+        }
+        if (out_world_mat16) {
+            matrix4x3_to_mat16(&matrices[i], &out_world_mat16[i * 16]);
+        }
+    }
+}
+
+static __forceinline void export_outputs(const SeatRootState *st, float *out_local_pos3, float *out_local_quat4,
+                                         float *out_local_scale, float *out_world_mat16) {
+    export_orientations_and_matrices(st->node_count, st->unit.node_orientations_storage,
+                                     st->unit.node_matrices_storage, out_local_pos3, out_local_quat4,
+                                     out_local_scale, out_world_mat16);
+}
+
+static __forceinline void export_display_outputs(const SeatRootState *st, float *out_local_pos3,
+                                                 float *out_local_quat4, float *out_local_scale,
+                                                 float *out_world_mat16) {
+    export_orientations_and_matrices(st->node_count, st->display_node_orientations,
+                                     st->display_node_matrices, out_local_pos3, out_local_quat4,
+                                     out_local_scale, out_world_mat16);
+}
+
+static __forceinline void export_status(const SeatRootState *st, float *out_status16, float *out_orig_root_quat4) {
+    const c_interpolator_control &ic = st->unit.animation_storage.m_interpolator;
+    const real_orientation &orig0 = st->unit.original_node_orientations_storage[0];
+    if (out_status16) {
+        out_status16[0]  = ic.enabled() ? 1.0f : 0.0f;
+        out_status16[1]  = ic.finished() ? 1.0f : 0.0f;
+        out_status16[2]  = ic.m_time;
+        out_status16[3]  = ic.m_duration;
+        out_status16[4]  = ic.get_ratio();
+        out_status16[5]  = (st->unit.object.parent_object_index != NONE) ? 1.0f : 0.0f;
+        out_status16[6]  = st->unit.object.position.x;
+        out_status16[7]  = st->unit.object.position.y;
+        out_status16[8]  = st->unit.object.position.z;
+        out_status16[9]  = st->unit.object.forward.i;
+        out_status16[10] = st->unit.object.forward.j;
+        out_status16[11] = st->unit.object.forward.k;
+        out_status16[12] = orig0.translation.x;
+        out_status16[13] = orig0.translation.y;
+        out_status16[14] = orig0.translation.z;
+        out_status16[15] = orig0.scale;
+    }
+    if (out_orig_root_quat4) {
+        out_orig_root_quat4[0] = orig0.rotation.v.i;
+        out_orig_root_quat4[1] = orig0.rotation.v.j;
+        out_orig_root_quat4[2] = orig0.rotation.v.k;
+        out_orig_root_quat4[3] = orig0.rotation.w;
+    }
+}
+
+// Static scratch buffer and per-unit slot pool for zero-allocation WASM/JS calls.
+struct alignas(16) ScratchBuffer {
+    short parent_indices[MAX_NODES];            // offset 0
+    float bind_root_pos[3];                     // offset 64
+    float _pad0;                                // offset 76
+    float bind_root_quat[4];                    // offset 80
+    float bind_root_inv_mat16[16];              // offset 96
+    float seat_mat16[16];                       // offset 160
+    float pre_entry_root_mat16[16];             // offset 224
+    float pre_entry_pos3[MAX_NODES * 3];        // offset 288
+    float pre_entry_quat4[MAX_NODES * 4];       // offset 672
+    float clip_pos3[MAX_NODES * 3];             // offset 1184
+    float clip_quat4[MAX_NODES * 4];            // offset 1568
+    float out_local_pos3[MAX_NODES * 3];        // offset 2080
+    float out_local_quat4[MAX_NODES * 4];       // offset 2464
+    float out_local_scale[MAX_NODES];           // offset 2976
+    float out_world_mat16[MAX_NODES * 16];      // offset 3104
+    float out_status[16];                       // offset 5152
+    float out_orig_root_quat[4];                // offset 5216
+    float out_display_ratio;                    // offset 5232
+    float out_prev_tick_ratio;                  // offset 5236
+    float out_curr_tick_ratio;                  // offset 5240
+    float out_display_blending;                 // offset 5244
+};
+
+static_assert(offsetof(ScratchBuffer, parent_indices) == 0, "sr_off_parents");
+static_assert(offsetof(ScratchBuffer, bind_root_pos) == 64, "sr_off_bind_pos");
+static_assert(offsetof(ScratchBuffer, bind_root_quat) == 80, "sr_off_bind_quat");
+static_assert(offsetof(ScratchBuffer, bind_root_inv_mat16) == 96, "sr_off_bind_inv");
+static_assert(offsetof(ScratchBuffer, seat_mat16) == 160, "sr_off_seat_mat");
+static_assert(offsetof(ScratchBuffer, pre_entry_root_mat16) == 224, "sr_off_pre_root");
+static_assert(offsetof(ScratchBuffer, pre_entry_pos3) == 288, "sr_off_pre_pos");
+static_assert(offsetof(ScratchBuffer, pre_entry_quat4) == 672, "sr_off_pre_quat");
+static_assert(offsetof(ScratchBuffer, clip_pos3) == 1184, "sr_off_clip_pos");
+static_assert(offsetof(ScratchBuffer, clip_quat4) == 1568, "sr_off_clip_quat");
+static_assert(offsetof(ScratchBuffer, out_local_pos3) == 2080, "sr_off_out_pos");
+static_assert(offsetof(ScratchBuffer, out_local_quat4) == 2464, "sr_off_out_quat");
+static_assert(offsetof(ScratchBuffer, out_local_scale) == 2976, "sr_off_out_scale");
+static_assert(offsetof(ScratchBuffer, out_world_mat16) == 3104, "sr_off_out_world");
+static_assert(offsetof(ScratchBuffer, out_status) == 5152, "sr_off_out_status");
+static_assert(offsetof(ScratchBuffer, out_orig_root_quat) == 5216, "sr_off_out_orig_quat");
+static_assert(offsetof(ScratchBuffer, out_display_ratio) == 5232, "sr_off_out_display_ratio");
+static_assert(offsetof(ScratchBuffer, out_prev_tick_ratio) == 5236, "sr_off_out_prev_tick_ratio");
+static_assert(offsetof(ScratchBuffer, out_curr_tick_ratio) == 5240, "sr_off_out_curr_tick_ratio");
+static_assert(offsetof(ScratchBuffer, out_display_blending) == 5244, "sr_off_out_display_blending");
+
+#if defined(__wasm__)
+#define SEAT_ROOT_TLS
+#else
+#define SEAT_ROOT_TLS thread_local
+#endif
+static SEAT_ROOT_TLS ScratchBuffer g_scratch;
+// Raw aligned storage avoids emitting a static C++ constructor (.init_array)
+// from c_interpolator_control's user-defined constructor under wasm32 --no-entry.
+alignas(SeatRootState) static SEAT_ROOT_TLS unsigned char g_slots_storage[MAX_SLOTS][sizeof(SeatRootState)];
+#undef SEAT_ROOT_TLS
+static __forceinline SeatRootState *slot_ptr(int slot) {
+    return (SeatRootState *)g_slots_storage[slot];
+}
+
+extern "C" unsigned long h3_seat_root_state_size() {
+    return (unsigned long)sizeof(SeatRootState);
+}
+
+extern "C" float h3_seat_root_standard_interpolation_time() {
+    return k_standard_interpolation_time;
+}
+
+extern "C" float h3_seat_root_compute_interpolation_time(bool unit_is_player, bool force_standard,
+                                                         int current_state, int desired_state,
+                                                         float minimum_interpolation_time) {
+    return unit_animation_compute_interpolation_time(unit_is_player, force_standard, current_state,
+                                                     desired_state, minimum_interpolation_time);
+}
+
+extern "C" void h3_seat_root_init(SeatRootState *st, int node_count, const short *parent_indices,
+                                  const float *bind_root_pos3, const float *bind_root_quat4,
+                                  const float *bind_root_inv_mat16) {
+    if (!st || node_count <= 0 || node_count > MAX_NODES) return;
+    memset(st, 0, sizeof(SeatRootState));
+    st->node_count = node_count;
+    st->allow_state_interp = true;
+    st->last_interp_restarted = false;
+    st->initialized = true;
+    st->prev_tick_ratio = 1.0f;
+    st->curr_tick_ratio = 1.0f;
+    st->prev_ratio_tick = 0;
+    st->curr_ratio_tick = 0;
+    st->last_display_ratio = 1.0f;
+
+    st->unit_obj_def.object_type = 0;
+    st->unit_obj_def.model.index = 0;
+    st->unit_model_def.render_model_index = 0;
+    st->unit_model_def.node_mask.clear();
+
+    for (int i = 0; i < node_count; ++i) {
+        st->nodes[i].parent_node_index = parent_indices ? parent_indices[i] : (short)(i == 0 ? -1 : i - 1);
+        st->nodes[i].default_translation = {{0.0f, 0.0f, 0.0f}};
+        st->nodes[i].default_rotation = {{{0.0f, 0.0f, 0.0f}}, 1.0f};
+        matrix4x3_identity(&st->nodes[i].default_inverse_matrix);
+        st->unit.node_orientations_storage[i] = k_identity_orientation;
+        st->unit.original_node_orientations_storage[i] = k_identity_orientation;
+        matrix4x3_identity(&st->unit.node_matrices_storage[i]);
+        st->clip_orientations[i] = k_identity_orientation;
+    }
+
+    if (bind_root_pos3) {
+        st->nodes[0].default_translation.x = bind_root_pos3[0];
+        st->nodes[0].default_translation.y = bind_root_pos3[1];
+        st->nodes[0].default_translation.z = bind_root_pos3[2];
+    }
+    if (bind_root_quat4) {
+        st->nodes[0].default_rotation.v.i = bind_root_quat4[0];
+        st->nodes[0].default_rotation.v.j = bind_root_quat4[1];
+        st->nodes[0].default_rotation.v.k = bind_root_quat4[2];
+        st->nodes[0].default_rotation.w   = bind_root_quat4[3];
+    }
+    if (bind_root_inv_mat16) {
+        mat16_to_matrix4x3(bind_root_inv_mat16, &st->nodes[0].default_inverse_matrix);
+    } else {
+        real_orientation bind_ori{st->nodes[0].default_rotation, st->nodes[0].default_translation, 1.0f};
+        real_matrix4x3 bind_mat;
+        matrix4x3_from_orientation(&bind_mat, &bind_ori);
+        matrix4x3_inverse(&bind_mat, &st->nodes[0].default_inverse_matrix);
+    }
+
+    st->unit.object.definition_index = 0;
+    st->unit.object.parent_object_index = NONE;
+    st->unit.object.parent_node_index = NONE;
+    st->unit.object.object_type = 0;
+    st->unit.object.havok_component_index = NONE;
+    st->unit.object.gamestate_index = NONE;
+    st->unit.object.scale = 1.0f;
+    st->unit.object.forward = {{1.0f, 0.0f, 0.0f}};
+    st->unit.object.up = {{0.0f, 0.0f, 1.0f}};
+    st->unit.unit.parent_seat_index = NONE;
+    st->unit.unit.current_weapon_index = NONE;
+    st->unit.unit.hidden_weapon_index = NONE;
+    for (int i = 0; i < 4; ++i) st->unit.unit.weapon_object_indices[i] = NONE;
+    st->unit.unit.actor_index = NONE;
+    st->unit.unit.player_index = NONE;
+    st->unit.biped.physics.m_mode = c_character_physics_component::_mode_none;
+
+    // Matches c_animation_manager::reset_graph (source/animations/animation_manager.cpp:835-836).
+    c_animation_manager &am = st->unit.animation_storage;
+    am.m_graph_tag_index = 0;
+    am.m_object_index = 0;
+    am.m_previous_goal = {138, 226, 226, 12};
+    am.m_current_goal = {138, 226, 226, 12};
+    am.m_interpolator.disable();
+    am.m_interpolator.set_interpolation_type(_interpolation_type_ease_in_ease_out);
+    am.m_state_finished = false;
+    am.m_world_relative = false;
+
+    st->vehicle.object.definition_index = 1;
+    st->vehicle.object.parent_object_index = NONE;
+    st->vehicle.object.parent_node_index = NONE;
+    st->vehicle.object.object_type = 1;
+    st->vehicle.object.havok_component_index = NONE;
+    st->vehicle.object.gamestate_index = NONE;
+    st->vehicle.object.scale = 1.0f;
+    st->vehicle.object.forward = {{1.0f, 0.0f, 0.0f}};
+    st->vehicle.object.up = {{0.0f, 0.0f, 1.0f}};
+    st->vehicle.unit.m_unit_flags.set(_unit_flag_no_dual_wield_update, true);
+    matrix4x3_identity(&st->vehicle.node_matrices_storage[0]);
+    matrix4x3_identity(&st->seat_marker_matrix);
+
+    seat_root_rebind_pointers(st);
+    sync_display_from_sim(st);
+}
+
+extern "C" bool h3_seat_root_enter_seat(SeatRootState *st,
+                                        const float *seat_mat16,
+                                        const float *pre_entry_root_world_mat16,
+                                        const float *pre_entry_node_pos3,
+                                        const float *pre_entry_node_quat4,
+                                        const float *clip_pos3,
+                                        const float *clip_quat4,
+                                        int seat_label,
+                                        int entrance_state,
+                                        bool skip_entrance_animation,
+                                        float *out_local_pos3,
+                                        float *out_local_quat4,
+                                        float *out_local_scale,
+                                        float *out_world_mat16) {
+    if (!st || !st->initialized || !seat_mat16 || !clip_pos3 || !clip_quat4)
+        return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+
+    // Ensure unit is detached prior to entering the seat (mirrors precondition
+    // unit->object.parent_object_index == NONE in motor_task_enter_seat_internal).
+    st->unit.object.parent_object_index = NONE;
+    st->unit.object.parent_node_index = NONE;
+    st->unit.unit.parent_seat_index = NONE;
+    st->unit.animation_storage.m_current_goal = {138, 226, 226, 12};
+    st->unit.animation_storage.m_interpolator.disable();
+    st->unit.animation_storage.m_interpolator.set_interpolation_type(_interpolation_type_ease_in_ease_out);
+
+    mat16_to_matrix4x3(seat_mat16, &st->seat_marker_matrix);
+    st->vehicle.node_matrices_storage[0] = st->seat_marker_matrix;
+    if (pre_entry_root_world_mat16) {
+        mat16_to_matrix4x3(pre_entry_root_world_mat16, &st->unit.node_matrices_storage[0]);
+    }
+
+    if (pre_entry_node_pos3 && pre_entry_node_quat4) {
+        load_orientations(st->node_count, pre_entry_node_pos3, pre_entry_node_quat4,
+                          st->unit.node_orientations_storage);
+    } else if (pre_entry_root_world_mat16) {
+        load_orientations(st->node_count, clip_pos3, clip_quat4, st->unit.node_orientations_storage);
+    }
+    load_orientations(st->node_count, clip_pos3, clip_quat4, st->clip_orientations);
+
+    st->vehicle_seat.label = seat_label;
+    st->vehicle_seat.marker_name = 1;
+    st->vehicle_seat.flags = 0;
+    st->pending_entrance_state = entrance_state;
+    st->allow_state_interp = true;
+    st->last_interp_restarted = false;
+
+    bool finished = false;
+    bool ok = motor_task_enter_seat_internal(0, 1, 0, skip_entrance_animation, entrance_state, &finished, false);
+    if (ok) {
+        const c_interpolator_control &ic = st->unit.animation_storage.m_interpolator;
+        if (ic.enabled() && !ic.finished()) {
+            st->prev_tick_ratio = 0.0f;
+            st->curr_tick_ratio = ic.get_ratio();
+            st->prev_ratio_tick = 0;
+            st->curr_ratio_tick = 1;
+        } else {
+            st->prev_tick_ratio = 1.0f;
+            st->curr_tick_ratio = 1.0f;
+            st->prev_ratio_tick = 0;
+            st->curr_ratio_tick = 0;
+        }
+        sync_display_from_sim(st);
+        export_outputs(st, out_local_pos3, out_local_quat4, out_local_scale, out_world_mat16);
+    }
+    g_active = prev;
+    return ok;
+}
+
+extern "C" bool h3_seat_root_start_state(SeatRootState *st,
+                                         const float *seat_or_origin_mat16,
+                                         const float *clip_pos3,
+                                         const float *clip_quat4,
+                                         int mode,
+                                         int desired_state,
+                                         float min_interpolation_time,
+                                         bool force_standard,
+                                         float *out_local_pos3,
+                                         float *out_local_quat4,
+                                         float *out_local_scale,
+                                         float *out_world_mat16) {
+    if (!st || !st->initialized || !clip_pos3 || !clip_quat4) return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+
+    if (seat_or_origin_mat16) {
+        if (st->unit.object.parent_object_index != NONE) {
+            mat16_to_matrix4x3(seat_or_origin_mat16, &st->seat_marker_matrix);
+            st->vehicle.node_matrices_storage[0] = st->seat_marker_matrix;
+        } else {
+            real_matrix4x3 m;
+            mat16_to_matrix4x3(seat_or_origin_mat16, &m);
+            st->unit.object.position = m.position;
+            st->unit.object.forward = m.rotation.forward;
+            st->unit.object.up = m.rotation.up;
+        }
+    }
+
+    load_orientations(st->node_count, clip_pos3, clip_quat4, st->clip_orientations);
+    st->allow_state_interp = true;
+    st->last_interp_restarted = false;
+    bool ok = motor_animation_set_mode_weapons_and_state(0, mode, 226, 226, desired_state,
+                                                         min_interpolation_time, 2, 29, force_standard);
+    object_compute_node_matrices(0);
+    const c_interpolator_control &ic = st->unit.animation_storage.m_interpolator;
+    if (st->last_interp_restarted) {
+        st->prev_tick_ratio = 0.0f;
+        st->curr_tick_ratio = interpolator_effective_ratio(ic);
+        st->prev_ratio_tick = 0;
+        st->curr_ratio_tick = 1;
+    } else if (!ic.enabled() && st->prev_tick_ratio >= 1.0f - k_object_types_ratio_epsilon) {
+        st->curr_tick_ratio = 1.0f;
+    }
+    sync_display_from_sim(st);
+    export_outputs(st, out_local_pos3, out_local_quat4, out_local_scale, out_world_mat16);
+    g_active = prev;
+    return ok;
+}
+
+extern "C" bool h3_seat_root_exit_seat(SeatRootState *st,
+                                       const float *final_seat_mat16,
+                                       const float *exit_clip_pos3,
+                                       const float *exit_clip_quat4,
+                                       const float *ground_clip_pos3,
+                                       const float *ground_clip_quat4,
+                                       int desired_ground_mode,
+                                       int desired_ground_state,
+                                       float *out_local_pos3,
+                                       float *out_local_quat4,
+                                       float *out_local_scale,
+                                       float *out_world_mat16) {
+    if (!st || !st->initialized || !ground_clip_pos3 || !ground_clip_quat4) return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+
+    // Refresh final seated world root matrix before detaching (mirrors
+    // motor_animation_exit_seat: object_detach_immediate -> motor_animation_fix_pill).
+    if (final_seat_mat16 && st->unit.object.parent_object_index != NONE) {
+        mat16_to_matrix4x3(final_seat_mat16, &st->seat_marker_matrix);
+        st->vehicle.node_matrices_storage[0] = st->seat_marker_matrix;
+    }
+    if (exit_clip_pos3 && exit_clip_quat4) {
+        load_orientations(st->node_count, exit_clip_pos3, exit_clip_quat4, st->clip_orientations);
+        object_compute_node_matrices(0);
+    } else if (final_seat_mat16 && st->unit.object.parent_object_index != NONE) {
+        object_compute_node_matrices(0);
+    }
+
+    // Detach from vehicle node (object_detach_internal + object_detach_from_node).
+    if (st->unit.object.parent_object_index != NONE) {
+        real_matrix4x3 parent_node = st->vehicle.node_matrices_storage[0];
+        st->unit.object.parent_object_index = NONE;
+        st->unit.object.parent_node_index = NONE;
+        st->unit.unit.parent_seat_index = NONE;
+        object_detach_from_node(0, &parent_node);
+    }
+
+    // Supply ground/airborne clip orientations for object_compute_node_matrices
+    // at the end of motor_animation_fix_pill.
+    load_orientations(st->node_count, ground_clip_pos3, ground_clip_quat4, st->clip_orientations);
+    st->allow_state_interp = true;
+    st->last_interp_restarted = false;
+    bool ok = motor_animation_fix_pill(0, desired_ground_mode, desired_ground_state);
+    const c_interpolator_control &ic = st->unit.animation_storage.m_interpolator;
+    if (st->last_interp_restarted) {
+        st->prev_tick_ratio = 0.0f;
+        st->curr_tick_ratio = interpolator_effective_ratio(ic);
+        st->prev_ratio_tick = 0;
+        st->curr_ratio_tick = 1;
+    } else if (!ic.enabled()) {
+        st->prev_tick_ratio = 1.0f;
+        st->curr_tick_ratio = 1.0f;
+        st->prev_ratio_tick = 0;
+        st->curr_ratio_tick = 0;
+    }
+    sync_display_from_sim(st);
+    export_outputs(st, out_local_pos3, out_local_quat4, out_local_scale, out_world_mat16);
+    g_active = prev;
+    return ok;
+}
+
+extern "C" bool h3_seat_root_tick(SeatRootState *st,
+                                  bool step_interpolator,
+                                  const float *seat_or_origin_mat16,
+                                  const float *clip_pos3,
+                                  const float *clip_quat4,
+                                  float *out_local_pos3,
+                                  float *out_local_quat4,
+                                  float *out_local_scale,
+                                  float *out_world_mat16) {
+    if (!st || !st->initialized || !clip_pos3 || !clip_quat4) return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+
+    bool stepped = false;
+    if (step_interpolator) {
+        st->prev_tick_ratio = st->curr_tick_ratio;
+        st->prev_ratio_tick = st->curr_ratio_tick;
+        stepped = animation_manager_update_interpolator(&st->unit.animation_storage);
+        st->curr_tick_ratio = interpolator_effective_ratio(st->unit.animation_storage.m_interpolator);
+        st->curr_ratio_tick = st->prev_ratio_tick + 1;
+    }
+    if (seat_or_origin_mat16) {
+        if (st->unit.object.parent_object_index != NONE) {
+            mat16_to_matrix4x3(seat_or_origin_mat16, &st->seat_marker_matrix);
+            st->vehicle.node_matrices_storage[0] = st->seat_marker_matrix;
+        } else {
+            real_matrix4x3 m;
+            mat16_to_matrix4x3(seat_or_origin_mat16, &m);
+            st->unit.object.position = m.position;
+            st->unit.object.forward = m.rotation.forward;
+            st->unit.object.up = m.rotation.up;
+        }
+    }
+    load_orientations(st->node_count, clip_pos3, clip_quat4, st->clip_orientations);
+    object_compute_node_matrices(0);
+    sync_display_from_sim(st);
+    export_outputs(st, out_local_pos3, out_local_quat4, out_local_scale, out_world_mat16);
+    g_active = prev;
+    return stepped;
+}
+
+extern "C" bool h3_seat_root_present(SeatRootState *st,
+                                     float display_alpha,
+                                     float *out_local_pos3,
+                                     float *out_local_quat4,
+                                     float *out_local_scale,
+                                     float *out_world_mat16) {
+    if (!st || !st->initialized) return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+    compute_display_pose(st, display_alpha);
+    export_display_outputs(st, out_local_pos3, out_local_quat4, out_local_scale, out_world_mat16);
+    g_active = prev;
+    return true;
+}
+
+extern "C" bool h3_seat_root_seed_pose(SeatRootState *st,
+                                       const float *seat_or_origin_mat16,
+                                       const float *pose_pos3,
+                                       const float *pose_quat4) {
+    if (!st || !st->initialized || !pose_pos3 || !pose_quat4) return false;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+    if (seat_or_origin_mat16) {
+        if (st->unit.object.parent_object_index != NONE) {
+            mat16_to_matrix4x3(seat_or_origin_mat16, &st->seat_marker_matrix);
+            st->vehicle.node_matrices_storage[0] = st->seat_marker_matrix;
+        } else {
+            real_matrix4x3 m;
+            mat16_to_matrix4x3(seat_or_origin_mat16, &m);
+            st->unit.object.position = m.position;
+            st->unit.object.forward = m.rotation.forward;
+            st->unit.object.up = m.rotation.up;
+        }
+    }
+    load_orientations(st->node_count, pose_pos3, pose_quat4, st->clip_orientations);
+    load_orientations(st->node_count, pose_pos3, pose_quat4, st->unit.node_orientations_storage);
+    if (!st->unit.animation_storage.m_interpolator.enabled()) {
+        object_compute_node_matrices(0);
+        sync_display_from_sim(st);
+    }
+    g_active = prev;
+    return true;
+}
+
+extern "C" void h3_seat_root_reset_interpolation(SeatRootState *st) {
+    if (!st || !st->initialized) return;
+    SeatRootState *prev = g_active;
+    g_active = st;
+    seat_root_rebind_pointers(st);
+    motor_enter_seat_object_reset_interpolation(0);
+    st->prev_tick_ratio = 1.0f;
+    st->curr_tick_ratio = 1.0f;
+    st->prev_ratio_tick = 0;
+    st->curr_ratio_tick = 0;
+    st->last_display_ratio = 1.0f;
+    g_active = prev;
+}
+
+extern "C" void h3_seat_root_get_status(const SeatRootState *st, float *out_status16, float *out_orig_root_quat4) {
+    if (!st || !st->initialized) return;
+    export_status(st, out_status16, out_orig_root_quat4);
+}
+
+static __forceinline void export_scratch_status(const SeatRootState *st) {
+    export_status(st, g_scratch.out_status, g_scratch.out_orig_root_quat);
+    g_scratch.out_display_ratio = st->last_display_ratio;
+    g_scratch.out_prev_tick_ratio = st->prev_tick_ratio;
+    g_scratch.out_curr_tick_ratio = st->curr_tick_ratio;
+    g_scratch.out_display_blending = display_is_blending(st) ? 1.0f : 0.0f;
+}
+
+// WASM / JS zero-allocation scratch & slot-pool exports.
+extern "C" void *h3_seat_root_scratch_ptr() {
+    return (void *)&g_scratch;
+}
+
+extern "C" bool h3_seat_root_slot_init_scratch(int slot, int node_count, bool has_bind_inv) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    h3_seat_root_init(st, node_count, g_scratch.parent_indices,
+                      g_scratch.bind_root_pos, g_scratch.bind_root_quat,
+                      has_bind_inv ? g_scratch.bind_root_inv_mat16 : nullptr);
+    export_scratch_status(st);
+    return true;
+}
+
+extern "C" bool h3_seat_root_slot_enter_scratch(int slot, int seat_label, int entrance_state,
+                                                bool skip_entrance_animation, bool has_pre_entry_pose) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool ok = h3_seat_root_enter_seat(
+        st,
+        g_scratch.seat_mat16,
+        g_scratch.pre_entry_root_mat16,
+        has_pre_entry_pose ? g_scratch.pre_entry_pos3 : nullptr,
+        has_pre_entry_pose ? g_scratch.pre_entry_quat4 : nullptr,
+        g_scratch.clip_pos3,
+        g_scratch.clip_quat4,
+        seat_label,
+        entrance_state,
+        skip_entrance_animation,
+        g_scratch.out_local_pos3,
+        g_scratch.out_local_quat4,
+        g_scratch.out_local_scale,
+        g_scratch.out_world_mat16);
+    export_scratch_status(st);
+    return ok;
+}
+
+extern "C" bool h3_seat_root_slot_state_scratch(int slot, int mode, int desired_state,
+                                                float min_interpolation_time, bool force_standard,
+                                                bool update_mat) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool ok = h3_seat_root_start_state(
+        st,
+        update_mat ? g_scratch.seat_mat16 : nullptr,
+        g_scratch.clip_pos3,
+        g_scratch.clip_quat4,
+        mode,
+        desired_state,
+        min_interpolation_time,
+        force_standard,
+        g_scratch.out_local_pos3,
+        g_scratch.out_local_quat4,
+        g_scratch.out_local_scale,
+        g_scratch.out_world_mat16);
+    export_scratch_status(st);
+    return ok;
+}
+
+extern "C" bool h3_seat_root_slot_exit_scratch(int slot, int desired_ground_mode, int desired_ground_state,
+                                               bool has_exit_pose, bool update_seat_mat) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool ok = h3_seat_root_exit_seat(
+        st,
+        update_seat_mat ? g_scratch.seat_mat16 : nullptr,
+        has_exit_pose ? g_scratch.pre_entry_pos3 : nullptr,
+        has_exit_pose ? g_scratch.pre_entry_quat4 : nullptr,
+        g_scratch.clip_pos3,
+        g_scratch.clip_quat4,
+        desired_ground_mode,
+        desired_ground_state,
+        g_scratch.out_local_pos3,
+        g_scratch.out_local_quat4,
+        g_scratch.out_local_scale,
+        g_scratch.out_world_mat16);
+    export_scratch_status(st);
+    return ok;
+}
+
+extern "C" bool h3_seat_root_slot_tick_scratch(int slot, bool step_interpolator, bool update_mat) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool stepped = h3_seat_root_tick(
+        st,
+        step_interpolator,
+        update_mat ? g_scratch.seat_mat16 : nullptr,
+        g_scratch.clip_pos3,
+        g_scratch.clip_quat4,
+        g_scratch.out_local_pos3,
+        g_scratch.out_local_quat4,
+        g_scratch.out_local_scale,
+        g_scratch.out_world_mat16);
+    export_scratch_status(st);
+    return stepped;
+}
+
+extern "C" bool h3_seat_root_slot_present_scratch(int slot, float display_alpha) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool ok = h3_seat_root_present(
+        st,
+        display_alpha,
+        g_scratch.out_local_pos3,
+        g_scratch.out_local_quat4,
+        g_scratch.out_local_scale,
+        g_scratch.out_world_mat16);
+    export_scratch_status(st);
+    return ok;
+}
+
+extern "C" bool h3_seat_root_slot_seed_pose_scratch(int slot, bool update_mat) {
+    if (slot < 0 || slot >= MAX_SLOTS) return false;
+    SeatRootState *st = slot_ptr(slot);
+    bool ok = h3_seat_root_seed_pose(
+        st,
+        update_mat ? g_scratch.seat_mat16 : nullptr,
+        g_scratch.pre_entry_pos3,
+        g_scratch.pre_entry_quat4);
+    export_scratch_status(st);
+    return ok;
+}
+
+extern "C" void h3_seat_root_slot_reset_interp_scratch(int slot) {
+    if (slot < 0 || slot >= MAX_SLOTS) return;
+    SeatRootState *st = slot_ptr(slot);
+    h3_seat_root_reset_interpolation(st);
+    export_scratch_status(st);
+}
+
+extern "C" void h3_seat_root_slot_status_scratch(int slot) {
+    if (slot < 0 || slot >= MAX_SLOTS) return;
+    export_scratch_status(slot_ptr(slot));
+}
+
+#pragma pop_macro("offsetof")
+#pragma pop_macro("XMemCpy")
+#pragma pop_macro("memset")
+#pragma pop_macro("memcpy")
+#pragma pop_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma pop_macro("PIN")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("fabs")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+} // namespace seat_root_bridge

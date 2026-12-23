@@ -1,0 +1,1337 @@
+// Compiled directly from the supplied Halo 3 source and PC input layer:
+//   - port/sdk/input/keyboard_mouse.c (sqrt_approx, mouse_look_scale, raw mouse rad/count,
+//     500 ms port_input_mouse_aiming aim-assist suppression policy)
+//   - source/interface/c_player_profile.cpp (10-level horizontal/vertical sensitivity tables)
+//   - source/input/input_abstraction.cpp (thumbstick squaring, quadrant dead-angle presets 0..3,
+//     look_inverted, flight_stick, keyboard throttle merge, lines 498-510 raw mouse look)
+//   - source/items/weapons.cpp (weapon_get_pitch_throttling, weapon_get_zoom_magnification)
+//   - source/units/units.cpp (unit_get_zoom_magnification)
+//   - source/game/players.cpp (unit_get_camera_info)
+//   - source/game/player_control.cpp (evaluate_piecewise_linear_function,
+//     user_currently_piloting_aircraft, lines 1018-1277 look/seat/zoom/aim-assist pipeline,
+//     player_control_modify_desired_angles_internal view integration, on-foot autolevel timer)
+//   - port/app/features/high_hz_interpolation.cpp (frame_pitch, vehicle_pitch_range_turn math)
+// Isolated in namespace player_look; all persistent state lives in player_look::State.
+
+namespace player_look_mp_scope {
+struct s_game_globals_mp {
+    struct {
+        long game_mode;
+    } options;
+};
+static constexpr s_game_globals_mp k_mp_globals{{2}};
+static constexpr const s_game_globals_mp *game_globals = &k_mp_globals;
+} // namespace player_look_mp_scope
+using player_look_mp_scope::game_globals;
+
+namespace player_look {
+
+#define FLAG_TEST(x, b) (((x) & (1ul << (b))) != 0)
+#define TEST_BIT(x, b) (((x) & (1ul << (b))) != 0)
+#define ASSERT(cond) ((void)0)
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+#define PORT_KBM_CONTEXT_SEAT 2u
+#define PORT_KBM_CONTEXT_SEAT_ARMED 4u
+#define __atomic_load_n(ptr, mo) (*(ptr))
+
+enum {
+    NONE = -1,
+    _aim_assist_multiplayer_bit = 0,
+    _aim_assist_secondary_bit = 1,
+};
+
+struct point2d {
+    short x, y;
+};
+struct real_point2d {
+    float x, y;
+};
+struct real_vector2d {
+    float i, j;
+};
+using vector2 = real_vector2d;
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_euler_angles2d {
+    float yaw, pitch;
+};
+struct real_bounds {
+    float lower, upper;
+};
+struct real_matrix3x3 {
+    real_vector3d forward, left, up;
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        real_matrix3x3 rotation;
+        struct { real_vector3d forward, left, up; };
+    };
+    real_point3d position;
+};
+
+static_assert(sizeof(real_vector3d) == 12);
+static_assert(sizeof(real_point3d) == 12);
+static_assert(sizeof(real_matrix4x3) == 52);
+
+static constexpr real_point3d k_origin3d{{{0.0f, 0.0f, 0.0f}}};
+static constexpr const real_point3d *global_origin3d = &k_origin3d;
+static constexpr float rasterizer_states_mode_7_depth_bias = -0.0001f;
+static constexpr float k_camera_cut_cosine = 0.8660254f; // cos(30 deg), high_hz_interpolation.cpp
+
+static float sine(float x) { return observer_projection::h3_sin(x); }
+static float cosine(float x) { return observer_projection::h3_cos(x); }
+static float sinf(float x) { return observer_projection::h3_sin(x); }
+static float cosf(float x) { return observer_projection::h3_cos(x); }
+static float arctangent(float y, float x) { return h3_atan2(y, x); }
+static float square_root(float x) { return sqrtf(x); }
+static double pow(double x, double y) { return h3_pow(x, y); }
+static float power(float x, float y) { return (float)h3_pow((double)x, (double)y); }
+static float asinf(float x) {
+    float clamped = PIN(x, -1.0f, 1.0f);
+    float rem = 1.0f - clamped * clamped;
+    return h3_atan2(clamped, sqrtf(rem > 0.0f ? rem : 0.0f));
+}
+static float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (len >= k_real_epsilon) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+    }
+    return len;
+}
+static __forceinline bool flag_test(unsigned long bits, long bit) {
+    return (bits & (1ul << bit)) != 0;
+}
+static __forceinline void set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x;
+    p->y = y;
+    p->z = z;
+}
+
+// @source source/math/real_math.h|const float k_pi =|;
+// @source source/math/real_math.h|const float k_degrees_to_radians =|;
+// @source source/game/player_control.cpp|const float k_radians_per_degree =|;
+// @source source/math/real_math.h|static __forceinline float magnitude_squared2d(|}
+// @source source/math/real_math.h|static __forceinline float magnitude2d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(|}
+// @source source/math/real_math.cpp|real_vector3d *vector3d_from_euler_angles2d(|}
+// @source source/math/real_math.cpp|real_euler_angles2d *euler_angles2d_from_vector3d(|}
+// @source source/math/matrix_math.cpp|const float k_literal_f3f800000 =|;
+// @source source/math/matrix_math.cpp|const float k_literal_f00000000 =|;
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_inverse_transform_vector(|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(|}
+// @source source/render/render_objects_static_lighting.cpp|void interpolate_scalar(float *value, float target, float rate)|}
+
+// ---- Tag / Engine Data Mirrors for @source Imports ----
+
+struct s_tag_block {
+    int count;
+    const void *address;
+};
+
+template <typename T>
+struct c_typed_tag_block {
+    int count;
+    T *address;
+    T *begin() const { return address; }
+    T &operator[](long i) const { return address[i]; }
+};
+
+struct s_unit_camera {
+    unsigned short flags;
+    float pitch_auto_level;
+    real_bounds pitch_range;
+    float pitch_lower_margin;
+    float pitch_upper_margin;
+    float pitch_recenter_rate;
+};
+
+struct s_unit_camera_info {
+    long unit_index;
+    short seat_index;
+    const s_unit_camera *camera;
+    real_point3d position;
+    long weapon_index;
+};
+
+struct unit_seat {
+    unsigned long flags;
+    float yaw_rate_bounds[2];
+    float pitch_rate_bounds[2];
+    float interpolation_ticks;
+    float speed_reference_bounds[2];
+    float speed_exponent;
+    s_unit_camera camera;
+    float left_aiming_angle;
+    float right_aiming_angle;
+    __forceinline bool is_driver_seat() const { return (flags & 4ul) != 0; }
+};
+
+struct unit_definition {
+    s_unit_camera camera;
+    c_typed_tag_block<unit_seat> seats;
+};
+
+struct s_weapon_barrel_definition {
+    float pitch_min;
+    float pitch_max;
+    float pitch_exponent;
+};
+
+struct s_weapon_barrel {
+    float firing_error_fraction;
+};
+
+struct weapon_definition {
+    unsigned long flags;
+    real_bounds third_person_pitch_bounds;
+    short zoom_level_count;
+    float zoom_magnification_minimum;
+    float zoom_magnification_maximum;
+    long barrel_count;
+    s_weapon_barrel_definition barrels[1];
+};
+
+struct weapon_datum {
+    long definition_index;
+    s_weapon_barrel barrels[1];
+};
+
+struct s_player_control_constants {
+    float crouch_look_deadzone;
+    float magnetism_scale;
+    float magnetism_limit;
+    float look_default_pitch_rate;
+    float look_default_yaw_rate;
+    float look_acceleration_threshold;
+    float look_yaw_acceleration_time;
+    float look_yaw_acceleration_scale;
+    float look_pitch_acceleration_time;
+    float look_pitch_acceleration_scale;
+    float recenter_scale;
+    short minimum_autolevelling_ticks;
+    s_tag_block look_function;
+};
+
+struct s_player_information_definition {
+    float stun_turning_penalty;
+    short zoom_level_count;
+    float zoom_magnification_min;
+    float zoom_magnification_max;
+};
+
+struct s_global_game_globals {
+    c_typed_tag_block<s_player_control_constants> player_control;
+    c_typed_tag_block<s_player_information_definition> player_information;
+};
+using s_game_globals = s_global_game_globals;
+
+struct s_node_matrices_offset {
+    long offset;
+};
+
+struct object_datum {
+    long definition_index;
+    long parent_object_index;
+    short parent_node_index;
+    struct {
+        unsigned char m_type;
+    } object_identifier;
+    real_vector3d forward;
+    real_vector3d up;
+    real_vector3d translational_velocity;
+    s_node_matrices_offset node_matrices;
+    real_matrix4x3 root_node;
+};
+
+struct unit_datum {
+    object_datum object;
+    struct {
+        long player_index;
+        short parent_seat_index;
+        signed char current_weapon_index;
+        signed char current_weapon_indices[2];
+        long weapon_object_indices[2];
+        float look_difficulty_scale;
+    } unit;
+};
+
+struct s_object_header {
+    unsigned char object_type;
+    union { void *object; void *datum; };
+};
+
+struct s_aim_assist_targeting_result {
+    long target_object_index;
+    long model_index;
+    unsigned long flags;
+    real_vector3d lead_vector;
+};
+
+struct s_player_control_aim_assist_angles {
+    float yaw;
+    float pitch;
+    float scale;
+};
+
+struct c_aim_assist_flags {
+    unsigned char bits;
+    void clear() { bits = 0; }
+    void set(int bit, bool v) {
+        if (v) bits |= (unsigned char)(1u << bit);
+        else bits &= (unsigned char)~(1u << bit);
+    }
+};
+
+struct s_player_control_action {
+    real_euler_angles2d look;
+    real_point2d move;
+    short zoom;
+};
+
+struct s_player_control_user_state {
+    long unit_index;
+    s_player_control_action action;
+    float yaw_acceleration_time;
+    float pitch_acceleration_time;
+    float minimum_pitch;
+    float maximum_pitch;
+    float autolevel_time;
+    float pitch_kick;
+    long pitch_kick_ticks;
+    bool autolevel;
+    bool aim_assist_valid;
+    bool active;
+    float angle;
+    real_point3d position;
+    long early_mover_object;
+    real_matrix4x3 early_mover_transform;
+};
+
+struct s_player_control_globals {
+    unsigned long input_flags;
+    unsigned long input_disabled_flags;
+    float d, e;
+    s_player_control_user_state users[1];
+};
+
+struct s_player_control_input {
+    real_point2d throttle;
+    float yaw_delta;
+    float pitch_delta;
+    float vehicle_pitch;
+    s_aim_assist_targeting_result aim_assist;
+};
+
+struct c_abstract_button {
+    void update(unsigned short, unsigned char, unsigned char) {}
+};
+
+struct gamepad_state {
+    point2d sticks[2];
+    unsigned char trigger[2];
+    unsigned char button_frames[16];
+    unsigned short button_milliseconds[16];
+};
+
+struct s_gamepad_input_preferences {
+    float horizontal_look_sensitivity;
+    float vertical_look_sensitivity;
+    short joystick_preset;
+    bool look_inverted;
+    bool flight_stick;
+};
+
+struct s_controller_look_settings {
+    s_gamepad_input_preferences preferences;
+};
+
+struct s_game_input_state {
+    c_abstract_button buttons[16];
+    point2d thumbsticks[2];
+    real_vector2d throttle;
+    real_vector2d look;
+    float vehicle_pitch;
+    float aircraft_pitch;
+    bool raw_look;
+};
+
+struct s_input_abstraction_globals {
+    s_controller_look_settings look_settings[1];
+    s_game_input_state input_states[1];
+    bool controller_active[1];
+};
+
+struct port_input_kbm_state {
+    float move_x, move_y;
+    bool look;
+    float look_x, look_y;
+};
+
+struct game_time_t {
+    float tick_length;
+    float ticks_per_second;
+};
+
+// ---- Public ABI Structs ----
+
+struct Constants {
+    float magnetism_scale;
+    float magnetism_limit;
+    float look_default_pitch_rate;
+    float look_default_yaw_rate;
+    float look_acceleration_threshold;
+    float look_yaw_acceleration_time;
+    float look_yaw_acceleration_scale;
+    float look_pitch_acceleration_time;
+    float look_pitch_acceleration_scale;
+    float recenter_scale;
+    float stun_turning_penalty;
+    float player_zoom_magnification_min;
+    float player_zoom_magnification_max;
+    int player_zoom_level_count;
+    int minimum_autolevelling_ticks;
+    int look_function_count;
+    float look_function[16];
+};
+static_assert(sizeof(Constants) == 128);
+
+struct Settings {
+    float mouse_sensitivity;
+    float mouse_acceleration;
+    float mouse_zoom_sensitivity;
+    float mouse_vehicle_sensitivity;
+    float horizontal_look_sensitivity;
+    float vertical_look_sensitivity;
+    short joystick_preset;
+    unsigned char raw_mouse;
+    unsigned char invert_mouse_y;
+    unsigned char look_inverted;
+    unsigned char flight_stick;
+    unsigned char autolevel_enabled;
+    unsigned char precision;
+};
+static_assert(sizeof(Settings) == 32);
+
+struct SeatParams {
+    unsigned int seat_flags;
+    int vehicle_type;
+    float yaw_rate_bounds[2];
+    float pitch_rate_bounds[2];
+    float speed_reference_bounds[2];
+    float speed_exponent;
+    float interpolation_ticks;
+    float left_aiming_angle;
+    float right_aiming_angle;
+    float pitch_auto_level;
+    float pitch_range[2];
+    float pitch_lower_margin;
+    float pitch_upper_margin;
+    float pitch_recenter_rate;
+    unsigned short camera_flags;
+    unsigned char in_seat;
+    unsigned char _pad;
+};
+static_assert(sizeof(SeatParams) == 76);
+
+struct WeaponParams {
+    unsigned int primary_flags;
+    float third_person_pitch_bounds[2];
+    short zoom_level_count;
+    short _pad;
+    float zoom_magnification_min;
+    float zoom_magnification_max;
+    float pitch_min[2];
+    float pitch_max[2];
+    float pitch_exponent[2];
+    float firing_error_fraction[2];
+    unsigned char has_weapon[2];
+    unsigned char _pad2[2];
+};
+static_assert(sizeof(WeaponParams) == 60);
+
+struct FrameInput {
+    float world_seconds_elapsed;
+    float game_seconds_elapsed;
+    float tick_length;
+    float ticks_per_second;
+    float mouse_dx;
+    float mouse_dy;
+    unsigned int now_ms;
+    short stick_lx;
+    short stick_ly;
+    short stick_rx;
+    short stick_ry;
+    float key_move_x;
+    float key_move_y;
+    float nonraw_mouse_x;
+    float nonraw_mouse_y;
+    real_vector3d parent_velocity;
+    real_vector3d parent_forward;
+    real_vector3d parent_up;
+    real_vector3d root_forward;
+    float stun_look_difficulty_scale;
+    float aim_assist_yaw;
+    float aim_assist_pitch;
+    float aim_assist_scale;
+    short zoom_level;
+    unsigned char look_allowed;
+    unsigned char mouse_moved;
+    unsigned char nonraw_mouse_moved;
+    unsigned char gamepad_connected;
+    unsigned char _pad[2];
+};
+static_assert(sizeof(FrameInput) == 124);
+
+struct State {
+    float yaw;
+    float pitch;
+    float minimum_pitch;
+    float maximum_pitch;
+    float yaw_acceleration_time;
+    float pitch_acceleration_time;
+    float autolevel_time;
+    float pitch_kick;
+    int pitch_kick_ticks;
+    unsigned int raw_last_poll_ms;
+    unsigned int raw_last_motion_ms;
+    unsigned char raw_moved;
+    unsigned char autolevel;
+    unsigned char aim_assist_valid;
+    unsigned char _pad;
+};
+static_assert(sizeof(State) == 48);
+
+struct StepResult {
+    float yaw;
+    float pitch;
+    float yaw_delta;
+    float pitch_delta;
+    float vehicle_pitch;
+    float throttle_x;
+    float throttle_y;
+    float effective_yaw_speed;
+    float effective_pitch_speed;
+    float zoom_magnification;
+    unsigned char raw_look;
+    unsigned char mouse_aiming;
+    unsigned char aim_assist_applied;
+    unsigned char piloting_aircraft;
+};
+static_assert(sizeof(StepResult) == 44);
+
+// ---- Thread-local Runtime Frame ----
+
+struct Runtime {
+    unsigned int zoom_actions;
+    bool reloading;
+    // 0: player biped, 1: seat parent vehicle/turret, 2: root vehicle (for child turret),
+    // 3: primary weapon, 4: dual weapon
+    unit_datum units[5];
+    s_object_header headers[5];
+    unit_definition biped_def;
+    unit_definition vehicle_def;
+    unit_seat seat_storage;
+    weapon_definition weapon_defs[2];
+    weapon_datum weapon_datums[2];
+    s_player_control_constants control_constants;
+    s_player_information_definition player_info;
+    s_global_game_globals global_globals;
+    s_player_control_globals control_globals;
+    s_input_abstraction_globals input_abstraction;
+    game_time_t clock;
+    real_euler_angles2d camera_mouse;
+    bool camera_mouse_moved;
+    int vehicle_type;
+    bool look_allowed;
+    bool autolevel_enabled;
+    // PC mouse settings & per-pass state
+    int setting_raw;
+    int setting_invert;
+    int setting_sensitivity;
+    int setting_acceleration;
+    int setting_zoom_sensitivity;
+    int setting_vehicle_sensitivity;
+    int report_zoomed;
+    unsigned int report_context;
+    int role;
+    int precision;
+    double raw_dx;
+    double raw_dy;
+    bool raw_has_motion;
+    unsigned int now_ms;
+    unsigned int raw_last_poll_ms;
+    unsigned int raw_last_motion_ms;
+    int raw_moved;
+    // Aim-assist inputs from targeting
+    float aim_assist_yaw;
+    float aim_assist_pitch;
+    float aim_assist_scale;
+    // Diagnostics
+    float effective_yaw_speed;
+    float effective_pitch_speed;
+    float zoom_magnification;
+    bool aim_assist_applied;
+};
+
+#ifdef __wasm__
+static Runtime *active;
+#else
+static thread_local Runtime *active;
+#endif
+
+// ---- Engine Boundary Adapters ----
+
+static __forceinline unit_datum *unit_get(long idx) { return &active->units[idx]; }
+static __forceinline object_datum *object_get(long idx) { return &active->units[idx].object; }
+static __forceinline void *object_get_and_verify_type(long idx, long) { return &active->units[idx]; }
+static __forceinline s_object_header *object_header_get(long idx) { return &active->headers[idx]; }
+static __forceinline unit_datum *players_camera_object_get(long idx, long) { return &active->units[idx]; }
+
+static __forceinline void *tag_get(long, long def_index) {
+    if (def_index == 0) return &active->biped_def;
+    if (def_index == 1) return &active->vehicle_def;
+    if (def_index == 2) return &active->weapon_defs[0];
+    return &active->weapon_defs[1];
+}
+static __forceinline const void *tag_block_get_element_with_size(const s_tag_block *b, long i, unsigned long size) {
+    return (const char *)b->address + (unsigned long)i * size;
+}
+static __forceinline const void *tag_block_get_element_with_size(
+    const c_typed_tag_block<s_player_information_definition> *b, long i, unsigned long size) {
+    return (const char *)b->address + (unsigned long)i * size;
+}
+
+static __forceinline weapon_datum *weapon_get(long weapon_index) {
+    return &active->weapon_datums[weapon_index == 4 ? 1 : 0];
+}
+static __forceinline weapon_definition *weapon_definition_get(long def_index) {
+    return &active->weapon_defs[def_index == 3 ? 1 : 0];
+}
+static __forceinline long weapons_pitch_throttling_active_barrel_index(long) { return 0; }
+static __forceinline s_weapon_barrel *weapon_barrel_get(weapon_datum *w, long barrel) {
+    return &w->barrels[barrel];
+}
+static __forceinline long unit_inventory_try_get_weapon(long unit_index, signed char slot) {
+    if (slot < 0 || slot >= 2) return NONE;
+    return active->units[unit_index].unit.weapon_object_indices[slot];
+}
+static bool weapon_reloading(long, short, long) { return active->reloading; }
+// @source source/items/weapons.cpp|short weapon_rotate_zoom_level(long weapon_index, short zoom_level)|}
+static __forceinline long players_camera_current_weapon(long unit_index) {
+    unit_datum *u = &active->units[unit_index];
+    if (u->unit.current_weapon_index != -1)
+        return u->unit.weapon_object_indices[u->unit.current_weapon_index];
+    return NONE;
+}
+static __forceinline long player_control_unit_get_current_primary_weapon(unit_datum *u) {
+    if (u->unit.current_weapon_indices[0] != -1)
+        return u->unit.weapon_object_indices[u->unit.current_weapon_indices[0]];
+    return NONE;
+}
+static __forceinline float weapon_compute_movement_penalty(long, bool, bool) { return 0.0f; }
+static __forceinline int vehicle_get_type(long) { return active->vehicle_type; }
+static __forceinline bool player_control_look_allowed() { return active->look_allowed; }
+static __forceinline bool player_control_controller_flight_inverted(long) { return active->autolevel_enabled; }
+static __forceinline void unit_get_camera_position(long, real_point3d *p) { *p = k_origin3d; }
+static __forceinline void object_get_center_of_mass(long, real_point3d *p) { *p = k_origin3d; }
+static __forceinline void object_get_origin(long, real_point3d *p) { *p = k_origin3d; }
+static __forceinline void object_get_velocities(long idx, real_vector3d *linear, real_vector3d *) {
+    if (linear) *linear = active->units[idx].object.translational_velocity;
+}
+static __forceinline bool object_get_early_mover_local_space_velocity(
+    long, const real_point3d *, real_vector3d *, real_vector3d *, bool, bool) {
+    return false;
+}
+static __forceinline void object_get_orientation(long idx, real_vector3d *forward, real_vector3d *up) {
+    *forward = active->units[idx].object.forward;
+    *up = active->units[idx].object.up;
+}
+static __forceinline long object_get_ultimate_parent_unchecked_inline(long idx) {
+    long cur = idx, root = idx;
+    while (cur != -1) {
+        root = cur;
+        cur = active->units[cur].object.parent_object_index;
+    }
+    return root;
+}
+static __forceinline long object_accepted_local_physics_object_get(long) { return NONE; }
+static __forceinline bool player_control_object_get_early_mover_transform(long, real_matrix4x3 *) { return false; }
+static __forceinline void matrix4x3_inverse(const real_matrix4x3 *, real_matrix4x3 *) {}
+static __forceinline void matrix4x3_compute_product(const real_matrix4x3 *, const real_matrix4x3 *, real_matrix4x3 *) {}
+static __forceinline void player_build_aiming_vector_from_facing(long, const real_euler_angles2d *angles, real_vector3d *out) {
+    vector3d_from_euler_angles2d(out, angles);
+}
+static __forceinline void player_control_aim_assist_clear(s_aim_assist_targeting_result *r) {
+    memset(r, 0, sizeof(*r));
+    r->target_object_index = NONE;
+    r->model_index = NONE;
+}
+static __forceinline void aim_assist_compute_control(
+    long, c_aim_assist_flags flags, const real_vector3d *, short,
+    real_euler_angles2d *out_angles_raw, s_aim_assist_targeting_result *out_target) {
+    auto *angles = reinterpret_cast<s_player_control_aim_assist_angles *>(out_angles_raw);
+    if ((flags.bits & (1u << _aim_assist_secondary_bit)) == 0) {
+        angles->yaw = active->aim_assist_yaw;
+        angles->pitch = active->aim_assist_pitch;
+        angles->scale = active->aim_assist_scale;
+        out_target->target_object_index = active->aim_assist_scale > 0.0f ? 1 : NONE;
+    } else {
+        angles->yaw = 0.0f;
+        angles->pitch = 0.0f;
+        angles->scale = 0.0f;
+        out_target->target_object_index = NONE;
+    }
+}
+
+// ---- PC Mouse Look & Aiming Policy (port/sdk/input/keyboard_mouse.c) ----
+
+static __forceinline float sensitivity(void) { return (float)active->setting_sensitivity / 100.0f; }
+static __forceinline float mouse_acceleration(void) { return (float)active->setting_acceleration / 100.0f; }
+static __forceinline float mouse_zoom_sensitivity(void) { return (float)active->setting_zoom_sensitivity / 100.0f; }
+static __forceinline float mouse_vehicle_sensitivity(void) { return (float)active->setting_vehicle_sensitivity / 100.0f; }
+static __forceinline int port_kbm_uses_bindings(int) { return 1; }
+
+#define g_role (active->role)
+#define g_report_zoomed (active->report_zoomed)
+#define g_report_context (active->report_context)
+#define g_precision (active->precision)
+#define g_setting_invert (active->setting_invert)
+// @source port/sdk/input/keyboard_mouse.c|static double sqrt_approx(double x)|}
+// @source port/sdk/input/keyboard_mouse.c|static float mouse_look_scale(double dx, double dy, unsigned long dt_ms)|}
+
+static int port_input_mouse_aiming(long user) {
+    return user == 0 && active->setting_raw != 0 && active->raw_moved != 0 &&
+           (unsigned int)(active->now_ms - active->raw_last_motion_ms) < 500u;
+}
+
+static int port_input_mouse_look(long user, float *right_radians, float *up_radians) {
+    *right_radians = 0.0f;
+    *up_radians = 0.0f;
+    if (user != 0 || !active->setting_raw || !active->raw_has_motion)
+        return 0;
+    const double dx = active->raw_dx;
+    const double dy = active->raw_dy;
+    const unsigned long now = active->now_ms;
+    const unsigned long prev_poll = active->raw_last_poll_ms;
+    active->raw_last_poll_ms = (unsigned int)now;
+    if (dx == 0.0 && dy == 0.0)
+        return 0;
+    const unsigned long dt_ms = prev_poll != 0 ? now - prev_poll : 16ul;
+    active->raw_last_motion_ms = (unsigned int)now;
+    active->raw_moved = 1;
+// @source port/sdk/input/keyboard_mouse.c|const float radians_per_count = mouse_look_scale(dx, dy, dt_ms) * 0.022f * 0.017453292f;|return 1;
+    return 1;
+}
+#undef g_setting_invert
+#undef g_precision
+#undef g_report_context
+#undef g_report_zoomed
+#undef g_role
+
+// ---- Weapon Throttling & Zoom (weapons.cpp, units.cpp) ----
+
+// @source source/items/weapons.cpp|float weapon_get_pitch_throttling(long weapon_index)|}
+// @source source/items/weapons.cpp|float weapon_get_zoom_magnification(long weapon_index, short zoom_level)|}
+
+} // namespace player_look
+using player_look::weapon_get_zoom_magnification;
+namespace player_look {
+
+#define global_game_globals (&active->global_globals)
+#define player_control_globals (&active->control_globals)
+#define input_abstraction_globals (active->input_abstraction)
+#define game_time_globals (&active->clock)
+#define g_camera_mouse (active->camera_mouse)
+#define g_camera_mouse_moved (active->camera_mouse_moved)
+
+// @source source/units/units.cpp|float unit_get_zoom_magnification(long unit_index, short zoom_level)|}
+// @source source/game/players.cpp|void unit_get_camera_info(long index, s_unit_camera_info *out)|}
+
+// ---- Input Abstraction (source/input/input_abstraction.cpp) ----
+
+static void input_abstraction_count_button_frames(long, long, unsigned char) {}
+// @source source/input/input_abstraction.cpp|static float input_abstraction_stronger(float a, float b)|}
+// @source source/input/input_abstraction.cpp|static const float input_abstraction_quadrant_angles[4] =|;
+// @source source/input/input_abstraction.cpp|static __forceinline float input_abstraction_magnitude(|}
+// @source source/input/input_abstraction.cpp|static __forceinline point2d *input_abstraction_set_point(|}
+// @source source/input/input_abstraction.cpp|static const float input_abstraction_thumbstick_scale =|;
+
+static void run_input_abstraction(const gamepad_state *gamepad, bool keyboard, const port_input_kbm_state &keys) {
+    const long controller_index = 0;
+    s_controller_look_settings *settings = &input_abstraction_globals.look_settings[controller_index];
+    s_game_input_state *input = &input_abstraction_globals.input_states[controller_index];
+    g_camera_mouse_moved = false;
+// @source source/input/input_abstraction.cpp|input->thumbsticks[0] = gamepad->sticks[0];|if (!input_abstraction_globals.controller_active[controller_index])
+}
+
+// ---- Player Control Look & View Integration (source/game/player_control.cpp) ----
+
+// @source source/game/player_control.cpp|float evaluate_piecewise_linear_function(|}
+// @source source/game/player_control.cpp|static __forceinline bool player_control_object_is_vehicle(|}
+// @source source/game/player_control.cpp|bool user_currently_piloting_aircraft(long input_user_index)|}
+// @source source/game/player_control.cpp|float k_player_control_full_turn =|;
+// @source source/game/player_control.cpp|float k_player_control_half_turn =|;
+// @source source/game/player_control.cpp|static __forceinline float player_control_signed_angular_difference(|}
+// @source source/game/player_control.cpp|static __forceinline unit_seat *player_control_desired_seat_get(|}
+// @source source/game/player_control.cpp|static __forceinline void interpolate_scalar_inline(|}
+// @source source/game/player_control.cpp|static void player_control_modify_desired_angles_internal(|}
+
+static void run_player_control_look(float world_seconds_elapsed, float game_seconds_elapsed,
+                                    s_player_control_input *input) {
+    const long input_user_index = 0;
+    const long controller_index = 0;
+    const long player_index = 0;
+    s_player_control_constants *constants = global_game_globals->player_control.begin();
+    s_player_control_user_state *state = &player_control_globals->users[input_user_index];
+    s_game_input_state *input_state = &input_abstraction_globals.input_states[controller_index];
+
+    float yaw_speed =
+// @source source/game/player_control.cpp|input_abstraction_globals.look_settings[controller_index].preferences.horizontal_look_sensitivity *|unsigned char crouch_input_suppressed =
+
+    active->effective_yaw_speed = yaw_speed;
+    active->effective_pitch_speed = pitch_speed;
+    active->zoom_magnification =
+        (state->unit_index != -1 && state->action.zoom != -1)
+            ? unit_get_zoom_magnification(state->unit_index, state->action.zoom)
+            : 1.0f;
+}
+
+static void run_autolevel_timer(float world_seconds_elapsed, const s_player_control_input &input) {
+    const long controller_index = 0;
+    s_player_control_constants *constants = global_game_globals->player_control.begin();
+    s_player_control_user_state *user = &player_control_globals->users[0];
+    unit_datum *unit = (unit_datum *)object_get(user->unit_index);
+// @source source/game/player_control.cpp|if (unit->object.parent_object_index == -1)|if (player_control_can_use_debug_controls())
+}
+
+// ---- High-Hz Display Vehicle-Frame Pitch Clamp (port/app/features/high_hz_interpolation.cpp) ----
+
+struct s_object_record {
+    real_matrix4x3 root;
+};
+
+static void matrix_blend(const real_matrix4x3 *before, real_matrix4x3 *after, float t) {
+    real_vector3d fwd{
+        before->forward.i + (after->forward.i - before->forward.i) * t,
+        before->forward.j + (after->forward.j - before->forward.j) * t,
+        before->forward.k + (after->forward.k - before->forward.k) * t,
+    };
+    real_vector3d up{
+        before->up.i + (after->up.i - before->up.i) * t,
+        before->up.j + (after->up.j - before->up.j) * t,
+        before->up.k + (after->up.k - before->up.k) * t,
+    };
+    normalize3d(&fwd);
+    normalize3d(&up);
+    matrix4x3_rotation_from_vectors(after, &fwd, &up);
+    after->position = k_origin3d;
+}
+
+// @source port/app/features/high_hz_interpolation.cpp|float frame_pitch(const real_matrix4x3 *frame, const real_vector3d *v, real_vector3d *local)|}
+
+static bool compute_vehicle_pitch_range_turn(const s_object_record *before, const s_object_record *after,
+                                             float t, const real_bounds &range, const real_vector3d *look,
+                                             real_vector3d *axis, float *cosine_out, float *sine_out) {
+    const float k_at_limit = 1e-3f;
+    float *cosine = cosine_out;
+    float *sine = sine_out;
+    real_vector3d local;
+// @source port/app/features/high_hz_interpolation.cpp|const float pitch_now = frame_pitch(&after->root, look, &local);|return true;
+    return true;
+}
+
+// ---- Exported C ABI ----
+
+extern "C" void h3_player_look_profile_sensitivity(int level, float *horizontal_deg_s, float *vertical_deg_s) {
+// @source source/interface/c_player_profile.cpp|const float literal_110_0f = 110.0f;|const float literal_260_0f = 260.0f;
+// @source source/interface/c_player_profile.cpp|const float literal_260_0f = 260.0f;|;
+// @source source/interface/c_player_profile.cpp|float vertical_sensitivity[10] =|float setting2c_values[4]
+    int clamped = level < 0 ? 0 : (level > 9 ? 9 : level);
+    if (horizontal_deg_s) *horizontal_deg_s = horizontal_sensitivity[clamped];
+    if (vertical_deg_s) *vertical_deg_s = vertical_sensitivity[clamped];
+}
+
+extern "C" void h3_player_look_reset(State *state, float yaw, float pitch) {
+    memset(state, 0, sizeof(*state));
+    const float two_pi = 6.283185482f;
+    float y = yaw;
+    while (y < 0.0f) y += two_pi;
+    while (y > two_pi) y -= two_pi;
+    state->yaw = y;
+    state->pitch = PIN(pitch, -1.4922565f, 1.4922565f);
+    state->minimum_pitch = -1.4922565f;
+    state->maximum_pitch = 1.4922565f;
+}
+
+extern "C" void h3_player_look_set_pitch_kick(State *state, float kick, int ticks) {
+    state->pitch_kick = kick;
+    state->pitch_kick_ticks = ticks > 0 ? ticks : 0;
+}
+
+extern "C" bool h3_player_look_vehicle_pitch_display(
+    const real_vector3d *look_dir,
+    const real_vector3d *before_fwd, const real_vector3d *before_up,
+    const real_vector3d *after_fwd, const real_vector3d *after_up,
+    float t, float pitch_lower, float pitch_upper,
+    real_vector3d *out_dir) {
+    s_object_record before{}, after{};
+    matrix4x3_rotation_from_vectors(&before.root, before_fwd, before_up);
+    before.root.position = k_origin3d;
+    matrix4x3_rotation_from_vectors(&after.root, after_fwd, after_up);
+    after.root.position = k_origin3d;
+    real_bounds range{pitch_lower, pitch_upper};
+    real_vector3d axis{};
+    float cos_a = 1.0f, sin_a = 0.0f;
+    if (!compute_vehicle_pitch_range_turn(&before, &after, t, range, look_dir, &axis, &cos_a, &sin_a)) {
+        *out_dir = *look_dir;
+        return false;
+    }
+    const float along = (axis.i * look_dir->i + axis.j * look_dir->j + axis.k * look_dir->k) * (1.0f - cos_a);
+    out_dir->i = look_dir->i * cos_a + (axis.j * look_dir->k - axis.k * look_dir->j) * sin_a + axis.i * along;
+    out_dir->j = look_dir->j * cos_a + (axis.k * look_dir->i - axis.i * look_dir->k) * sin_a + axis.j * along;
+    out_dir->k = look_dir->k * cos_a + (axis.i * look_dir->j - axis.j * look_dir->i) * sin_a + axis.k * along;
+    return true;
+}
+
+// Input_abstraction consumes platform-scaled samples. Browser gamepads
+// hand us the raw axes, so run the source XInput processing exactly once.
+// @source source/input/input_xinput.cpp|static __forceinline short input_xinput_scale_axis(|}
+// @source source/input/input_xinput.cpp|void udpate_game_stick(|}
+extern "C" void h3_player_scale_sticks(FrameInput *io) {
+    point2d left{}, right{};
+    udpate_game_stick(true, &left, io->stick_lx, io->stick_ly);
+    udpate_game_stick(false, &right, io->stick_rx, io->stick_ry);
+    io->stick_lx=left.x;
+    io->stick_ly=left.y;
+    io->stick_rx=right.x;
+    io->stick_ry=right.y;
+}
+
+extern "C" void h3_player_look_sample(
+    State *state,
+    const Constants *constants,
+    const Settings *settings,
+    const SeatParams *seat,
+    const WeaponParams *weapon,
+    const FrameInput *io,
+    StepResult *out, real_vector2d *sampled_look) {
+    Runtime runtime{};
+    auto *prev_active = active;
+    active = &runtime;
+
+    // 1. Clock and constants
+    runtime.clock.tick_length = io->tick_length > 0.0f ? io->tick_length : (1.0f / 30.0f);
+    runtime.clock.ticks_per_second = io->ticks_per_second > 0.0f ? io->ticks_per_second : 30.0f;
+
+    runtime.control_constants.magnetism_scale = constants->magnetism_scale;
+    runtime.control_constants.magnetism_limit = constants->magnetism_limit;
+    runtime.control_constants.look_default_pitch_rate = constants->look_default_pitch_rate;
+    runtime.control_constants.look_default_yaw_rate = constants->look_default_yaw_rate;
+    runtime.control_constants.look_acceleration_threshold = constants->look_acceleration_threshold;
+    runtime.control_constants.look_yaw_acceleration_time = constants->look_yaw_acceleration_time;
+    runtime.control_constants.look_yaw_acceleration_scale = constants->look_yaw_acceleration_scale;
+    runtime.control_constants.look_pitch_acceleration_time = constants->look_pitch_acceleration_time;
+    runtime.control_constants.look_pitch_acceleration_scale = constants->look_pitch_acceleration_scale;
+    runtime.control_constants.recenter_scale = constants->recenter_scale;
+    runtime.control_constants.minimum_autolevelling_ticks = (short)constants->minimum_autolevelling_ticks;
+    runtime.control_constants.look_function = {constants->look_function_count, constants->look_function};
+
+    runtime.player_info.stun_turning_penalty = constants->stun_turning_penalty;
+    runtime.player_info.zoom_level_count = (short)constants->player_zoom_level_count;
+    runtime.player_info.zoom_magnification_min = constants->player_zoom_magnification_min;
+    runtime.player_info.zoom_magnification_max = constants->player_zoom_magnification_max;
+
+    runtime.global_globals.player_control = {1, &runtime.control_constants};
+    runtime.global_globals.player_information = {1, &runtime.player_info};
+
+    // 2. Unit, seat, vehicle, and weapon graph
+    const bool in_seat = seat->in_seat != 0;
+    const bool is_child_turret =
+        in_seat && (io->root_forward.i != 0.0f || io->root_forward.j != 0.0f || io->root_forward.k != 0.0f);
+
+    runtime.biped_def.camera.flags = in_seat ? 0 : seat->camera_flags;
+    runtime.biped_def.camera.pitch_auto_level = in_seat ? 0.0f : seat->pitch_auto_level;
+    runtime.biped_def.camera.pitch_range = in_seat ? real_bounds{0.0f, 0.0f} : real_bounds{seat->pitch_range[0], seat->pitch_range[1]};
+    runtime.biped_def.camera.pitch_lower_margin = in_seat ? 0.0f : seat->pitch_lower_margin;
+    runtime.biped_def.camera.pitch_upper_margin = in_seat ? 0.0f : seat->pitch_upper_margin;
+    runtime.biped_def.camera.pitch_recenter_rate = in_seat ? 0.0f : seat->pitch_recenter_rate;
+    runtime.biped_def.seats = {0, nullptr};
+
+    runtime.seat_storage.flags = seat->seat_flags;
+    runtime.seat_storage.yaw_rate_bounds[0] = seat->yaw_rate_bounds[0];
+    runtime.seat_storage.yaw_rate_bounds[1] = seat->yaw_rate_bounds[1];
+    runtime.seat_storage.pitch_rate_bounds[0] = seat->pitch_rate_bounds[0];
+    runtime.seat_storage.pitch_rate_bounds[1] = seat->pitch_rate_bounds[1];
+    runtime.seat_storage.interpolation_ticks = seat->interpolation_ticks;
+    runtime.seat_storage.speed_reference_bounds[0] = seat->speed_reference_bounds[0];
+    runtime.seat_storage.speed_reference_bounds[1] = seat->speed_reference_bounds[1];
+    runtime.seat_storage.speed_exponent = seat->speed_exponent;
+    runtime.seat_storage.camera.flags = seat->camera_flags;
+    runtime.seat_storage.camera.pitch_auto_level = seat->pitch_auto_level;
+    runtime.seat_storage.camera.pitch_range = {seat->pitch_range[0], seat->pitch_range[1]};
+    runtime.seat_storage.camera.pitch_lower_margin = seat->pitch_lower_margin;
+    runtime.seat_storage.camera.pitch_upper_margin = seat->pitch_upper_margin;
+    runtime.seat_storage.camera.pitch_recenter_rate = seat->pitch_recenter_rate;
+    runtime.seat_storage.left_aiming_angle = seat->left_aiming_angle;
+    runtime.seat_storage.right_aiming_angle = seat->right_aiming_angle;
+    runtime.vehicle_def.seats = {1, &runtime.seat_storage};
+
+    // Primary and dual weapon definitions
+    for (int slot = 0; slot < 2; ++slot) {
+        runtime.weapon_defs[slot].flags = slot == 0 ? weapon->primary_flags : 0ul;
+        runtime.weapon_defs[slot].third_person_pitch_bounds =
+            slot == 0 ? real_bounds{weapon->third_person_pitch_bounds[0], weapon->third_person_pitch_bounds[1]}
+                      : real_bounds{0.0f, 0.0f};
+        runtime.weapon_defs[slot].zoom_level_count = slot == 0 ? weapon->zoom_level_count : 0;
+        runtime.weapon_defs[slot].zoom_magnification_minimum = slot == 0 ? weapon->zoom_magnification_min : 1.0f;
+        runtime.weapon_defs[slot].zoom_magnification_maximum = slot == 0 ? weapon->zoom_magnification_max : 1.0f;
+        runtime.weapon_defs[slot].barrel_count = 1;
+        runtime.weapon_defs[slot].barrels[0].pitch_min = weapon->pitch_min[slot];
+        runtime.weapon_defs[slot].barrels[0].pitch_max = weapon->pitch_max[slot];
+        runtime.weapon_defs[slot].barrels[0].pitch_exponent = weapon->pitch_exponent[slot];
+        runtime.weapon_datums[slot].definition_index = 2 + slot;
+        runtime.weapon_datums[slot].barrels[0].firing_error_fraction = weapon->firing_error_fraction[slot];
+    }
+
+    // Object 0: player biped
+    auto &biped = runtime.units[0];
+    biped.object.definition_index = 0;
+    biped.object.parent_object_index = in_seat ? 1 : NONE;
+    biped.object.parent_node_index = in_seat ? 0 : (short)NONE;
+    biped.object.object_identifier.m_type = 0; // biped
+    biped.object.forward = io->parent_forward;
+    biped.object.up = io->parent_up;
+    biped.object.translational_velocity = io->parent_velocity;
+    biped.object.node_matrices.offset = (long)__builtin_offsetof(object_datum, root_node);
+    biped.object.root_node.forward = io->parent_forward;
+    biped.unit.parent_seat_index = in_seat ? 0 : (short)NONE;
+    biped.unit.current_weapon_index = weapon->has_weapon[0] ? 0 : (signed char)NONE;
+    biped.unit.current_weapon_indices[0] = weapon->has_weapon[0] ? 0 : (signed char)NONE;
+    biped.unit.current_weapon_indices[1] = weapon->has_weapon[1] ? 1 : (signed char)NONE;
+    biped.unit.weapon_object_indices[0] = weapon->has_weapon[0] ? 3 : NONE;
+    biped.unit.weapon_object_indices[1] = weapon->has_weapon[1] ? 4 : NONE;
+    biped.unit.look_difficulty_scale = io->stun_look_difficulty_scale;
+    runtime.headers[0] = {0, &biped};
+
+    // Object 1: seat parent vehicle (or child turret)
+    auto &veh = runtime.units[1];
+    veh.object.definition_index = 1;
+    veh.object.parent_object_index = is_child_turret ? 2 : NONE;
+    veh.object.parent_node_index = is_child_turret ? 0 : (short)NONE;
+    veh.object.object_identifier.m_type = 1; // vehicle (bit 1 -> mask 2)
+    veh.object.forward = io->parent_forward;
+    veh.object.up = io->parent_up;
+    veh.object.translational_velocity = io->parent_velocity;
+    veh.object.node_matrices.offset = (long)__builtin_offsetof(object_datum, root_node);
+    veh.object.root_node.forward = io->parent_forward;
+    veh.unit.parent_seat_index = (short)NONE;
+    veh.unit.current_weapon_index = (signed char)NONE;
+    veh.unit.current_weapon_indices[0] = (signed char)NONE;
+    veh.unit.current_weapon_indices[1] = (signed char)NONE;
+    veh.unit.weapon_object_indices[0] = NONE;
+    veh.unit.weapon_object_indices[1] = NONE;
+    runtime.headers[1] = {1, &veh};
+
+    // Object 2: root vehicle (for child turret yaw clamp when !(seat_flags & (1<<26)))
+    auto &root_veh = runtime.units[2];
+    root_veh.object.definition_index = 1;
+    root_veh.object.parent_object_index = NONE;
+    root_veh.object.parent_node_index = (short)NONE;
+    root_veh.object.object_identifier.m_type = 1;
+    root_veh.object.forward = is_child_turret ? io->root_forward : io->parent_forward;
+    root_veh.object.up = io->parent_up;
+    root_veh.object.node_matrices.offset = (long)__builtin_offsetof(object_datum, root_node);
+    root_veh.object.root_node.forward = root_veh.object.forward;
+    runtime.headers[2] = {1, &root_veh};
+
+    // Objects 3 & 4: weapons (needed by unit_get_camera_info for third_person_pitch_bounds)
+    runtime.units[3].object.definition_index = 2;
+    runtime.headers[3] = {2, &runtime.units[3]};
+    runtime.units[4].object.definition_index = 3;
+    runtime.headers[4] = {2, &runtime.units[4]};
+
+    runtime.vehicle_type = in_seat ? seat->vehicle_type : 11;
+    runtime.look_allowed = io->look_allowed != 0;
+    runtime.autolevel_enabled = settings->autolevel_enabled != 0;
+
+    // 3. Load persistent player_control user state
+    auto &user = runtime.control_globals.users[0];
+    user.unit_index = 0;
+    user.action.look.yaw = state->yaw;
+    user.action.look.pitch = state->pitch;
+    user.action.zoom = io->zoom_level;
+    user.yaw_acceleration_time = state->yaw_acceleration_time;
+    user.pitch_acceleration_time = state->pitch_acceleration_time;
+    user.minimum_pitch = state->minimum_pitch;
+    user.maximum_pitch = state->maximum_pitch;
+    user.autolevel_time = state->autolevel_time;
+    user.pitch_kick = state->pitch_kick;
+    user.pitch_kick_ticks = state->pitch_kick_ticks;
+    user.autolevel = state->autolevel != 0;
+    user.aim_assist_valid = state->aim_assist_valid != 0;
+    user.active = false;
+    user.early_mover_object = NONE;
+
+    // 4. Settings & input abstraction (analog sticks + PC raw mouse)
+    auto &pref = runtime.input_abstraction.look_settings[0].preferences;
+    pref.horizontal_look_sensitivity = settings->horizontal_look_sensitivity;
+    pref.vertical_look_sensitivity = settings->vertical_look_sensitivity;
+    pref.joystick_preset = settings->joystick_preset;
+    pref.look_inverted = settings->look_inverted != 0;
+    pref.flight_stick = settings->flight_stick != 0;
+
+    runtime.setting_raw = settings->raw_mouse != 0 ? 1 : 0;
+    runtime.setting_invert = settings->invert_mouse_y != 0 ? 1 : 0;
+    runtime.setting_sensitivity = (int)(settings->mouse_sensitivity * 100.0f + 0.5f);
+    runtime.setting_acceleration = (int)(settings->mouse_acceleration * 100.0f + 0.5f);
+    runtime.setting_zoom_sensitivity = (int)(settings->mouse_zoom_sensitivity * 100.0f + 0.5f);
+    runtime.setting_vehicle_sensitivity = (int)(settings->mouse_vehicle_sensitivity * 100.0f + 0.5f);
+    runtime.report_zoomed = io->zoom_level >= 0 ? 1 : 0;
+    runtime.report_context = in_seat ? PORT_KBM_CONTEXT_SEAT : 0u;
+    runtime.role = 0;
+    runtime.precision = settings->precision != 0 ? 1 : 0;
+    runtime.raw_dx = (double)io->mouse_dx;
+    runtime.raw_dy = (double)io->mouse_dy;
+    runtime.raw_has_motion = io->mouse_moved != 0;
+    runtime.now_ms = io->now_ms;
+    runtime.raw_last_poll_ms = state->raw_last_poll_ms;
+    runtime.raw_last_motion_ms = state->raw_last_motion_ms;
+    runtime.raw_moved = state->raw_moved != 0 ? 1 : 0;
+
+    runtime.aim_assist_yaw = io->aim_assist_yaw;
+    runtime.aim_assist_pitch = io->aim_assist_pitch;
+    runtime.aim_assist_scale = io->aim_assist_scale;
+
+    gamepad_state pad{};
+    if (io->gamepad_connected) {
+        pad.sticks[0] = {io->stick_lx, io->stick_ly};
+        pad.sticks[1] = {io->stick_rx, io->stick_ry};
+    }
+    port_input_kbm_state keys{};
+    keys.move_x = io->key_move_x;
+    keys.move_y = io->key_move_y;
+    keys.look = io->nonraw_mouse_moved != 0 && !settings->raw_mouse;
+    keys.look_x = io->nonraw_mouse_x;
+    keys.look_y = io->nonraw_mouse_y;
+
+    run_input_abstraction(&pad, true, keys);
+    if (sampled_look) *sampled_look=runtime.input_abstraction.input_states[0].look;
+
+    // 5. Player control look computation (seat speed bounds, weapon throttling,
+    //    raw look vs stick curve + accel, zoom, stun, aim-assist policy)
+    s_player_control_input ctrl_in{};
+    run_player_control_look(io->world_seconds_elapsed, io->game_seconds_elapsed, &ctrl_in);
+
+    const bool mouse_aiming = port_input_mouse_aiming(0) != 0;
+    const bool raw_look = runtime.input_abstraction.input_states[0].raw_look;
+    const bool piloting_aircraft = user_currently_piloting_aircraft(0);
+    // Record whether look magnetism actually ran (exact predicate from player_control.cpp:1213).
+    const float dt = io->world_seconds_elapsed;
+    const bool aim_assist_applied =
+        user.aim_assist_valid && dt > 0.0f && !raw_look && !mouse_aiming &&
+        (fabsf(ctrl_in.yaw_delta) > 0.0001f * dt || fabsf(ctrl_in.pitch_delta) > 0.0001f * dt ||
+         fabsf(ctrl_in.throttle.x) > 0.0001f || fabsf(ctrl_in.throttle.y) > 0.0001f);
+
+    // 6. View integration (yaw clamp + wrap, pitch bounds + 3P weapon bounds +
+    //    autolevel + interpolation_ticks + pitch clamp + soft margin + local vehicle pitch clamp + kick)
+    player_control_modify_desired_angles_internal(0, ctrl_in.yaw_delta, ctrl_in.pitch_delta,
+                                                  io->world_seconds_elapsed);
+
+    // 7. On-foot autolevel timer update (player_control_update_player)
+    user.action.move = ctrl_in.throttle;
+    run_autolevel_timer(io->world_seconds_elapsed, ctrl_in);
+
+    // 8. Save persistent state and emit outputs
+    state->yaw = user.action.look.yaw;
+    state->pitch = user.action.look.pitch;
+    state->minimum_pitch = user.minimum_pitch;
+    state->maximum_pitch = user.maximum_pitch;
+    state->yaw_acceleration_time = user.yaw_acceleration_time;
+    state->pitch_acceleration_time = user.pitch_acceleration_time;
+    state->autolevel_time = user.autolevel_time;
+    state->pitch_kick = user.pitch_kick;
+    state->pitch_kick_ticks = (int)user.pitch_kick_ticks;
+    state->raw_last_poll_ms = runtime.raw_last_poll_ms;
+    state->raw_last_motion_ms = runtime.raw_last_motion_ms;
+    state->raw_moved = runtime.raw_moved != 0 ? 1 : 0;
+    state->autolevel = user.autolevel ? 1 : 0;
+    state->aim_assist_valid = user.aim_assist_valid ? 1 : 0;
+
+    if (out) {
+        out->yaw = state->yaw;
+        out->pitch = state->pitch;
+        out->yaw_delta = ctrl_in.yaw_delta;
+        out->pitch_delta = ctrl_in.pitch_delta;
+        out->vehicle_pitch = ctrl_in.vehicle_pitch;
+        out->throttle_x = ctrl_in.throttle.x;
+        out->throttle_y = ctrl_in.throttle.y;
+        out->effective_yaw_speed = runtime.effective_yaw_speed;
+        out->effective_pitch_speed = runtime.effective_pitch_speed;
+        out->zoom_magnification = runtime.zoom_magnification;
+        out->raw_look = raw_look ? 1 : 0;
+        out->mouse_aiming = mouse_aiming ? 1 : 0;
+        out->aim_assist_applied = aim_assist_applied ? 1 : 0;
+        out->piloting_aircraft = piloting_aircraft ? 1 : 0;
+    }
+
+    active = prev_active;
+}
+
+extern "C" void h3_player_look_step(State *state, const Constants *constants, const Settings *settings,
+    const SeatParams *seat, const WeaponParams *weapon, const FrameInput *io, StepResult *out) {
+    h3_player_look_sample(state, constants, settings, seat, weapon, io, out, nullptr);
+}
+
+// A single player-control tick. Use the same object slots and tag records as
+// h3_player_look_step so the camera, reticle and aiming all see the same level.
+namespace zoom_input {
+enum action {
+    _action_melee_ai, _action_melee_player, _action_grenade, _action_equipment,
+    _action_primary_weapon_switch, _action_secondary_weapon_switch,
+    _action_primary_weapon_primary_reload, _action_primary_weapon_secondary_reload,
+    _action_secondary_weapon_primary_reload, _action_secondary_weapon_secondary_reload
+};
+static bool action_executing(long, action type) {
+    return (active->zoom_actions & (1u << type)) != 0;
+}
+// @source source/items/weapons.cpp|bool weapon_is_zoomable(long index)|}
+// @source source/units/units.cpp|static __forceinline bool unit_seat_allows_zoom(const unit_seat *seat)|}
+// @source source/units/units.cpp|bool unit_can_zoom(long unit_index)|}
+// @source source/units/units.cpp|short unit_rotate_zoom_level(long unit_index, short zoom_level)|}
+
+struct State {
+    signed char level, previous, held_ticks;
+    unsigned char held;
+    float magnification;
+};
+static_assert(sizeof(State)==8);
+struct Control {
+    int unit_index;
+    struct { short zoom; } action;
+    short zoom_previous_level;
+    signed char zoom_held_ticks;
+    bool zoom_held;
+};
+struct Input {
+    unsigned int control_flags;
+};
+struct Buttons {
+    struct { float amount; float down_amount() const {return amount;} } buttons[2];
+    real_vector2d look;
+    int frames;
+    const Buttons& get_button(int) const {return *this;}
+    int get_down_frames() const {return frames;}
+};
+enum { _input_action_zoom = 0 };
+static long player_control_unit_get_primary_weapon(const long &unit_index) {
+    return player_control_unit_get_current_primary_weapon(unit_get(unit_index));
+}
+// @source source/game/player_control.cpp|#define PLAYER_CONTROL_TEST_BIT(flags, bit)|
+// @source source/game/player_control.cpp|#define PLAYER_CONTROL_SET_FLAG(flags, bit, value)|
+static Input capture(Control *state, const Buttons *actions, const Buttons *input_state) {
+    Input result{};
+    auto *input=&result;
+// @source source/game/player_control.cpp|bool zoom = actions->get_button(_input_action_zoom).get_down_frames() == 1;|bool swap_triggers = false;
+    return result;
+}
+struct Director { struct { int perspective; } slots[1]; };
+struct Cinematic { bool in_progress; };
+static void advance(Control *user, Input input, const Director *director) {
+    constexpr int input_user_index=0;
+    const int unit_index=user->unit_index;
+    const Cinematic *cinematic_globals=nullptr;
+    auto tls_director_globals=[&](){return director;};
+    // This entry point is called once per 30 Hz input tick. Additional camera
+    // and look samples at display rate never advance the button counter.
+    auto input_abstraction_input_frame_advanced=[](){return true;};
+// @source source/game/player_control.cpp|bool cinematic_active = false;|if (!tls_director_globals()->directors[input_user_index].get_director()->inhibits_facing())
+}
+#undef PLAYER_CONTROL_SET_FLAG
+#undef PLAYER_CONTROL_TEST_BIT
+extern "C" void h3_player_zoom_step(State *out, const Constants *constants,
+    const WeaponParams *weapon, unsigned int actions, int seat_flags, int perspective,
+    int frames, int reloading, int firing, float x, float y, float deadzone) {
+    Runtime frame{};
+    auto *previous=active;
+    active=&frame;
+    frame.zoom_actions=actions;
+    frame.reloading=reloading;
+    frame.player_info.zoom_level_count=(short)constants->player_zoom_level_count;
+    frame.player_info.zoom_magnification_min=constants->player_zoom_magnification_min;
+    frame.player_info.zoom_magnification_max=constants->player_zoom_magnification_max;
+    frame.control_constants.crouch_look_deadzone=deadzone;
+    frame.global_globals.player_information={1,&frame.player_info};
+    frame.global_globals.player_control={1,&frame.control_constants};
+    auto &b=frame.units[0];
+    b.unit.player_index=0;
+    b.object.parent_object_index=seat_flags==-1?NONE:1;
+    b.unit.parent_seat_index=seat_flags==-1?(short)NONE:0;
+    frame.units[1].object.definition_index=1;
+    frame.units[1].unit.current_weapon_index=NONE;
+    frame.units[1].unit.current_weapon_indices[0]=NONE;
+    frame.seat_storage.flags=seat_flags;
+    frame.vehicle_def.seats={1,&frame.seat_storage};
+    b.unit.current_weapon_index=0;
+    b.unit.current_weapon_indices[0]=0;
+    b.unit.current_weapon_indices[1]=NONE;
+    b.unit.weapon_object_indices[0]=3;
+    frame.units[3].object.definition_index=2;
+    frame.weapon_datums[0].definition_index=2;
+    frame.headers[3]={2,&frame.weapon_datums[0]};
+    auto &def=frame.weapon_defs[0];
+    def.flags=weapon->primary_flags;
+    def.zoom_level_count=weapon->zoom_level_count;
+    def.zoom_magnification_minimum=weapon->zoom_magnification_min;
+    def.zoom_magnification_maximum=weapon->zoom_magnification_max;
+    Buttons buttons{};
+    buttons.look={x,y};
+    buttons.frames=frames;
+    // c_abstract_button::update stores normalized amounts, not byte values.
+    buttons.buttons[0].amount=(firing&1)?1.f:0.f;
+    buttons.buttons[1].amount=(firing&2)?1.f:0.f;
+    Control user{0,{out->level},out->previous,out->held_ticks,out->held!=0};
+    Director director{};
+    director.slots[0].perspective=perspective;
+    advance(&user,capture(&user,&buttons,&buttons),&director);
+    out->level=(signed char)user.action.zoom;
+    out->previous=(signed char)user.zoom_previous_level;
+    out->held_ticks=user.zoom_held_ticks;
+    out->held=user.zoom_held;
+    out->magnification=unit_get_zoom_magnification(0,user.action.zoom);
+    active=previous;
+}
+}
+
+#undef g_camera_mouse_moved
+#undef g_camera_mouse
+#undef game_time_globals
+#undef input_abstraction_globals
+#undef player_control_globals
+#undef global_game_globals
+#undef __atomic_load_n
+#undef PORT_KBM_CONTEXT_SEAT_ARMED
+#undef PORT_KBM_CONTEXT_SEAT
+#undef memset
+#undef memcpy
+#undef ASSERT
+#undef TEST_BIT
+#undef FLAG_TEST
+
+} // namespace player_look

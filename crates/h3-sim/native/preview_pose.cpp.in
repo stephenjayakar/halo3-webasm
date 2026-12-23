@@ -1,0 +1,482 @@
+// Direct source-first port of Halo 3's armor customization model widget,
+// function-curve evaluator, and simple-light setup:
+//   - source/interface/c_gui_model_widget.cpp (handle_camera_input, assemble_render_data)
+//   - source/interface/gui_screens/game_browser/gui_game_browser_search_criteria.cpp
+//       (c_gui_model_widget::find_model_element, c_gui_model_widget::get_current_model_element)
+//   - source/math/function_definition_types.h + source/math/function_definitions.cpp
+//       (c_function_definition::evaluate_scalar, evaluate_legacy, map_to_output_range_legacy,
+//        c_multi_part_function_compact::evaluate, c_spline_function_compact::evaluate)
+//   - source/render/render_lights.cpp (c_lights_view::initialize_simple_light)
+//
+// Isolated in namespace preview_pose so shared types/globals compile cleanly
+// both standalone and inside crates/h3-sim/build.rs's unified translation unit.
+
+namespace preview_pose {
+
+#ifndef __forceinline
+#define __forceinline inline __attribute__((always_inline))
+#endif
+#ifndef __assume
+#define __assume(x) ((void)0)
+#endif
+#ifndef NULL
+#define NULL nullptr
+#endif
+#ifndef NONE
+#define NONE (-1)
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef __fsel
+#define __fsel(test, positive, negative) ((test) >= 0.0f ? (positive) : (negative))
+#endif
+#ifndef fabsf
+#define fabsf __builtin_fabsf
+#endif
+#ifndef fabs
+#define fabs __builtin_fabs
+#endif
+#ifndef sqrtf
+#define sqrtf __builtin_sqrtf
+#endif
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+extern "C" double h3_pow(double, double);
+
+static inline void *memcpy(void *dst, const void *src, __SIZE_TYPE__ n) {
+    return __builtin_memcpy(dst, src, n);
+}
+static inline float sin(float x) { return h3_sin(x); }
+static inline float cos(float x) { return h3_cos(x); }
+static inline float power(float base, float exp) { return (float)h3_pow((double)base, (double)exp); }
+static inline float render_lights_cos(float x) { return h3_cos(x); }
+static inline float render_lights_pow(float base, float exp) { return (float)h3_pow((double)base, (double)exp); }
+
+typedef unsigned char byte;
+
+struct real_point3d { float x, y, z; };
+struct real_vector3d { float i, j, k; };
+struct real_vector4d { float x, y, z, w; };
+struct real_rgb_color { float red, green, blue; };
+struct real_argb_color { float alpha, red, green, blue; };
+struct rectangle2d { short y0, x0, y1, x1; };
+
+static constexpr float k_real_zero = 0.0f;
+static constexpr float k_real_one = 1.0f;
+static constexpr float g_observer_default_field_of_view = 1.22173047f;
+static const real_vector3d k_global_up3d = {0.0f, 0.0f, 1.0f};
+static const real_vector3d *const global_up3d = &k_global_up3d;
+
+static __forceinline float interpolate_linear(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+static __forceinline float dot_product4d(const real_vector4d *a, const real_vector4d *b) {
+    return a->x * b->x + a->y * b->y + a->z * b->z + a->w * b->w;
+}
+static __forceinline void vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *out) {
+    out->i = b->x - a->x;
+    out->j = b->y - a->y;
+    out->k = b->z - a->z;
+}
+static __forceinline void fast_normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (len > 1e-6f) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+    }
+}
+static __forceinline void real_rgb_color_scale(const real_rgb_color *c, float s, real_rgb_color *out) {
+    out->red = c->red * s;
+    out->green = c->green * s;
+    out->blue = c->blue * s;
+}
+static __forceinline float transition_function_evaluate(unsigned char, float v) { return v; }
+static __forceinline float periodic_function_evaluate(unsigned char, float v) { return v; }
+
+struct s_tag_data {
+    long size;
+    const void *address;
+};
+
+class c_function_definition {
+public:
+    enum e_function_type {
+        _function_type_identity = 0,
+        _function_type_constant = 1,
+        _function_type_transition = 2,
+        _function_type_periodic = 3,
+        _function_type_linear = 4,
+        _function_type_linear_key = 5,
+        _function_type_multi_linear_key = 6,
+        _function_type_spline = 7,
+        _function_type_multi_part = 8,
+        _function_type_exponent = 9,
+        _function_type_spline2 = 10,
+    };
+    float evaluate_scalar(float input, float range) const;
+    float evaluate_legacy(float input, float range) const;
+    float map_to_output_range_legacy(float value) const;
+    __forceinline float exclude_value(float value) const;
+    __forceinline float unexclude_value(float value) const;
+    s_tag_data m_data;
+};
+
+// @source source/math/function_definition_types.h|struct s_function_definition_internal|}
+;
+static_assert(__builtin_offsetof(s_function_definition_internal, compact_data) == 32,
+              "s_function_definition_internal layout mismatch");
+// @source source/math/function_definition_types.h|class c_exponent_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_linear_key_function|}
+;
+// @source source/math/function_definition_types.h|class c_multi_part_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_multi_part_function_iterator|}
+;
+// @source source/math/function_definition_types.h|class c_spline_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_spline2_function_compact : public c_spline_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_transition_function_compact|}
+;
+// @source source/math/function_definition_types.h|class c_linear_function_compact|}
+;
+// @source source/math/function_definitions.cpp|class c_periodic_function_compact|}
+;
+// @source source/math/function_definitions.cpp|__forceinline float c_function_definition::exclude_value(float value) const|}
+// @source source/math/function_definitions.cpp|__forceinline float c_function_definition::unexclude_value(float value) const|}
+// @source source/math/function_definitions.cpp|__forceinline long c_multi_part_function_compact::get_size_in_bytes() const|}
+// @source source/math/function_definitions.cpp|inline float c_spline2_function_compact::evaluate(float value) const|}
+// @source source/math/function_definitions.cpp|inline float c_exponent_function_compact::evaluate(float value) const|}
+// @source source/math/function_definitions.cpp|inline float c_linear_key_function::evaluate(float value) const|}
+// @source source/math/function_definitions.cpp|inline c_multi_part_function_compact *|}
+// @source source/math/function_definitions.cpp|inline float c_multi_part_function_compact::evaluate(float value) const|}
+// @source source/math/function_definitions.cpp|float c_function_definition::map_to_output_range_legacy(float value) const|}
+// @source source/math/function_definitions.cpp|float c_function_definition::evaluate_legacy(float input, float range) const|}
+// @source source/math/function_definitions.cpp|float c_function_definition::evaluate_scalar(float input, float range) const|}
+
+typedef int e_controller_index;
+typedef int e_game_team;
+
+struct s_player_appearance {
+    signed char primary_color;
+    signed char secondary_color;
+    signed char tertiary_color;
+    signed char player_model_choice;
+};
+
+struct s_gui_widget_render_data {
+    long type;
+};
+
+struct s_gui_model_widget_render_data : s_gui_widget_render_data {
+    long object_index;
+    s_player_appearance player_appearance;
+    real_point3d camera_position;
+    real_vector3d camera_up;
+    real_vector3d camera_forward;
+    float field_of_view;
+    unsigned long tint;
+};
+
+struct s_runtime_model_widget_element {
+    long identifier;
+    float field_of_view;
+    float lower;
+    float upper;
+    float scale;
+    float height_lower;
+    float height_upper;
+    float height_scale;
+    float rotation_scale;
+    const c_function_definition *distance_function;
+    const c_function_definition *height_function;
+};
+
+struct s_runtime_model_widget_definition {
+    s_runtime_model_widget_element elements[2];
+};
+
+class c_gui_screen_widget {};
+class c_start_menu_pane_screen_widget : public c_gui_screen_widget {
+public:
+    float m_translation;
+    float m_rotation;
+};
+
+struct object_datum {
+    real_point3d bounding_center;
+};
+
+struct s_havok_monitor_globals {
+    long lock_count_4c;
+};
+
+static s_havok_monitor_globals g_havok_monitor_globals = {0};
+static float g_console_frames = 1.0f;
+static object_datum g_active_object = {{0.0f, 0.0f, 0.0f}};
+static real_vector3d g_captured_object_forward = {1.0f, 0.0f, 0.0f};
+static real_point3d g_captured_cam_pos = {0.0f, 0.0f, 0.0f};
+static real_vector3d g_captured_cam_fwd = {-1.0f, 0.0f, 0.0f};
+static real_vector3d g_captured_cam_up = {0.0f, 0.0f, 1.0f};
+static float g_captured_fov_deg = 10.0f;
+
+static float user_interface_pass_console_frames() { return g_console_frames; }
+static unsigned char start_menu_pane_is_valid_type(const c_gui_screen_widget *) { return 0; }
+static bool game_is_ui_shell() { return false; }
+static long user_interface_find_menu_character(const s_player_appearance *) { return 0; }
+static object_datum *object_get(long) { return &g_active_object; }
+static void object_get_orientation(long, real_vector3d *fwd, real_vector3d *) {
+    if (fwd) {
+        fwd->i = 1.0f;
+        fwd->j = 0.0f;
+        fwd->k = 0.0f;
+    }
+}
+static void object_set_position_direct(long, const real_point3d *, const real_vector3d *forward,
+                                       const real_vector3d *, const real_vector3d *, bool) {
+    if (forward) g_captured_object_forward = *forward;
+}
+static void render_texture_camera_set_position_and_direction(bool, const real_point3d *position,
+                                                             const real_vector3d *forward,
+                                                             const real_vector3d *up, float fov_deg) {
+    g_captured_cam_pos = *position;
+    g_captured_cam_fwd = *forward;
+    g_captured_cam_up = *up;
+    g_captured_fov_deg = fov_deg;
+}
+
+class c_gui_widget {
+public:
+    long m_name;
+    c_gui_screen_widget *get_parent_screen() { return nullptr; }
+    void assemble_render_data(s_gui_widget_render_data *, const rectangle2d *, e_controller_index, bool, bool, bool) {}
+};
+
+static __forceinline unsigned long c_gui_model_widget_get_pixel_tint(c_gui_widget *, real_argb_color *) {
+    return 0xffffffffu;
+}
+static __forceinline void c_gui_model_widget_set_biped_change_colors(long, e_game_team, const s_player_appearance *) {}
+
+class c_gui_model_widget : public c_gui_widget {
+public:
+    s_runtime_model_widget_definition m_definition;
+    s_player_appearance m_player_appearance;
+    long m_appearance_index;
+    float m_yaw;
+    float m_zoom;
+
+    __forceinline s_runtime_model_widget_element *find_model_element(long key);
+    s_runtime_model_widget_element *get_current_model_element();
+    bool handle_camera_input(float angle_delta, float position_factor);
+    void assemble_render_data(s_gui_widget_render_data *render_data, const rectangle2d *window_bounds,
+                              e_controller_index local_controller_index, bool apply_translation, bool apply_scale,
+                              bool apply_rotation);
+};
+
+// @source source/interface/gui_screens/game_browser/gui_game_browser_search_criteria.cpp|__forceinline s_runtime_model_widget_element *c_gui_model_widget::find_model_element(long key)|}
+// @source source/interface/gui_screens/game_browser/gui_game_browser_search_criteria.cpp|s_runtime_model_widget_element *c_gui_model_widget::get_current_model_element()|}
+// @source source/interface/c_gui_model_widget.cpp|bool c_gui_model_widget::handle_camera_input(float angle_delta, float position_factor)|}
+// @source source/interface/c_gui_model_widget.cpp|static const float k_model_degrees_to_radians = 0.017453292f;|;
+// @source source/interface/c_gui_model_widget.cpp|static const float k_model_minimum_camera_distance = 0.01f;|;
+// @source source/interface/c_gui_model_widget.cpp|static const float k_model_radians_to_degrees = 57.29578f;|;
+// @source source/interface/c_gui_model_widget.cpp|static const float k_model_unit_range = 1.0f;|;
+// @source source/interface/c_gui_model_widget.cpp|static const float k_model_distance_epsilon = 0.0001f;|;
+// @source source/interface/c_gui_model_widget.cpp|void c_gui_model_widget::assemble_render_data(s_gui_widget_render_data *render_data, const rectangle2d *window_bounds,|}
+
+struct simple_light {
+    real_point3d position;
+    float intensity;
+    real_vector3d direction;
+    float diffuse;
+    real_rgb_color color;
+    float exponent;
+    float angle_scale;
+    float angle_offset;
+    float radius_scale;
+    float radius_offset;
+    float radius_squared;
+};
+
+struct c_lights_view {
+    static void initialize_simple_light(simple_light *light, real_point3d position, real_rgb_color color,
+                                        float intensity, float radius, real_vector3d direction, float angle,
+                                        float exponent, float diffuse);
+};
+
+// @source source/render/render_lights.cpp|void c_lights_view::initialize_simple_light(simple_light *light, real_point3d position, real_rgb_color color,|}
+
+// Pointer-free POD ABI for Rust/WASM callers.
+struct PreviewPoseElementPod {
+    int identifier;
+    float field_of_view;
+    float lower;
+    float upper;
+    float scale;
+    float height_lower;
+    float height_upper;
+    float height_scale;
+    float rotation_scale;
+    unsigned int distance_fn_len;
+    unsigned int height_fn_len;
+    unsigned char distance_fn_bytes[96];
+    unsigned char height_fn_bytes[96];
+};
+
+struct PreviewPoseStatePod {
+    int model_choice;
+    float yaw;
+    float zoom;
+    PreviewPoseElementPod elements[2];
+};
+
+struct PreviewPoseRenderPod {
+    float camera_position[3];
+    float camera_forward[3];
+    float camera_up[3];
+    float object_forward[3];
+    float fov_rad;
+    float fov_deg;
+    float yaw;
+    float zoom;
+};
+
+struct PreviewSimpleLightPod {
+    float position[3];
+    float intensity;
+    float direction[3];
+    float diffuse;
+    float color[3];
+    float exponent;
+    float angle_scale;
+    float angle_offset;
+    float radius_scale;
+    float radius_offset;
+    float radius_squared;
+};
+
+static void bind_widget_from_pod(c_gui_model_widget *w, c_function_definition dist_fns[2],
+                                 c_function_definition height_fns[2], const PreviewPoseStatePod *pod) {
+    w->m_name = 0;
+    w->m_appearance_index = -1;
+    w->m_player_appearance.primary_color = 0;
+    w->m_player_appearance.secondary_color = 0;
+    w->m_player_appearance.tertiary_color = 0;
+    w->m_player_appearance.player_model_choice = (signed char)pod->model_choice;
+    w->m_yaw = pod->yaw;
+    w->m_zoom = pod->zoom;
+    for (int i = 0; i < 2; ++i) {
+        const PreviewPoseElementPod &src = pod->elements[i];
+        s_runtime_model_widget_element &dst = w->m_definition.elements[i];
+        dst.identifier = src.identifier;
+        dst.field_of_view = src.field_of_view;
+        dst.lower = src.lower;
+        dst.upper = src.upper;
+        dst.scale = src.scale;
+        dst.height_lower = src.height_lower;
+        dst.height_upper = src.height_upper;
+        dst.height_scale = src.height_scale;
+        dst.rotation_scale = src.rotation_scale;
+        if (src.distance_fn_len > 0) {
+            dist_fns[i].m_data.size = (long)src.distance_fn_len;
+            dist_fns[i].m_data.address = src.distance_fn_bytes;
+            dst.distance_function = &dist_fns[i];
+        } else {
+            dst.distance_function = nullptr;
+        }
+        if (src.height_fn_len > 0) {
+            height_fns[i].m_data.size = (long)src.height_fn_len;
+            height_fns[i].m_data.address = src.height_fn_bytes;
+            dst.height_function = &height_fns[i];
+        } else {
+            dst.height_function = nullptr;
+        }
+    }
+}
+
+extern "C" void h3_preview_pose_handle_input(PreviewPoseStatePod *state, float angle_delta, float position_factor,
+                                             float console_frames) {
+    c_gui_model_widget widget;
+    c_function_definition dist_fns[2];
+    c_function_definition height_fns[2];
+    bind_widget_from_pod(&widget, dist_fns, height_fns, state);
+    g_console_frames = console_frames;
+    widget.handle_camera_input(angle_delta, position_factor);
+    state->yaw = widget.m_yaw;
+    state->zoom = widget.m_zoom;
+}
+
+extern "C" void h3_preview_pose_assemble(const PreviewPoseStatePod *state, const float *bounding_center,
+                                         PreviewPoseRenderPod *out) {
+    c_gui_model_widget widget;
+    c_function_definition dist_fns[2];
+    c_function_definition height_fns[2];
+    bind_widget_from_pod(&widget, dist_fns, height_fns, state);
+    g_active_object.bounding_center.x = bounding_center[0];
+    g_active_object.bounding_center.y = bounding_center[1];
+    g_active_object.bounding_center.z = bounding_center[2];
+    s_gui_model_widget_render_data rd;
+    rd.type = 2;
+    rectangle2d wb = {0, 0, 720, 1280};
+    widget.assemble_render_data(&rd, &wb, 0, false, false, false);
+    out->camera_position[0] = g_captured_cam_pos.x;
+    out->camera_position[1] = g_captured_cam_pos.y;
+    out->camera_position[2] = g_captured_cam_pos.z;
+    out->camera_forward[0] = g_captured_cam_fwd.i;
+    out->camera_forward[1] = g_captured_cam_fwd.j;
+    out->camera_forward[2] = g_captured_cam_fwd.k;
+    out->camera_up[0] = g_captured_cam_up.i;
+    out->camera_up[1] = g_captured_cam_up.j;
+    out->camera_up[2] = g_captured_cam_up.k;
+    out->object_forward[0] = g_captured_object_forward.i;
+    out->object_forward[1] = g_captured_object_forward.j;
+    out->object_forward[2] = g_captured_object_forward.k;
+    out->fov_rad = rd.field_of_view;
+    out->fov_deg = g_captured_fov_deg;
+    out->yaw = widget.m_yaw;
+    out->zoom = widget.m_zoom;
+}
+
+extern "C" float h3_preview_pose_eval_function(const unsigned char *fn_bytes, unsigned int fn_len, float input,
+                                               float range) {
+    c_function_definition fn;
+    fn.m_data.size = (long)fn_len;
+    fn.m_data.address = fn_bytes;
+    return fn.evaluate_scalar(input, range);
+}
+
+extern "C" void h3_preview_pose_init_simple_light(PreviewSimpleLightPod *out, const float *position, const float *color,
+                                                  float intensity, float radius, const float *direction, float angle,
+                                                  float exponent, float diffuse) {
+    simple_light sl;
+    real_point3d p = {position[0], position[1], position[2]};
+    real_rgb_color c = {color[0], color[1], color[2]};
+    real_vector3d d = {direction[0], direction[1], direction[2]};
+    c_lights_view::initialize_simple_light(&sl, p, c, intensity, radius, d, angle, exponent, diffuse);
+    out->position[0] = sl.position.x;
+    out->position[1] = sl.position.y;
+    out->position[2] = sl.position.z;
+    out->intensity = sl.intensity;
+    out->direction[0] = sl.direction.i;
+    out->direction[1] = sl.direction.j;
+    out->direction[2] = sl.direction.k;
+    out->diffuse = sl.diffuse;
+    out->color[0] = sl.color.red;
+    out->color[1] = sl.color.green;
+    out->color[2] = sl.color.blue;
+    out->exponent = sl.exponent;
+    out->angle_scale = sl.angle_scale;
+    out->angle_offset = sl.angle_offset;
+    out->radius_scale = sl.radius_scale;
+    out->radius_offset = sl.radius_offset;
+    out->radius_squared = sl.radius_squared;
+}
+
+} // namespace preview_pose

@@ -1,0 +1,9 @@
+{
+  "name": "halo3-web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@babylonjs/havok": "1.3.14",
+    "ws": "8.23.1"
+  }
+}

@@ -1,0 +1,164 @@
+// Compiled directly from the supplied Halo 3 CHUD and player-control sources:
+//   - source/game/player_control.cpp (action.look.yaw [0, 2*pi) wrapping)
+//   - source/interface/chud/chud.cpp (unit misc state bit 6/7 binoculars gate,
+//     _chud_external_input_facing_yaw, _chud_external_input_facing_pitch,
+//     m_target_distance world-units-to-meters conversion)
+//   - source/interface/chud/chud_definitions.cpp (chud_animation_interpolate_reals)
+//   - source/interface/chud/chud_draw.cpp (chud_draw_round,
+//     chud_apply_widget_animation_definition_template)
+// Isolated in namespace chud_binoculars; compatible with build.rs's @source parser.
+
+namespace chud_binoculars {
+
+struct real_vector3d {
+    float i, j, k;
+};
+struct real_point3d {
+    float x, y, z;
+};
+struct real_euler_angles2d {
+    float yaw, pitch;
+};
+struct s_tag_block {
+    long count;
+    void *address;
+    void *definition;
+};
+
+static __forceinline void *tag_block_get_element_with_size(const s_tag_block *block, long index, long size) {
+    return (char *)block->address + index * size;
+}
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline void vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *out) {
+    out->i = a->x - b->x;
+    out->j = a->y - b->y;
+    out->k = a->z - b->z;
+}
+
+// @source source/interface/chud/chud_definitions.cpp|void chud_animation_interpolate_reals(const float *a, const float *b, float t, float *out, long count)|}
+// @source source/interface/chud/chud_draw.cpp|static __forceinline long chud_draw_round(float value)|}
+
+struct poly_function {
+    const float *coeffs;
+    int len;
+    float evaluate_scalar(float input, float) const {
+        float x = MIN(MAX(input, 0.0f), 1.0f);
+        float acc = 0.0f;
+        for (int i = 0; i < len; ++i) acc = acc * x + coeffs[i];
+        return acc;
+    }
+};
+
+struct s_chud_animation {
+    s_tag_block keyframes;
+    poly_function function;
+};
+
+template <typename t_keyframe>
+static __forceinline t_keyframe *chud_draw_animation_keyframe_get(s_chud_animation *animation, long index) {
+    return (t_keyframe *)tag_block_get_element_with_size(&animation->keyframes, index, (long)sizeof(t_keyframe));
+}
+
+struct vec4_value {
+    float n[4];
+};
+struct vec4_keyframe {
+    long time_offset_ms;
+    vec4_value value;
+    static __forceinline void initialize_result(vec4_value *out) {
+        out->n[0] = 1.0f;
+        out->n[1] = 1.0f;
+        out->n[2] = 0.0f;
+        out->n[3] = 0.0f;
+    }
+    static __forceinline void lerp(const vec4_value *a, const vec4_value *b, float fraction, vec4_value *out) {
+        chud_animation_interpolate_reals(a->n, b->n, fraction, out->n, 4);
+    }
+};
+
+// @source source/interface/chud/chud_draw.cpp|template <typename t_value, typename t_keyframe>|template void
+
+extern "C" unsigned h3_binoculars_unit_misc_state(long zoom_level, bool weapon_is_zoomable, bool first_person) {
+    struct {
+        bool zoom_unavailable;
+        unsigned active_flags[12];
+    } data{false, {}};
+    auto *update_data = &data;
+    struct {
+        long unit_index;
+    } pl{0};
+    auto *player = &pl;
+    if (!first_person) zoom_level = -1;
+    auto unit_get_current_weapon_verified = [](long) -> long { return 0; };
+    auto weapon_rotate_zoom_level = [weapon_is_zoomable](long, long) -> long { return weapon_is_zoomable ? 0 : -1; };
+// @source source/interface/chud/chud.cpp|update_data->zoom_unavailable = false;|update_data->can_show_action_prompt
+// @source source/interface/chud/chud.cpp|if (update_data->zoom_unavailable)|if (((s_controllers *)g_director_globals)
+    return update_data->active_flags[11];
+}
+
+extern "C" float h3_binoculars_facing_yaw(float yaw) {
+    struct {
+        struct {
+            real_euler_angles2d look;
+        } action;
+    } st{{{yaw, 0.0f}}};
+    auto *state = &st;
+    const float two_pi = 6.283185482f;
+// @source source/game/player_control.cpp|while (state->action.look.yaw < 0.0f)|if (camera.camera)
+    auto chud_player_control_get_facing_angles = [&](long) -> real_euler_angles2d * { return &state->action.look; };
+    long user_index = 0;
+    float result = 0.0f;
+    switch (0) {
+        enum { _chud_external_input_facing_yaw = 0 };
+// @source source/interface/chud/chud.cpp|case _chud_external_input_facing_yaw:|case _chud_external_input_facing_pitch:
+    }
+    return result;
+}
+
+extern "C" float h3_binoculars_facing_pitch(float pitch) {
+    real_euler_angles2d look{0.0f, pitch};
+    auto chud_player_control_get_facing_angles = [&](long) -> real_euler_angles2d * { return &look; };
+    long user_index = 0;
+    float result = 0.0f;
+    switch (0) {
+        enum { _chud_external_input_facing_pitch = 0 };
+// @source source/interface/chud/chud.cpp|case _chud_external_input_facing_pitch:|case _chud_external_input_target_distance:
+    }
+    return result;
+}
+
+extern "C" float h3_binoculars_target_distance(float distance_wu) {
+    if (distance_wu < 0.0f) return -1.0f;
+    real_point3d camera_position{0.0f, 0.0f, 0.0f};
+    real_point3d target_position{distance_wu, 0.0f, 0.0f};
+    real_vector3d offset{};
+    vector_from_points3d(&target_position, &camera_position, &offset);
+    float m_target_height = 0.0f;
+    float m_target_distance = 0.0f;
+// @source source/interface/chud/chud.cpp|m_target_height = (target_position.z - camera_position.z) * 3.048f;|        }
+    (void)m_target_height;
+    return m_target_distance;
+}
+
+extern "C" void h3_binoculars_eval_animation_vec4(float fraction, float period_ms, const float *curve, int curve_len,
+                                                  long t0, const float *v0, long t1, const float *v1, float *out) {
+    vec4_keyframe keys[2]{
+        {t0, {{v0[0], v0[1], v0[2], v0[3]}}},
+        {t1, {{v1[0], v1[1], v1[2], v1[3]}}},
+    };
+    s_chud_animation anim{{2, keys, nullptr}, {curve, curve_len}};
+    float clamped = MIN(MAX(fraction, 0.0f), 1.0f);
+    float time_ms = clamped * period_ms;
+    vec4_value res{};
+    chud_apply_widget_animation_definition_template<vec4_value, vec4_keyframe>(&anim, time_ms, clamped, period_ms,
+                                                                               &res);
+    for (int i = 0; i < 4; ++i) out[i] = res.n[i];
+}
+
+extern "C" long h3_binoculars_round(float value) {
+    return chud_draw_round(value);
+}
+
+} // namespace chud_binoculars

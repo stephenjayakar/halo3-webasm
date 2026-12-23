@@ -1,0 +1,1494 @@
+// Halo 3 infinite-ammo player trait (SWAT & custom gametypes) and its original
+// weapon-specific, age/battery, reload, swap/interrupt, pickup/drop, and CHUD
+// HUD rules compiled directly from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/items/weapon_definition_flags.h: e_weapon_definition_flags
+// - source/game/game_engine.cpp:
+//   game_engine_player_grants_infinite_ammo,
+//   game_engine_player_has_infinite_ammo
+// - source/items/weapons.cpp:
+//   weapon_is_age_based, weapon_get_age, weapon_has_infinite_ammo (depletion check),
+//   weapon_can_be_fired, weapon_can_be_dual_wielded, weapon_age, weapon_report_kill,
+//   weapon_get_rounds_inventory, weapon_take_inventory_rounds,
+//   weapon_magazine_update_reload, weapon_barrel_check_for_reload,
+//   weapons_magazine_state_compatible, weapons_weapon_can_start_reload,
+//   weapon_magazine_start_or_continue_reload, weapon_magazine_update,
+//   weapon_try_and_get_magazine_value, weapon_reloading, weapon_interrupt_reload,
+//   weapon_interrupt_reload_and_clear_timer, weapon_handle_potential_inventory_item,
+//   weapon_steal_goodies, weapons_interface_infinite_age,
+//   weapon_build_weapon_interface_state,
+//   weapon_trigger_update (case 2 charging_age_degeneration block),
+//   weapon_barrel_fire (rounds_loaded decrement + heat/age block)
+// - source/effects/effects.cpp:
+//   effects_weapon_age_external
+// - source/interface/chud/chud.cpp:
+//   c_chud_update_user_data::compute_weapon_update
+// - source/units/units.cpp:
+//   unit_can_pickup_weapon, unit_inventory_drop_weapon
+
+namespace ammo_traits_bridge {
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/items/weapon_definition_flags.h|enum e_weapon_definition_flags|#endif
+
+static constexpr long k_none = -1;
+#define NONE (-1)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+
+static __forceinline bool test_bit(unsigned long mask, long bit) {
+    return ((mask >> bit) & 1ul) != 0;
+}
+static __forceinline bool bit_test(unsigned long mask, long bit) {
+    return ((mask >> bit) & 1ul) != 0;
+}
+
+struct real_point3d {
+    float x, y, z;
+};
+
+struct s_tag_reference {
+    unsigned long group_tag;
+    const char *name;
+    long name_length;
+    long index;
+};
+
+struct s_tag_block {
+    long count_val;
+    void *address;
+    long count() const { return count_val; }
+};
+
+struct s_weapon_magazine_tag_block : s_tag_block {
+    long count;
+};
+
+struct s_magazine_ammunition {
+    short rounds;
+    long definition_index;
+};
+
+struct s_weapon_magazine_definition {
+    unsigned long flags;
+    short rounds_recharged;
+    short rounds_total_initial;
+    short rounds_total_maximum;
+    short rounds_loaded_maximum;
+    short rounds_inventory_maximum;
+    float reload_time;
+    short rounds_reload;
+    float chamber_time;
+    long reload_effect;
+    long chamber_effect;
+    long ammunition_count;
+    s_magazine_ammunition *ammunition;
+};
+
+struct s_weapon_trigger_definition {
+    long flags;
+    short behavior;
+    short primary_barrel;
+    short barrel_index;
+    float charging_age_degeneration;
+    float locked_time;
+};
+
+struct s_weapon_barrel_definition {
+    unsigned long flags;
+    short shots_minimum;
+    short shots_maximum;
+    short magazine_index;
+    short minimum_rounds;
+    short rounds_per_shot;
+    float heat_recovery_threshold; // H3EK: heat generated per round
+    float amount_a;                // H3EK: age generated per round (MP / default)
+    float amount_b;                // H3EK: CAMPAIGN age generated per round
+};
+
+struct s_model_target {
+    long marker_name;
+};
+
+struct s_model_definition {
+    struct {
+        long count;
+        void *address;
+    } targets;
+};
+
+struct s_object_definition {
+    long object_type;
+    s_tag_reference model;
+};
+
+struct s_chud_definition {
+    long rounds_loaded_warning;
+    long rounds_total_warning;
+    long age_warning;
+};
+
+struct unit_definition {
+    long default_team;
+};
+
+struct s_compat_tag_block {
+    long count;
+    void *address;
+};
+
+struct s_weapon_magazines_block : s_compat_tag_block {
+    long count() const { return s_compat_tag_block::count; }
+};
+
+struct s_weapon_def_full {
+    c_flags<e_weapon_definition_flags, unsigned long, 32> m_flags;
+    short reload_interrupt_mode;
+    short tracking_type;
+    float overheated_threshold;
+    float heat_loss_per_second;
+    float overheated_heat_loss_per_second;
+    float heat_recovery_threshold;
+    long overheated_damage_effect;
+    float heat_loss_age_scale;
+    float age_per_round;
+    float campaign_age_per_round;
+    long depleted_effect;
+    long pickup_sound;
+    long ammunition_weapon_definition_index;
+    s_tag_reference chud_interface;
+    s_weapon_magazines_block magazines;
+    long trigger_count;
+    s_weapon_trigger_definition *triggers;
+    long barrel_count;
+    s_weapon_barrel_definition *barrels;
+};
+
+struct s_weapon_magazine {
+    short state;
+    short ticks;
+    short fire_id;
+    short chamber_id;
+    short pending_reload;
+    short rounds_loaded;
+    short rounds_inventory;
+    short rounds_recharge_remainder;
+    short time;
+};
+
+struct s_weapon_trigger {
+    signed char state;
+    unsigned char flags;
+    short timer;
+};
+
+struct s_weapon_barrel {
+    short state_1;
+    short value;
+    unsigned short flags;
+    float fire_time;
+};
+
+struct s_first_person_emulation {
+    struct {
+        void clear() {}
+    } animation_id;
+    float authored_time;
+    long animation_graph_index;
+    long animation_name;
+    long secondary;
+};
+
+struct s_object_core {
+    long definition_index;
+    long parent_object_index;
+    long object_type;
+};
+
+struct s_item_core {
+    s_object_core object;
+    unsigned short inventory_flags;
+    short owner_relation;
+    long unit_object_index;
+};
+
+struct weapon_datum {
+    long definition_index;
+    s_item_core item;
+    c_flags<long, unsigned long, 8> weapon_flags;
+    unsigned short control_flags;
+    short weapon_state;
+    short time_184;
+    float age;
+    float f198;
+    float heat;
+    unsigned char analog_value;
+    long tracked_object_index;
+    long current_state_ticks;
+    s_weapon_magazine magazines[2];
+    s_weapon_trigger triggers[2];
+    s_weapon_barrel barrels[2];
+    s_first_person_emulation first_person_emulation;
+    long weapon_id;
+};
+
+struct s_unit_core {
+    long kind;
+    long actor_index;
+    long player_index;
+    signed char current_weapon_indices[2];
+    signed char desired_weapon_indices[2];
+    long weapon_object_indices[4];
+};
+
+struct unit_datum {
+    s_object_core object;
+    s_unit_core unit;
+};
+
+struct object_datum {
+    long definition_index;
+};
+
+struct weapon_interface_magazine_state {
+    bool active;
+    bool idle;
+    short rounds_loaded;
+    short rounds_loaded_maximum;
+    short rounds_inventory;
+    short rounds_inventory_maximum;
+};
+
+struct weapon_interface_state {
+    float heat;
+    float age;
+    float charge;
+    float analog_value;
+    bool overheated;
+    bool control_flag_1;
+    short magazine_count;
+    weapon_interface_magazine_state magazines[2];
+    bool tracking;
+    bool locking;
+    bool locked;
+    float lock_fraction;
+    real_point3d target_position;
+    bool charged_plasma_pistol;
+};
+
+struct weapon_state {
+    float heat;
+    float age;
+    float analog_value;
+    float overheated;
+    float charge;
+    float rounds_loaded;
+    float rounds_inventory;
+    float rounds_total;
+    float magazine;
+    bool magazine_active;
+    bool control_flag_1;
+    bool tracking;
+    bool locking;
+    bool locked;
+    float lock_fraction;
+    real_point3d target_position;
+    unsigned short active_flags_0;
+    unsigned short active_flags_2;
+    unsigned short active_flags_4;
+    unsigned short active_flags_6;
+    unsigned long flashingFlags;
+};
+
+struct s_aim_assist_targeting_result {
+    long object_index;
+    float lock_amount;
+};
+
+struct s_chud_weapon_slot {
+    long definition_index;
+    long index;
+    weapon_state weapon;
+};
+
+enum e_weapon_addition_method : long {
+    _weapon_addition_method_normal = 0,
+    _weapon_addition_method_force = 1,
+    _weapon_addition_method_dual = 2,
+};
+
+// @source source/units/unit_inventory_types.h|enum e_unit_drop_type|;
+
+struct unit_weapon_pickup_result {
+    bool primary[2];
+    bool backpack[2];
+};
+
+struct s_player_weapon_traits {
+    unsigned char m_infinite_ammo;
+    unsigned char m_weapon_pickup;
+};
+
+struct s_player_traits {
+    s_player_weapon_traits m_weapon_traits;
+};
+
+struct player_datum {
+    s_player_traits traits;
+};
+
+struct s_game_options {
+    long game_mode;
+};
+
+struct s_game_globals {
+    s_game_options options;
+};
+
+struct s_game_time_globals {
+    short ticks_per_second;
+};
+
+enum e_unit_messages : long {
+    _unit_message_idle = 0,
+    _unit_message_reload_finished = 1,
+    _unit_message_overheat_enter,
+};
+
+struct object_marker {
+    struct {
+        real_point3d position;
+    } matrix;
+};
+
+// Runtime scratch tables (single-threaded deterministic simulation).
+static constexpr long k_max_weapons = 8;
+static constexpr long k_max_units = 4;
+
+// Native simulations run on multiple test threads. WASM exports are single-threaded.
+#if defined(__wasm__)
+#define AMMO_CONTEXT static
+#else
+#define AMMO_CONTEXT static thread_local
+#endif
+AMMO_CONTEXT s_game_globals g_game_globals{{2}};
+AMMO_CONTEXT s_game_globals *game_globals = &g_game_globals;
+AMMO_CONTEXT s_game_time_globals g_game_time_globals{30};
+AMMO_CONTEXT s_game_time_globals *game_time_globals = &g_game_time_globals;
+AMMO_CONTEXT bool g_game_engine_active = true;
+AMMO_CONTEXT bool g_game_is_predicted = false;
+AMMO_CONTEXT player_datum g_players[k_max_units];
+AMMO_CONTEXT unit_datum g_units[k_max_units];
+AMMO_CONTEXT unit_datum g_object_views[k_max_weapons + k_max_units];
+AMMO_CONTEXT weapon_datum g_weapons[k_max_weapons];
+AMMO_CONTEXT s_weapon_def_full g_weapon_defs[k_max_weapons];
+AMMO_CONTEXT s_weapon_magazine_definition g_mag_defs[k_max_weapons];
+AMMO_CONTEXT s_weapon_trigger_definition g_trig_defs[k_max_weapons];
+AMMO_CONTEXT s_weapon_barrel_definition g_barrel_defs[k_max_weapons][2];
+AMMO_CONTEXT s_object_definition g_obj_defs[k_max_weapons];
+AMMO_CONTEXT s_chud_definition g_chud_defs[k_max_weapons];
+AMMO_CONTEXT unit_definition g_victim_unit_def{0};
+AMMO_CONTEXT unsigned long g_victim_object_tag = 0;
+
+// Side-effect observability flags captured from the imported routines.
+AMMO_CONTEXT bool g_depleted_effect_triggered = false;
+AMMO_CONTEXT bool g_reload_action_submitted = false;
+AMMO_CONTEXT bool g_reload_finished_called = false;
+AMMO_CONTEXT bool g_reload_interrupted_flag = false;
+AMMO_CONTEXT bool g_charge_released = false;
+AMMO_CONTEXT bool g_ground_item_deleted = false;
+AMMO_CONTEXT bool g_reload_transfer_applied = false;
+AMMO_CONTEXT short g_next_reload_ticks = 0;
+AMMO_CONTEXT short g_next_transfer_ticks = 0;
+AMMO_CONTEXT short g_next_interrupt_ticks = 0;
+AMMO_CONTEXT long g_drop_result_type = -1;
+AMMO_CONTEXT long g_active_chud_slot_def = 0;
+AMMO_CONTEXT float g_active_charge = 0.0f;
+AMMO_CONTEXT bool g_weapon_pickup_allowed = true;
+AMMO_CONTEXT bool g_unit_has_backpack_weapon = false;
+AMMO_CONTEXT bool g_barrel0_can_fire = false;
+AMMO_CONTEXT bool g_barrel1_can_fire = false;
+#undef AMMO_CONTEXT
+
+static void reset_scratch() {
+    g_game_globals.options.game_mode = 2;
+    g_game_time_globals.ticks_per_second = 30;
+    g_game_engine_active = true;
+    g_game_is_predicted = false;
+    memset(g_players, 0, sizeof(g_players));
+    memset(g_units, 0, sizeof(g_units));
+    memset(g_object_views, 0, sizeof(g_object_views));
+    memset(g_weapons, 0, sizeof(g_weapons));
+    memset(g_weapon_defs, 0, sizeof(g_weapon_defs));
+    memset(g_mag_defs, 0, sizeof(g_mag_defs));
+    memset(g_trig_defs, 0, sizeof(g_trig_defs));
+    memset(g_barrel_defs, 0, sizeof(g_barrel_defs));
+    memset(g_obj_defs, 0, sizeof(g_obj_defs));
+    memset(g_chud_defs, 0, sizeof(g_chud_defs));
+    for (long i = 0; i < k_max_units; i++) {
+        g_units[i].unit.player_index = -1;
+        g_units[i].unit.actor_index = -1;
+        g_units[i].unit.current_weapon_indices[0] = -1;
+        g_units[i].unit.current_weapon_indices[1] = -1;
+        g_units[i].unit.desired_weapon_indices[0] = -1;
+        g_units[i].unit.desired_weapon_indices[1] = -1;
+        for (long j = 0; j < 4; j++) g_units[i].unit.weapon_object_indices[j] = -1;
+    }
+    for (long i = 0; i < k_max_weapons; i++) {
+        g_weapons[i].item.object.parent_object_index = -1;
+        g_weapons[i].item.unit_object_index = -1;
+        g_weapons[i].tracked_object_index = -1;
+        g_weapons[i].current_state_ticks = -1;
+        g_weapon_defs[i].depleted_effect = 1;
+        g_weapon_defs[i].pickup_sound = -1;
+        g_weapon_defs[i].ammunition_weapon_definition_index = -1;
+        g_weapon_defs[i].chud_interface.index = i;
+        g_obj_defs[i].object_type = 2; // weapon object type bitmask (1 << 2) == 4
+        g_obj_defs[i].model.index = -1;
+    }
+    g_depleted_effect_triggered = false;
+    g_reload_action_submitted = false;
+    g_reload_finished_called = false;
+    g_reload_interrupted_flag = false;
+    g_charge_released = false;
+    g_ground_item_deleted = false;
+    g_reload_transfer_applied = false;
+    g_next_reload_ticks = 0;
+    g_next_transfer_ticks = 0;
+    g_next_interrupt_ticks = 0;
+    g_drop_result_type = -1;
+    g_active_chud_slot_def = 0;
+    g_active_charge = 0.0f;
+    g_weapon_pickup_allowed = true;
+    g_unit_has_backpack_weapon = false;
+    g_barrel0_can_fire = false;
+    g_barrel1_can_fire = false;
+}
+
+static __forceinline bool current_game_engine_entry() { return g_game_engine_active; }
+static __forceinline s_game_globals *tls_game_globals() { return game_globals; }
+static __forceinline bool game_is_multiplayer() { return g_game_globals.options.game_mode == 2; }
+static __forceinline bool game_is_campaign() { return g_game_globals.options.game_mode == 1; }
+static __forceinline bool game_is_predicted() { return g_game_is_predicted; }
+static __forceinline bool game_simulation_predicted() { return g_game_is_predicted; }
+static __forceinline long game_tick_rate() { return g_game_time_globals.ticks_per_second; }
+static __forceinline long game_seconds_to_ticks_round(float s) {
+    return (long)(s * (float)g_game_time_globals.ticks_per_second + 0.5f);
+}
+
+namespace game_simulation {
+static __forceinline bool game_is_predicted() { return g_game_is_predicted; }
+} // namespace game_simulation
+
+static __forceinline player_datum *player_get(long idx) { return &g_players[idx]; }
+static __forceinline unit_datum *unit_get(long idx) { return &g_units[idx]; }
+static __forceinline weapon_datum *weapon_get(long idx) {
+    if (idx >= 0 && idx < k_max_weapons) return &g_weapons[idx];
+    long u = idx - k_max_weapons;
+    if (u >= 0 && u < k_max_units) return (weapon_datum *)&g_units[u];
+    return &g_weapons[0];
+}
+
+static __forceinline unit_datum *game_engine_object_get_datum(long idx) {
+    if (idx >= 0 && idx < k_max_weapons) {
+        g_object_views[idx].unit.kind = g_weapons[idx].item.owner_relation;
+        g_object_views[idx].unit.actor_index = g_weapons[idx].item.unit_object_index;
+        g_object_views[idx].unit.player_index = -1;
+        return &g_object_views[idx];
+    }
+    long u = idx - k_max_weapons;
+    if (u >= 0 && u < k_max_units) {
+        return &g_units[u];
+    }
+    return &g_units[0];
+}
+
+static __forceinline object_datum *object_get(long idx) {
+    if (idx >= 0 && idx < k_max_weapons) return (object_datum *)&g_weapons[idx];
+    long u = idx - k_max_weapons;
+    if (u >= 0 && u < k_max_units) return (object_datum *)&g_units[u];
+    return (object_datum *)&g_weapons[0];
+}
+
+static __forceinline void *object_get_and_verify_type(long idx, unsigned long) {
+    if (idx >= 0 && idx < k_max_weapons) {
+        g_object_views[idx].object.definition_index = g_weapons[idx].definition_index;
+        return &g_object_views[idx];
+    }
+    return object_get(idx);
+}
+
+static __forceinline void *object_try_and_get_and_verify_type(long idx, unsigned long) {
+    if (idx == 99) return &g_victim_object_tag;
+    if (idx >= 0 && idx < k_max_weapons) return &g_weapons[idx];
+    return nullptr;
+}
+
+static __forceinline s_weapon_def_full *weapon_definition_get(long def_idx) {
+    return &g_weapon_defs[def_idx];
+}
+
+static __forceinline s_weapon_magazine_definition *magazine_definition_get(s_weapon_def_full *def, long mag_idx) {
+    return &((s_weapon_magazine_definition *)def->magazines.address)[mag_idx];
+}
+
+static __forceinline s_weapon_trigger_definition *trigger_definition_get(s_weapon_def_full *def, long trig_idx) {
+    return &def->triggers[trig_idx];
+}
+
+static __forceinline s_weapon_trigger *weapon_get_trigger(weapon_datum *w, long trig_idx) {
+    return &w->triggers[trig_idx];
+}
+
+static __forceinline s_weapon_magazine *weapons_interface_get_magazine(weapon_datum *w, short mag_idx) {
+    return &w->magazines[mag_idx];
+}
+
+static __forceinline s_weapon_magazine *weapons_fire_magazine_get(weapon_datum *w, short mag_idx) {
+    return &w->magazines[mag_idx];
+}
+
+static __forceinline long weapons_interface_get_rounds_loaded(long weapon_index, short mag_idx) {
+    return weapon_get(weapon_index)->magazines[mag_idx].rounds_loaded;
+}
+
+static __forceinline bool weapons_interface_magazine_is_busy(long weapon_index, short mag_idx) {
+    return weapon_get(weapon_index)->magazines[mag_idx].state != 0;
+}
+
+static __forceinline void *tag_block_get_element_with_size(const s_compat_tag_block *block, long index, unsigned long size) {
+    return (unsigned char *)block->address + (unsigned long)index * size;
+}
+
+// TAG_GET dispatcher for the four tag groups touched by the imported routines.
+static __forceinline const void *ammo_tag_get(unsigned long group, long index) {
+    switch (group) {
+    case 'weap': return &g_weapon_defs[index];
+    case 'obje': return &g_obj_defs[index];
+    case 'chdt': return &g_chud_defs[index];
+    case 'unit': return &g_victim_unit_def;
+    default: return &g_weapon_defs[index];
+    }
+}
+#define TAG_GET(group, type, index) ((type *)ammo_tag_get((group), (index)))
+
+// Lightweight no-op / observability hooks for engine side effects outside ammo math.
+static __forceinline void weapon_set_state_update_timer(long) {}
+static __forceinline void simulation_action_weapon_state_update(long) {}
+static __forceinline void object_wake(long) {}
+static __forceinline long weapon_get_effect_object_index(long w) { return w; }
+static __forceinline void object_set_model_state_property_per_region(long, long, long, long, bool) {}
+static __forceinline long weapon_effect_new(long, long, long def_idx, float, float) {
+    if (def_idx != -1) g_depleted_effect_triggered = true;
+    return -1;
+}
+static __forceinline void weapon_set_state(long w, long state, bool) {
+    weapon_get(w)->weapon_state = (short)state;
+}
+static __forceinline void weapon_trigger_recover(long w, short ti, bool) {
+    weapon_get(w)->triggers[ti].state = 0;
+    weapon_get(w)->triggers[ti].timer = 0;
+}
+static __forceinline void weapon_barrel_recover(long w, short bi, bool) {
+    weapon_get(w)->barrels[bi].state_1 = 0;
+}
+static __forceinline void weapon_trigger_release_charge(long w, short ti) {
+    weapon_get(w)->triggers[ti].state = 0;
+    g_charge_released = true;
+}
+static __forceinline void weapon_stop_first_person_sound(long, long, bool) {}
+static __forceinline void weapon_send_message_to_unit(long, e_unit_messages) {}
+static __forceinline bool weapon_is_charged_plasma_pistol(long w, bool any_state) {
+    weapon_datum *wp = weapon_get(w);
+    s_weapon_def_full *def = weapon_definition_get(wp->definition_index);
+    return def->trigger_count > 0 && (any_state || wp->triggers[0].state == 2) && def->triggers[0].behavior == 2;
+}
+static __forceinline float weapon_trigger_get_charged_fraction(long, short) { return g_active_charge; }
+static __forceinline bool weapon_tracked_on_something_trackable(long, long *, char *) { return false; }
+static __forceinline long object_get_markers_by_string_id(long, long, object_marker *, long) { return 0; }
+static __forceinline bool weapons_aim_assist_targeting_is_valid_for_plasma_pistol_lock(const s_aim_assist_targeting_result *) {
+    return false;
+}
+static __forceinline long object_get_type(long) { return 0; }
+static __forceinline bool weapons_can_fire_unit_is_boosting(long) { return false; }
+static __forceinline bool weapon_barrel_can_fire(long, short barrel_index, bool) {
+    return barrel_index == 0 ? g_barrel0_can_fire : g_barrel1_can_fire;
+}
+static __forceinline bool weapon_submit_reload_action(long, short, bool) {
+    g_reload_action_submitted = true;
+    return true;
+}
+static __forceinline bool weapons_owner_submit_reload_action(long w, short m, bool f) {
+    return weapon_submit_reload_action(w, m, f);
+}
+static __forceinline void weapon_magazine_set_state(long w, short m, short state) {
+    s_weapon_magazine *mag = &weapon_get(w)->magazines[m];
+    mag->state = state;
+    if (state == 0 || state == 5) {
+        mag->ticks = 0;
+        mag->fire_id = -1;
+        mag->chamber_id = -1;
+        weapon_get(w)->weapon_state = 0;
+    } else if (state == 1 || state == 3) {
+        mag->ticks = g_next_reload_ticks;
+        mag->fire_id = g_next_transfer_ticks;
+        mag->chamber_id = g_next_transfer_ticks;
+        mag->time = g_next_interrupt_ticks;
+    } else if (state == 2) {
+        mag->ticks = g_next_reload_ticks;
+        mag->fire_id = -1;
+        mag->chamber_id = -1;
+    } else if (state == 4) {
+        mag->ticks = g_next_reload_ticks;
+        mag->fire_id = -1;
+        weapon_get(w)->weapon_state = 0;
+    }
+}
+static __forceinline void weapon_magazine_finish_reload(long w, short m, bool interrupted) {
+    g_reload_finished_called = true;
+    g_reload_interrupted_flag = interrupted;
+    weapon_magazine_set_state(w, m, 5);
+}
+static __forceinline void weapon_magazine_start_chamber(long w, short m) {
+    weapon_magazine_set_state(w, m, 0);
+}
+static __forceinline void weapon_reset(long w) {
+    weapon_datum *wp = weapon_get(w);
+    s_weapon_def_full *def = weapon_definition_get(wp->definition_index);
+    for (long i = 0; i < def->trigger_count; i++) {
+        wp->triggers[i].state = 0;
+        wp->triggers[i].timer = 0;
+    }
+    for (short m = 0; m < def->magazines.s_compat_tag_block::count; m++) {
+        weapon_magazine_set_state(w, m, 0);
+    }
+}
+static __forceinline void object_delete(long) { g_ground_item_deleted = true; }
+static __forceinline void simulation_request_projectile_supercombine(long) {}
+static __forceinline long player_get_first_output_user(long) { return -1; }
+static __forceinline void unspatialized_impulse_sound_new(long, float) {}
+static __forceinline void projectile_play_pickup_sound(long, long) {}
+static __forceinline void simulation_action_pickup_ammo(long, long, long, short) {}
+static __forceinline void simulation_action_object_update(long, unsigned long) {}
+
+// Helpers for units.cpp::unit_can_pickup_weapon and unit_inventory_drop_weapon.
+static constexpr unsigned long _units_pickup_object_mask_unit = 1;
+static constexpr unsigned long _units_pickup_object_mask_weapon = 2;
+static constexpr unsigned long _units_pickup_weapon_tag = 'weap';
+
+static __forceinline bool unit_can_use_weapon_in_seat(long, long, long) { return true; }
+static __forceinline void *units_pickup_object_get_and_verify_type(long idx, unsigned long mask) {
+    if (mask == _units_pickup_object_mask_unit) {
+        long u = idx >= k_max_weapons ? idx - k_max_weapons : idx;
+        return &g_units[u];
+    }
+    return &g_weapons[idx];
+}
+static __forceinline void *units_pickup_tag_get(unsigned long, long def_idx) {
+    return &g_weapon_defs[def_idx];
+}
+static __forceinline bool units_pickup_game_is_multiplayer() { return game_is_multiplayer(); }
+static __forceinline bool units_pickup_weapon_can_be_dual_wielded(long w) {
+    s_weapon_def_full *def = weapon_definition_get(weapon_get(w)->definition_index);
+    return def->m_flags.test(_weapon_definition_can_be_dual_wielded) ||
+           def->m_flags.test(_weapon_definition_can_only_be_dual_wielded);
+}
+static __forceinline bool units_pickup_weapon_can_only_be_dual_wielded(long w) {
+    s_weapon_def_full *def = weapon_definition_get(weapon_get(w)->definition_index);
+    return def->m_flags.test(_weapon_definition_can_only_be_dual_wielded);
+}
+static __forceinline bool units_pickup_weapon_must_be_readied(long w) {
+    return weapon_definition_get(weapon_get(w)->definition_index)->m_flags.test(_weapon_definition_must_be_readied);
+}
+static __forceinline long unit_inventory_try_get_weapon(long u_idx, signed char slot) {
+    if (slot < 0 || slot >= 4) return NONE;
+    long u = u_idx >= k_max_weapons ? u_idx - k_max_weapons : u_idx;
+    return g_units[u].unit.weapon_object_indices[slot];
+}
+static __forceinline long unit_get_current_backpack_weapon(long) {
+    return g_unit_has_backpack_weapon ? 0 : NONE;
+}
+static __forceinline void player_approve_pickup_weapon(long, long, unit_weapon_pickup_result *) {}
+static __forceinline bool units_pickup_game_engine_allow_weapon_pickup(long, long) {
+    return g_weapon_pickup_allowed;
+}
+static __forceinline void unit_inventory_set_weapon_index(long u_idx, short inv_idx, long val, e_unit_drop_type dt) {
+    long u = u_idx >= k_max_weapons ? u_idx - k_max_weapons : u_idx;
+    g_units[u].unit.weapon_object_indices[inv_idx] = val;
+    g_drop_result_type = (long)dt;
+}
+static __forceinline long unit_weapon_next_index(long, long, signed char, long) { return NONE; }
+
+// ---- Direct @source Imports from game_engine.cpp ----
+
+// @source source/game/game_engine.cpp|bool game_engine_player_grants_infinite_ammo(long player_index)|}
+// @source source/game/game_engine.cpp|bool game_engine_player_has_infinite_ammo(long object_index)|}
+
+// Redirect global-qualified calls inside weapons.cpp/effects.cpp/chud.cpp to our namespace.
+#define weapon_definition s_weapon_def_full
+#define s_tag_block s_compat_tag_block
+#define game_engine_player_has_infinite_ammo ammo_traits_bridge::game_engine_player_has_infinite_ammo
+#define weapon_magazine_set_state ammo_traits_bridge::weapon_magazine_set_state
+#define weapon_trigger_get_charged_fraction ammo_traits_bridge::weapon_trigger_get_charged_fraction
+#define weapon_tracked_on_something_trackable ammo_traits_bridge::weapon_tracked_on_something_trackable
+#define weapon_interrupt_reload h3_ammo_internal_weapon_interrupt_reload
+#define weapon_interrupt_reload_and_clear_timer h3_ammo_internal_weapon_interrupt_reload_and_clear_timer
+
+// ---- Direct @source Imports from items/weapons.cpp ----
+
+// @source source/items/weapons.cpp|bool weapon_is_age_based(long definition_index)|}
+// @source source/items/weapons.cpp|float weapon_get_age(long object_index)|}
+// @source source/items/weapons.cpp|bool weapon_has_infinite_ammo(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_can_be_fired(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_can_be_dual_wielded(long weapon_index)|}
+// @source source/items/weapons.cpp|void weapon_age(long weapon_index, float age_delta)|}
+// @source source/items/weapons.cpp|void weapon_report_kill(long weapon_index, long victim_index)|}
+// @source source/items/weapons.cpp|long weapon_get_rounds_inventory(long datum_index, long slot, bool exclude_linked)|}
+// @source source/items/weapons.cpp|bool weapon_take_inventory_rounds(long weapon_index, long magazine_index, long round_count)|}
+// @source source/items/weapons.cpp|void weapon_magazine_update_reload(long weapon_index, short magazine_index)|}
+// @source source/items/weapons.cpp|bool weapon_barrel_check_for_reload(long weapon_index, long barrel_index)|}
+// @source source/items/weapons.cpp|static __forceinline bool weapons_magazine_state_compatible(short current, short target)|}
+// @source source/items/weapons.cpp|static __forceinline bool weapons_weapon_can_start_reload(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_magazine_start_or_continue_reload(long weapon_index, short magazine_index)|}
+// @source source/items/weapons.cpp|bool weapon_magazine_update(long weapon_index, long magazine_index)|}
+// @source source/items/weapons.cpp|bool weapon_try_and_get_magazine_value(long object_index, short slot_index, short *value)|}
+// @source source/items/weapons.cpp|bool weapon_reloading(long weapon_index, long magazine_index, short *rounds_reloaded)|}
+// @source source/items/weapons.cpp|extern "C" void weapon_interrupt_reload(long weapon_index, bool reload_magazines)|}
+// @source source/items/weapons.cpp|extern "C" void weapon_interrupt_reload_and_clear_timer(long weapon_index, long unused, bool clear_timer)|}
+// @source source/items/weapons.cpp|bool weapon_handle_potential_inventory_item(long weapon_index, long item_index, long unit_index, long player_index,|}
+// @source source/items/weapons.cpp|void weapon_steal_goodies(long weapon_index, long victim_weapon_index)|}
+// @source source/items/weapons.cpp|static const float weapons_interface_infinite_age =|;
+// @source source/items/weapons.cpp|void weapon_build_weapon_interface_state(long weapon_index, weapon_interface_state *__restrict state)|}
+
+// Direct @source import of trigger case 2 charged-hold age degeneration block.
+static bool step_charged_hold_age_impl(long weapon_index, short trigger_index) {
+    weapon_datum *weapon = weapon_get(weapon_index);
+    s_weapon_def_full *definition = weapon_definition_get(weapon->definition_index);
+    s_weapon_trigger_definition *trigger_definition = trigger_definition_get(definition, trigger_index);
+    s_weapon_trigger *trigger = weapon_get_trigger(weapon, trigger_index);
+    bool result = false;
+// @source source/items/weapons.cpp|if (trigger_definition->charging_age_degeneration > 0.0f &&|block
+    return result;
+}
+
+// Direct @source import of weapon_barrel_fire rounds_loaded decrement + heat/age block.
+static bool fire_barrel_impl(long weapon_index, short barrel_index, bool first_shot, bool force) {
+    weapon_datum *weapon = weapon_get(weapon_index);
+    s_weapon_def_full *definition = weapon_definition_get(weapon->definition_index);
+    s_weapon_barrel_definition *barrel_definition = &definition->barrels[barrel_index];
+    s_weapon_barrel *barrel = &weapon->barrels[barrel_index];
+    long owner_unit_index = weapon->item.unit_object_index;
+    long rounds = barrel_definition->minimum_rounds;
+    long extra_shots = 0;
+    bool fired = false;
+    (void)extra_shots;
+// @source source/items/weapons.cpp|if (barrel_definition->magazine_index != -1)|if (fired)
+    if (fired) {
+// @source source/items/weapons.cpp|weapon->heat += barrel_definition->heat_recovery_threshold;|weapon_set_state(weapon_index, barrel_index ? 2 : 1, false);
+    }
+    return fired;
+}
+
+// ---- Direct @source Import from effects/effects.cpp ----
+
+// @source source/effects/effects.cpp|static __forceinline bool effects_weapon_age_external(long weapon_index)|}
+
+// ---- Direct @source Import from interface/chud/chud.cpp ----
+
+class c_chud_update_user_data {
+public:
+    s_chud_weapon_slot definitions[5];
+    unsigned long autoaim_flags;
+    float zoom_level;
+    void compute_weapon_update(long weapon_index, long slot, const s_aim_assist_targeting_result *targeting);
+};
+
+// @source source/interface/chud/chud.cpp|void c_chud_update_user_data::compute_weapon_update(long weapon_index, long slot,|}
+
+// ---- Direct @source Imports from units/units.cpp ----
+
+static __forceinline bool units_pickup_weapon_is_age_based(long weapon_index) {
+    return weapon_is_age_based(weapon_get(weapon_index)->definition_index);
+}
+static __forceinline float units_pickup_weapon_get_age(long weapon_index) {
+    return weapon_get_age(weapon_index);
+}
+
+// @source source/units/units.cpp|bool unit_can_pickup_weapon(long unit_index, long weapon_index, e_weapon_addition_method mode,|}
+// @source source/units/units.cpp|void unit_inventory_drop_weapon(long unit_index, short inventory_index, e_unit_drop_type drop_type, bool p3)|}
+
+// Run the original weapon_update thermal pass before processing the trigger.
+// A beam can keep its barrel active across multiple ticks. In that interval
+// the game leaves its heat at the threshold and keeps the scope up.
+struct HeatStep {
+    float seconds;
+    bool unzoom = false;
+    float game_tick_length() const { return seconds; }
+    static long weapon_owner_unit_index_get(long w) { return weapon_get(w)->item.unit_object_index; }
+    void unit_unzoom(long, bool) { unzoom = true; }
+    // Visual damage responses remain in the presentation layer.
+    static void damage_effect_new_on_weapon(long, long) {}
+    void step(long weapon_index) {
+        auto *weapon = weapon_get(weapon_index);
+        auto *definition = weapon_definition_get(weapon->definition_index);
+// @source source/items/weapons.cpp|if (weapon->heat > 0.0f)|if (weapon->weapon_flags.test(1) && !weapon->weapon_flags.test(2))
+                // The intervening block submits the first-person exit
+                // animation. It does not change heat or the overheat gate.
+            }
+// @source source/items/weapons.cpp|if (weapon->weapon_flags.test(1) && weapon->heat < definition->heat_recovery_threshold)|block
+        }
+    }
+};
+
+#undef weapon_interrupt_reload_and_clear_timer
+#undef weapon_interrupt_reload
+#undef weapon_tracked_on_something_trackable
+#undef weapon_trigger_get_charged_fraction
+#undef weapon_magazine_set_state
+#undef game_engine_player_has_infinite_ammo
+#undef s_tag_block
+#undef weapon_definition
+#undef TAG_GET
+#undef MIN
+#undef MAX
+#undef NONE
+
+// ---- C ABI POD Structs ----
+
+struct AmmoWeaponSpecC {
+    unsigned int weapon_flags;
+    short reload_interrupt_mode; // H3EK weapon_type (0=normal, 1=shotgun, 2=needler, 3=pp, 4=pr, 5=rl, 6=sword, 7=laser)
+    short tracking_type;
+    int definition_id;
+    int has_magazine;
+    unsigned int mag_flags;
+    short rounds_recharged;
+    short rounds_total_initial;
+    short rounds_total_maximum;
+    short rounds_loaded_maximum;
+    short rounds_inventory_maximum;
+    short rounds_reload;
+    int barrel_count;
+    unsigned int barrel_flags[2];
+    short barrel_magazine_index[2];
+    short barrel_minimum_rounds[2]; // H3EK rounds_per_shot
+    short barrel_rounds_per_shot[2]; // H3EK minimum_rounds_loaded
+    short barrel_shots_minimum[2];
+    float barrel_age_per_round[2];
+    float barrel_campaign_age_per_round[2];
+    float barrel_heat_per_round[2];
+    int trigger_count;
+    short trigger_behavior;
+    short _pad0;
+    float charging_age_degeneration;
+    float external_aging_amount;
+    float campaign_external_aging_amount;
+    float heat_loss_age_scale;
+    float overheated_threshold;
+    int chud_rounds_loaded_warning;
+    int chud_rounds_total_warning;
+    int chud_age_warning;
+};
+
+struct AmmoWeaponStateC {
+    int rounds_loaded;
+    int rounds_inventory;
+    float age;
+    float heat;
+    unsigned char overheated;
+    unsigned char owner_held;
+    unsigned char player_owned;
+    unsigned char multiplayer;
+    unsigned char infinite_ammo_setting; // 0=unchanged, 1=disabled, 2=enabled
+    unsigned char weapon_pickup_allowed;
+    unsigned char game_engine_active;
+    unsigned char _pad0;
+    short magazine_state;
+    short magazine_ticks;
+    short magazine_fire_id;
+    short magazine_pending_reload;
+    short trigger_state;
+    unsigned char trigger_flags;
+    unsigned char _pad1;
+    short barrel_active_shots[2];
+    unsigned short control_flags;
+    short weapon_state;
+    short time_184;
+    int linked_rounds_inventory; // >0 when holding identical dual-wield weapon with shared reserve
+};
+
+struct AmmoMagazineStepOutC {
+    int updated;
+    int reload_submitted;
+    int reload_finished;
+    int reload_interrupted;
+};
+
+struct AmmoPickupResultC {
+    int can_pickup;
+    unsigned char primary[2];
+    unsigned char backpack[2];
+};
+
+struct AmmoHudStateC {
+    short rounds_loaded;
+    short rounds_loaded_max;
+    short rounds_inventory_raw; // -1 when game_engine_player_has_infinite_ammo
+    short rounds_inventory_max;
+    float rounds_total_chud;    // 3.402823466e38f when infinite, else (float)rounds_inventory
+    float age_chud;             // 3.402823466e38f when infinite, else (1 - age) * 100
+    float heat;
+    float overheated;
+    unsigned int flashing_flags;
+    unsigned char infinite_reserve;
+    unsigned char infinite_age;
+    unsigned char magazine_active;
+    unsigned char _pad0;
+};
+
+static void load_spec(long slot, const AmmoWeaponSpecC &s) {
+    s_weapon_def_full &def = g_weapon_defs[slot];
+    def.m_flags.set_unsafe(s.weapon_flags);
+    def.reload_interrupt_mode = s.reload_interrupt_mode;
+    def.tracking_type = s.tracking_type;
+    def.overheated_threshold = s.overheated_threshold;
+    def.heat_loss_age_scale = s.heat_loss_age_scale;
+    def.age_per_round = s.external_aging_amount;
+    def.campaign_age_per_round = s.campaign_external_aging_amount;
+    def.depleted_effect = 1;
+    def.pickup_sound = -1;
+    def.ammunition_weapon_definition_index = -1;
+    def.chud_interface.index = slot;
+
+    s_weapon_magazine_definition &m = g_mag_defs[slot];
+    m.flags = s.mag_flags;
+    m.rounds_recharged = s.rounds_recharged;
+    m.rounds_total_initial = s.rounds_total_initial;
+    m.rounds_total_maximum = s.rounds_total_maximum;
+    m.rounds_loaded_maximum = s.rounds_loaded_maximum;
+    m.rounds_inventory_maximum = s.rounds_inventory_maximum;
+    m.reload_time = 0.0f;
+    m.rounds_reload = s.rounds_reload;
+    m.chamber_time = 0.0f;
+    m.reload_effect = -1;
+    m.chamber_effect = -1;
+    m.ammunition_count = 0;
+    m.ammunition = nullptr;
+
+    def.magazines.s_compat_tag_block::count = s.has_magazine ? 1 : 0;
+    def.magazines.s_compat_tag_block::address = &g_mag_defs[slot];
+
+    s_weapon_trigger_definition &t = g_trig_defs[slot];
+    t.flags = 0;
+    t.behavior = s.trigger_behavior;
+    t.primary_barrel = 0;
+    t.barrel_index = s.barrel_count > 1 ? 1 : -1;
+    t.charging_age_degeneration = s.charging_age_degeneration;
+    t.locked_time = 0.0f;
+    def.trigger_count = s.trigger_count > 0 ? 1 : 0;
+    def.triggers = &g_trig_defs[slot];
+
+    long bc = s.barrel_count < 0 ? 0 : (s.barrel_count > 2 ? 2 : s.barrel_count);
+    def.barrel_count = bc;
+    def.barrels = g_barrel_defs[slot];
+    for (long i = 0; i < bc; i++) {
+        s_weapon_barrel_definition &b = g_barrel_defs[slot][i];
+        b.flags = s.barrel_flags[i];
+        b.shots_minimum = s.barrel_shots_minimum[i];
+        b.shots_maximum = s.barrel_shots_minimum[i];
+        b.magazine_index = s.barrel_magazine_index[i];
+        b.minimum_rounds = s.barrel_minimum_rounds[i];
+        b.rounds_per_shot = s.barrel_rounds_per_shot[i];
+        b.heat_recovery_threshold = s.barrel_heat_per_round[i];
+        b.amount_a = s.barrel_age_per_round[i];
+        b.amount_b = s.barrel_campaign_age_per_round[i];
+    }
+
+    g_chud_defs[slot].rounds_loaded_warning = s.chud_rounds_loaded_warning;
+    g_chud_defs[slot].rounds_total_warning = s.chud_rounds_total_warning;
+    g_chud_defs[slot].age_warning = s.chud_age_warning;
+}
+
+static void load_weapon_state(long wslot, long def_slot, long owner_unit_slot, const AmmoWeaponStateC &st, bool setup_linked) {
+    g_game_globals.options.game_mode = st.multiplayer ? 2 : 1;
+    g_game_engine_active = st.game_engine_active != 0;
+    g_weapon_pickup_allowed = st.weapon_pickup_allowed != 0;
+
+    weapon_datum &w = g_weapons[wslot];
+    w.definition_index = def_slot;
+    w.item.object.definition_index = def_slot;
+    w.item.object.object_type = 2;
+    w.item.inventory_flags = st.player_owned ? 2 : 0;
+    w.item.owner_relation = st.owner_held ? 1 : 0;
+    w.item.unit_object_index = st.owner_held ? (k_max_weapons + owner_unit_slot) : -1;
+    w.item.object.parent_object_index = w.item.unit_object_index;
+    w.weapon_flags.set_unsafe(st.overheated ? (1ul << 1) : 0ul);
+    w.control_flags = st.control_flags;
+    w.weapon_state = st.weapon_state;
+    w.time_184 = st.time_184;
+    w.age = st.age;
+    w.heat = st.heat;
+    w.analog_value = 0;
+    w.tracked_object_index = -1;
+    w.current_state_ticks = -1;
+    w.magazines[0].state = st.magazine_state;
+    w.magazines[0].ticks = st.magazine_ticks;
+    w.magazines[0].fire_id = st.magazine_fire_id;
+    w.magazines[0].chamber_id = st.magazine_fire_id;
+    w.magazines[0].pending_reload = st.magazine_pending_reload;
+    w.magazines[0].rounds_loaded = (short)st.rounds_loaded;
+    w.magazines[0].rounds_inventory = (short)st.rounds_inventory;
+    w.magazines[0].rounds_recharge_remainder = 0;
+    w.magazines[0].time = 0;
+    w.triggers[0].state = (signed char)st.trigger_state;
+    w.triggers[0].flags = st.trigger_flags;
+    w.barrels[0].value = st.barrel_active_shots[0];
+    w.barrels[1].value = st.barrel_active_shots[1];
+
+    if (st.owner_held) {
+        unit_datum &u = g_units[owner_unit_slot];
+        u.unit.player_index = st.player_owned ? owner_unit_slot : -1;
+        u.unit.actor_index = -1;
+        u.unit.current_weapon_indices[0] = 0;
+        u.unit.weapon_object_indices[0] = wslot;
+        g_players[owner_unit_slot].traits.m_weapon_traits.m_infinite_ammo = st.infinite_ammo_setting;
+        g_players[owner_unit_slot].traits.m_weapon_traits.m_weapon_pickup = st.weapon_pickup_allowed ? 1 : 2;
+        if (setup_linked && st.linked_rounds_inventory >= 0 && wslot + 1 < k_max_weapons) {
+            long linked_slot = wslot + 1;
+            weapon_datum &lw = g_weapons[linked_slot];
+            lw = w;
+            lw.magazines[0].rounds_inventory = (short)st.linked_rounds_inventory;
+            u.unit.weapon_object_indices[1] = linked_slot;
+            u.unit.current_weapon_indices[1] = 1;
+        }
+    }
+}
+
+static void save_weapon_state(long wslot, AmmoWeaponStateC &st, bool has_linked) {
+    const weapon_datum &w = g_weapons[wslot];
+    st.rounds_loaded = w.magazines[0].rounds_loaded;
+    st.rounds_inventory = w.magazines[0].rounds_inventory;
+    st.age = w.age;
+    st.heat = w.heat;
+    st.overheated = w.weapon_flags.test(1) ? 1 : 0;
+    st.magazine_state = w.magazines[0].state;
+    st.magazine_ticks = w.magazines[0].ticks;
+    st.magazine_fire_id = w.magazines[0].fire_id;
+    st.magazine_pending_reload = w.magazines[0].pending_reload;
+    st.trigger_state = w.triggers[0].state;
+    st.trigger_flags = w.triggers[0].flags;
+    st.weapon_state = w.weapon_state;
+    st.time_184 = w.time_184;
+    if (has_linked && st.linked_rounds_inventory >= 0 && wslot + 1 < k_max_weapons) {
+        st.linked_rounds_inventory = g_weapons[wslot + 1].magazines[0].rounds_inventory;
+    }
+}
+
+} // namespace ammo_traits_bridge
+
+extern "C" int h3_ammo_player_has_infinite_ammo(const ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_weapon_state(0, 0, 0, *st, false);
+    return game_engine_player_has_infinite_ammo(0) ? 1 : 0;
+}
+
+extern "C" int h3_ammo_is_age_based(const ammo_traits_bridge::AmmoWeaponSpecC *spec) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    return weapon_is_age_based(0) ? 1 : 0;
+}
+
+extern "C" float h3_ammo_get_age(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    return weapon_get_age(0);
+}
+
+extern "C" int h3_ammo_is_depleted(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    return weapon_has_infinite_ammo(0) ? 1 : 0;
+}
+
+extern "C" int h3_ammo_can_be_fired(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    return weapon_can_be_fired(0) ? 1 : 0;
+}
+
+extern "C" int h3_ammo_update_heat(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec, ammo_traits_bridge::AmmoWeaponStateC *st,
+    float tick, float cooling, float hot_cooling, float recovery, float age_penalty) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    auto &def = g_weapon_defs[0];
+    def.heat_loss_per_second = cooling;
+    def.overheated_heat_loss_per_second = hot_cooling;
+    def.heat_recovery_threshold = recovery;
+    def.heat_loss_age_scale = age_penalty;
+    g_weapons[0].f198 = st->trigger_state == 2 ? 1.0f : 0.0f;
+    HeatStep update{tick};
+    update.step(0);
+    save_weapon_state(0, *st, false);
+    return update.unzoom;
+}
+
+extern "C" int h3_ammo_apply_age(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    float age_delta) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    weapon_age(0, age_delta);
+    save_weapon_state(0, *st, false);
+    return g_depleted_effect_triggered ? 1 : 0;
+}
+
+extern "C" int h3_ammo_apply_kill_age(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    int victim_default_team) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    g_victim_unit_def.default_team = victim_default_team;
+    g_victim_object_tag = 0;
+    weapon_report_kill(0, 99);
+    save_weapon_state(0, *st, false);
+    return g_depleted_effect_triggered ? 1 : 0;
+}
+
+extern "C" int h3_ammo_apply_external_age(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    bool was_depleted = effects_weapon_age_external(0);
+    save_weapon_state(0, *st, false);
+    return was_depleted ? 1 : 0;
+}
+
+extern "C" int h3_ammo_step_charged_hold_age(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    int tick_hz) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    g_game_time_globals.ticks_per_second = (short)(tick_hz > 0 ? tick_hz : 30);
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    bool changed = step_charged_hold_age_impl(0, 0);
+    save_weapon_state(0, *st, false);
+    if (g_charge_released) return 2;
+    return changed ? 1 : 0;
+}
+
+extern "C" int h3_ammo_fire_barrel(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    int barrel_index,
+    int first_shot,
+    int force,
+    int tick_hz) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    g_game_time_globals.ticks_per_second = (short)(tick_hz > 0 ? tick_hz : 30);
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    if (barrel_index < 0 || barrel_index >= g_weapon_defs[0].barrel_count) return 0;
+    bool fired = fire_barrel_impl(0, (short)barrel_index, first_shot != 0, force != 0);
+    save_weapon_state(0, *st, false);
+    return fired ? 1 : 0;
+}
+
+extern "C" int h3_ammo_barrel_check_for_reload(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st,
+    int barrel_index) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    if (barrel_index < 0 || barrel_index >= g_weapon_defs[0].barrel_count) return 0;
+    return weapon_barrel_check_for_reload(0, barrel_index) ? 1 : 0;
+}
+
+extern "C" int h3_ammo_can_start_or_continue_reload(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    short reload_ticks,
+    short transfer_ticks,
+    short interrupt_ticks) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    g_next_reload_ticks = reload_ticks;
+    g_next_transfer_ticks = transfer_ticks;
+    g_next_interrupt_ticks = interrupt_ticks;
+    if (g_weapon_defs[0].magazines.s_compat_tag_block::count <= 0) return 0;
+    bool ok = weapon_magazine_start_or_continue_reload(0, 0);
+    save_weapon_state(0, *st, true);
+    return ok ? 1 : 0;
+}
+
+extern "C" void h3_ammo_apply_reload_transfer(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    if (g_weapon_defs[0].magazines.s_compat_tag_block::count <= 0) return;
+    weapon_magazine_update_reload(0, 0);
+    save_weapon_state(0, *st, true);
+}
+
+extern "C" int h3_ammo_step_magazine_update(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    int barrel0_firing,
+    int barrel1_firing,
+    int tick_hz,
+    ammo_traits_bridge::AmmoMagazineStepOutC *out) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    g_game_time_globals.ticks_per_second = (short)(tick_hz > 0 ? tick_hz : 30);
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    g_barrel0_can_fire = barrel0_firing != 0;
+    g_barrel1_can_fire = barrel1_firing != 0;
+    if (barrel0_firing) g_weapons[0].control_flags |= (1u << 1);
+    if (barrel1_firing) g_weapons[0].control_flags |= (1u << 2);
+    if (g_weapon_defs[0].magazines.s_compat_tag_block::count <= 0) {
+        if (out) memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    bool updated = weapon_magazine_update(0, 0);
+    save_weapon_state(0, *st, true);
+    if (out) {
+        out->updated = updated ? 1 : 0;
+        out->reload_submitted = g_reload_action_submitted ? 1 : 0;
+        out->reload_finished = g_reload_finished_called ? 1 : 0;
+        out->reload_interrupted = g_reload_interrupted_flag ? 1 : 0;
+    }
+    return updated ? 1 : 0;
+}
+
+extern "C" int h3_ammo_interrupt_reload(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *st,
+    int use_grace_window,
+    int clear_timer,
+    int tick_hz) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    g_game_time_globals.ticks_per_second = (short)(tick_hz > 0 ? tick_hz : 30);
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    if (use_grace_window) {
+        h3_ammo_internal_weapon_interrupt_reload_and_clear_timer(0, 1, clear_timer != 0);
+    } else {
+        h3_ammo_internal_weapon_interrupt_reload(0, false);
+    }
+    save_weapon_state(0, *st, true);
+    return g_reload_finished_called ? 1 : 0;
+}
+
+extern "C" int h3_ammo_pickup_ammo(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *held,
+    ammo_traits_bridge::AmmoWeaponStateC *ground,
+    int ground_is_weapon,
+    int *out_delete_ground) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    g_obj_defs[0].object_type = ground_is_weapon ? 2 : 3;
+    load_weapon_state(0, 0, 0, *held, false);
+    load_weapon_state(2, 0, 1, *ground, false);
+    short picked = 0;
+    weapon_handle_potential_inventory_item(0, 2, k_max_weapons + 0, 0, &picked);
+    save_weapon_state(0, *held, false);
+    save_weapon_state(2, *ground, false);
+    if (out_delete_ground) *out_delete_ground = g_ground_item_deleted ? 1 : 0;
+    return (int)picked;
+}
+
+extern "C" void h3_ammo_steal_goodies(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    ammo_traits_bridge::AmmoWeaponStateC *keeper,
+    ammo_traits_bridge::AmmoWeaponStateC *victim) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *keeper, false);
+    load_weapon_state(2, 0, 1, *victim, false);
+    weapon_steal_goodies(0, 2);
+    save_weapon_state(0, *keeper, false);
+    save_weapon_state(2, *victim, false);
+}
+
+extern "C" int h3_ammo_can_pickup_weapon(
+    const ammo_traits_bridge::AmmoWeaponSpecC *ground_spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *ground_st,
+    const ammo_traits_bridge::AmmoWeaponSpecC *held0_spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *held0_st,
+    const ammo_traits_bridge::AmmoWeaponSpecC *held1_spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *held1_st,
+    int has_backpack_weapon,
+    int is_ai,
+    int multiplayer,
+    int unit_infinite_ammo_setting,
+    int weapon_pickup_allowed,
+    int addition_method,
+    ammo_traits_bridge::AmmoPickupResultC *out) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    g_game_globals.options.game_mode = multiplayer ? 2 : 1;
+    g_game_engine_active = true;
+    g_weapon_pickup_allowed = weapon_pickup_allowed != 0;
+    g_unit_has_backpack_weapon = has_backpack_weapon != 0;
+
+    // Ground weapon at slot 0, def 0.
+    load_spec(0, *ground_spec);
+    AmmoWeaponStateC g_copy = *ground_st;
+    g_copy.owner_held = 0;
+    g_copy.multiplayer = multiplayer ? 1 : 0;
+    g_copy.game_engine_active = 1;
+    load_weapon_state(0, 0, 0, g_copy, false);
+
+    // Unit at unit slot 0 (object index k_max_weapons + 0).
+    unit_datum &u = g_units[0];
+    u.unit.player_index = is_ai ? -1 : 0;
+    u.unit.actor_index = is_ai ? 1 : -1;
+    u.unit.current_weapon_indices[0] = -1;
+    u.unit.current_weapon_indices[1] = -1;
+    g_players[0].traits.m_weapon_traits.m_infinite_ammo = (unsigned char)unit_infinite_ammo_setting;
+    g_players[0].traits.m_weapon_traits.m_weapon_pickup = weapon_pickup_allowed ? 1 : 2;
+
+    if (held0_spec && held0_st) {
+        long def_idx = (held0_spec->definition_id == ground_spec->definition_id) ? 0 : 1;
+        if (def_idx != 0) load_spec(def_idx, *held0_spec);
+        AmmoWeaponStateC h0 = *held0_st;
+        h0.owner_held = 1;
+        h0.multiplayer = multiplayer ? 1 : 0;
+        h0.infinite_ammo_setting = (unsigned char)unit_infinite_ammo_setting;
+        h0.weapon_pickup_allowed = weapon_pickup_allowed ? 1 : 0;
+        h0.game_engine_active = 1;
+        load_weapon_state(2, def_idx, 0, h0, false);
+        u.unit.weapon_object_indices[0] = 2;
+        u.unit.current_weapon_indices[0] = 0;
+    }
+    if (held1_spec && held1_st) {
+        long def_idx = (held1_spec->definition_id == ground_spec->definition_id)
+                           ? 0
+                           : ((held0_spec && held1_spec->definition_id == held0_spec->definition_id) ? 1 : 2);
+        if (def_idx != 0 && !(def_idx == 1 && held0_spec && held0_spec->definition_id != ground_spec->definition_id)) {
+            load_spec(def_idx, *held1_spec);
+        }
+        AmmoWeaponStateC h1 = *held1_st;
+        h1.owner_held = 1;
+        h1.multiplayer = multiplayer ? 1 : 0;
+        h1.infinite_ammo_setting = (unsigned char)unit_infinite_ammo_setting;
+        h1.weapon_pickup_allowed = weapon_pickup_allowed ? 1 : 0;
+        h1.game_engine_active = 1;
+        load_weapon_state(3, def_idx, 0, h1, false);
+        u.unit.weapon_object_indices[1] = 3;
+        u.unit.current_weapon_indices[1] = 1;
+    }
+    // Re-apply inventory slots and player/actor fields after load_weapon_state.
+    u.unit.weapon_object_indices[0] = (held0_spec && held0_st) ? 2 : -1;
+    u.unit.current_weapon_indices[0] = (held0_spec && held0_st) ? 0 : -1;
+    u.unit.weapon_object_indices[1] = (held1_spec && held1_st) ? 3 : -1;
+    u.unit.current_weapon_indices[1] = (held1_spec && held1_st) ? 1 : -1;
+    u.unit.player_index = is_ai ? -1 : 0;
+    u.unit.actor_index = is_ai ? 1 : -1;
+
+    unit_weapon_pickup_result res{};
+    bool ok = unit_can_pickup_weapon(k_max_weapons + 0, 0, (e_weapon_addition_method)addition_method, &res);
+    if (out) {
+        out->can_pickup = ok ? 1 : 0;
+        out->primary[0] = res.primary[0] ? 1 : 0;
+        out->primary[1] = res.primary[1] ? 1 : 0;
+        out->backpack[0] = res.backpack[0] ? 1 : 0;
+        out->backpack[1] = res.backpack[1] ? 1 : 0;
+    }
+    return ok ? 1 : 0;
+}
+
+extern "C" int h3_ammo_drop_weapon_action(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st,
+    int requested_drop_type) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, false);
+    g_units[0].unit.weapon_object_indices[0] = 0;
+    g_units[0].unit.current_weapon_indices[0] = 0;
+    unit_inventory_drop_weapon(0, 0, (e_unit_drop_type)requested_drop_type, false);
+    return (int)g_drop_result_type;
+}
+
+extern "C" void h3_ammo_build_hud_state(
+    const ammo_traits_bridge::AmmoWeaponSpecC *spec,
+    const ammo_traits_bridge::AmmoWeaponStateC *st,
+    float charge,
+    ammo_traits_bridge::AmmoHudStateC *out) {
+    using namespace ammo_traits_bridge;
+    reset_scratch();
+    load_spec(0, *spec);
+    load_weapon_state(0, 0, 0, *st, true);
+    g_active_charge = charge;
+
+    weapon_interface_state iface{};
+    weapon_build_weapon_interface_state(0, &iface);
+
+    c_chud_update_user_data chud{};
+    s_aim_assist_targeting_result targeting{-1, 0.0f};
+    chud.compute_weapon_update(0, 0, &targeting);
+
+    const weapon_state &w = chud.definitions[0].weapon;
+    out->rounds_loaded = iface.magazines[0].rounds_loaded;
+    out->rounds_loaded_max = iface.magazines[0].rounds_loaded_maximum;
+    out->rounds_inventory_raw = iface.magazines[0].rounds_inventory;
+    out->rounds_inventory_max = iface.magazines[0].rounds_inventory_maximum;
+    out->rounds_total_chud = w.rounds_total;
+    out->age_chud = w.age;
+    out->heat = w.heat;
+    out->overheated = w.overheated;
+    out->flashing_flags = (unsigned int)w.flashingFlags;
+    out->infinite_reserve = (iface.magazines[0].rounds_inventory == -1) ? 1 : 0;
+    out->infinite_age = (w.age == weapons_interface_infinite_age) ? 1 : 0;
+    out->magazine_active = w.magazine_active ? 1 : 0;
+    out->_pad0 = 0;
+}

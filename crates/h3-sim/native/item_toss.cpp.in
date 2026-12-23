@@ -1,0 +1,56 @@
+// Handed release and throw vectors from units.cpp. The host owns the item
+// bodies and attachment poses. Keep tag ids, random draws, cone rotation,
+// speed inheritance and clipping in the source's native order.
+#pragma push_macro("TLS_RANDOM_SEED")
+#pragma push_macro("NONE")
+#undef TLS_RANDOM_SEED
+#undef NONE
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+namespace item_toss {
+static constexpr long NONE=-1;
+static const float k_real_zero_storage=k_real_zero;
+static float sine(float a){return h3_sin(a);}
+static float cosine(float a){return h3_cos(a);}
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math_functions.h|    real_vector3d *rotate_vector_about_axis(real_vector3d *vector, const real_vector3d *axis, float sine, float cosine)|}
+static const real_vector3d *const global_random_directions=k_random_direction_table;
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(|}
+// @source source/math/random_math.h|static inline unsigned short random_seed_high_half(|}
+// @source source/math/random_math_range.h|static __forceinline unsigned short _random(|}
+// @source source/math/random_math_range.h|static __forceinline short _random_range(|}
+// @source source/math/random_math_range.h|static __forceinline real_vector3d *_random_direction3d(|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, const char *file,|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, float lower,|}
+// @source source/math/random_math.cpp|union real_vector3d *_random_vector_in_cone3d(|}
+// @source source/units/units.cpp|inline bool limit3d(real_vector3d *vector, float maximum)|}
+// @source source/units/units.cpp|static const float units_toss_maximum_speed =|;
+
+struct Release { int marker; bool randomize; };
+static Release unit_drop_item(int drop_type) {
+// @source source/units/units.cpp|int value = 0;|unit_toss_item(unit_index, object_index, value, 1.0f, flag);
+    return {value,flag};
+}
+
+// No parent physics object after the host detaches the unit.
+static long units_toss_accepted_physics_object(long){return NONE;}
+extern "C" int h3_toss_item(int drop, const real_vector3d *aim,
+                            const real_vector3d *velocity, unsigned long seed, real_vector3d *out) {
+    auto release=unit_drop_item(drop);
+    bool randomize=release.randomize;
+    struct { struct {real_vector3d aiming_vector;} unit; } datum{{*aim}};
+    auto *unit=&datum;
+    long unit_index=0;
+    auto *TLS_RANDOM_SEED=&seed;
+    real_vector3d unit_velocity=*velocity;
+// @source source/units/units.cpp|float velocity_squared = magnitude_squared3d(&unit_velocity);|item->toss_unit_index = unit_index;
+    (void)velocity_squared;
+    *out=toss_velocity;
+    return release.marker;
+}
+}
+#pragma pop_macro("NONE")
+#pragma pop_macro("TLS_RANDOM_SEED")

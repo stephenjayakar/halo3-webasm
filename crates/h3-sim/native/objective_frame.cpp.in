@@ -1,0 +1,136 @@
+// Browser platform view of the selected engine's active objects. One instance
+// per match, passed by address. No pointers can persist between updates.
+// Slots are canonical player indexes (including bots) and never UI indexes.
+namespace match_io {
+struct Zone {
+    int kind;     // e_multiplayer_object_type (14..23); only zones for THIS engine
+    int team;     // 0/1 or 8 neutral
+    int sequence; // authored spawn order
+    int shape;    // e_multiplayer_object_boundary_shape
+    float pos[3], forward[3], up[3];
+    float width, length, positive_height, negative_height;
+    unsigned inside; // player bit mask, original boundary test
+    // Controller outputs. active=0 hidden/inactive, 1 active, 2 contested.
+    int active, owner; // owner -1 neutral
+    float progress;   // 0..1
+};
+struct Player {
+    // Platform inputs. killed_by is -2 for no death, -1 for environment.
+    int team, alive, spawned, killed_by;
+    int interact;   // held interact, timed by player_control
+    int drop;       // switch weapon or otherwise released carried object
+    int vehicle;    // is riding
+    int firing;
+    float pos[3], velocity[3], forward[3], center[3];
+    int score;      // in/out player round score
+    // Controller outputs. Reset/recompute EACH call including initialization.
+    int role;       // 0 default, 1 carrier, 2 VIP, 3 Juggernaut, 4 zombie, 5 last man, 6 alpha zombie
+    int traits;     // bitmask of variant's decoded role traits in merge order
+    int force_team; // -1 unchanged, else team 0/1
+    int enemies;    // -1 default team rules, else enemy bitmask
+};
+struct Item {
+    // Persistent in/out. Platform advances loose body transform for state 3.
+    int kind;       // 0 none, 1 flag, 2 ball, 3 bomb
+    int state;      // 0 absent, 1 at spawn, 2 held, 3 dropped, 4 planted
+    int team;       // 0/1 or 8 neutral
+    int carrier;    // -1 unless held
+    int home;       // index in zones, -1 if none
+    unsigned eligible; // output, players who may pick this up
+    unsigned touching; // platform input, players within pickup reach and LOS
+    int outside;    // platform input, invalid location
+    float pos[3], velocity[3];
+    float progress; // 0..1, e.g. return/fuse
+};
+// Captured by game_engine_assault.cpp::assault_trigger_bomb_effect before
+// assault_reset_bomb teleports the weapon away from the detonation.
+struct BombBlast {
+    float origin[3], forward[3];
+    int weapon, player, effect, damage, reporting;
+};
+struct Frame {
+    int engine;       // engine_type from .bin
+    int initialize;   // 1 = start round (before spawning), no tick consumed
+    int tick;         // 30 Hz round time (starts at 0 for initialize, then 1)
+    int round;        // 0-based
+    unsigned seed;    // in/out random seed
+    int player_count, zone_count;
+    int teams;        // misc.teams_enabled
+    int defending;    // 0/1 defending team this round
+    int seconds;      // round time limit, 0 unlimited
+    int options[32];  // engine-specific, supplied by corresponding Python decoder
+    Player players[16];
+    Zone zones[32];
+    Item items[16];
+    int team_score[2]; // persistent round scores (independent of player totals if custom)
+    int custom_team_score; // 1 if team_score is authoritative, 0 use original team scoring method
+    int round_over;   // controller end trigger, also checked by common score/time rules
+    int overtime;     // controller requests sudden death
+    int winning_team; // -1 if no override
+    int event_count;
+    int events[16][4]; // original event code, cause_player, effect_player, team
+    // Keep both team fields. A flag steal has distinct owner and thief teams.
+    int event_detail[16][4]; // response category, cause team, effect team, data
+    unsigned force_spawn;
+    unsigned melee_kills;
+    // These values drive submit_nav_points, including the engine's actual
+    // territory order, lock status and armed-bomb timer, without deriving
+    // any of them from a rounded percentage.
+    int territories[8][2]; // zone index, flags
+    int territory_count, bomb_reset_timers[9], planted_zones[9];
+    // Deferred implicit draw calls. Zero omits the primitive, 1 is grey,
+    // 2..9 and 10..25 resolve team and player change colors on the client.
+    unsigned char boundary_draw[32];
+    BombBlast bomb_blasts[9];
+    int blast_count;
+    void draw(int zone, int color=1) {
+        if(zone>=0 && zone<zone_count && zone<32) boundary_draw[zone]=(unsigned char)color;
+    }
+    template<class Event> void capture(int slot, const Event *ev) {
+        event_detail[slot][0]=(int)ev->type;
+        event_detail[slot][1]=(int)ev->cause_team_index;
+        event_detail[slot][2]=(int)ev->effect_team_index;
+        event_detail[slot][3]=(int)ev->data_word;
+    }
+};
+} // namespace match_io
+
+// Engine callbacks are scoped to one non-reentrant tick. Standalone fixtures
+// have no collision mesh. No world or function pointers go into save data.
+namespace match_io {
+using Trace = int (*)(const void *, const float *, const float *);
+using Engine = void (*)(Frame *,void *);
+struct World { const void *mesh; Trace cast; };
+#ifdef __wasm__
+static World scene;
+#else
+static thread_local World scene;
+#endif
+extern "C" void h3_objective_with_world(Frame *io, void *memory, Engine engine, const void *mesh, Trace cast) {
+    auto previous = scene;
+    scene = {mesh,cast};
+    engine(io,memory);
+    scene = previous;
+}
+
+// players.cpp::player_force_spawn is called by both Attrition modes. All
+// installed CTF & Assault variants have unlimited individual and team lives.
+// The mask carries respawn-timer writes across the platform boundary.
+static inline void replicate_player(short, int) {}
+#pragma push_macro("simulation_action_game_engine_player_update")
+#undef simulation_action_game_engine_player_update
+#define simulation_action_game_engine_player_update match_io::replicate_player
+struct ForcedSpawn {
+    struct player_datum { int lives=-1,respawn_timer=-1,respawn_seconds=-1; } player_data;
+    player_datum *player_try_and_get(player_datum &p, long) {return &p;}
+    bool game_engine_player_is_out_of_lives(long) {return player_data.lives == 0;}
+// @source source/game/players.cpp|void player_force_spawn(long player_index)|}
+};
+#pragma pop_macro("simulation_action_game_engine_player_update")
+static inline void force_respawn(Frame *io,long player) {
+    if (player < 0 || player >= io->player_count) return;
+    ForcedSpawn request;
+    request.player_force_spawn(player);
+    if (request.player_data.respawn_timer == 0) io->force_spawn |= 1u << player;
+}
+}

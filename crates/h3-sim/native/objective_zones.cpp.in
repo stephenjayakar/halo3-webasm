@@ -1,0 +1,235 @@
+// World-space adapter for the supplied scenario and multiplayer-object tests.
+// The loaded disc maps use static marker-free objective and trigger transforms.
+// No pointers to the current match are kept between calls.
+namespace scenario_bridge {
+#ifdef __wasm__
+#define SCENARIO_TLS static
+#else
+#define SCENARIO_TLS static thread_local
+#endif
+#pragma push_macro("sqrt")
+#undef sqrt
+#define sqrt __builtin_sqrtf
+static constexpr float k_literal_f3f800000=1.f, k_literal_f00000000=0.f;
+struct real_point3d {float x,y,z;};
+struct real_vector3d {union {struct {float i,j,k;}; float n[3];};};
+struct real_plane3d {real_vector3d normal; float distance;};
+struct real_matrix3x3 {real_vector3d forward,left,up;};
+struct real_matrix4x3 {
+    float scale;
+    union {real_matrix3x3 rotation;struct {real_vector3d forward,left,up;};};
+    real_point3d position;
+};
+static constexpr real_vector3d axes[3]={{{1,0,0}},{{0,1,0}},{{0,0,1}}};
+static constexpr auto global_forward3d=axes, global_left3d=axes+1, global_up3d=axes+2;
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_7_depth_bias =|;
+// @source source/math/real_math.h|static __forceinline float square_root(float x)|}
+// @source source/math/real_math.h|static __forceinline float reciprocal_square_root(float x)|}
+// @source source/math/real_math.h|static __forceinline real_point3d *set_real_point3d(real_point3d *point,|}
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(const real_vector3d *a,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a,|}
+// @source source/math/real_math.h|static __forceinline float distance_squared3d(const real_point3d *a,|}
+// @source source/math/real_math.h|static __forceinline real_point3d *point_from_line3d(const real_point3d *point,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *point_from_line3d(const real_vector3d *point,|}
+// @source source/math/real_math.cpp|float point_to_line_distance_squared3d(const real_point3d *point,|}
+// @source source/math/real_math.cpp|real_vector3d *fast_normalize3d(real_vector3d *vector)|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_transform_point(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_inverse_transform_point(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(const real_matrix4x3 *matrix,|}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_vectors(real_matrix4x3 *matrix,|}
+// @source source/math/collisions_simple.cpp|bool collision_point_in_sphere(const real_point3d *point,|}
+// @source source/math/collisions_simple.cpp|static __forceinline float collisions_simple_point_dot_vector3d(|}
+// @source source/math/collisions_simple.cpp|bool collision_point_in_cylinder(const real_point3d *point,|}
+// @source source/math/collisions_simple.cpp|static __forceinline void collisions_simple_plane_from_point_and_normal(|}
+// @source source/math/collisions_simple.cpp|static __forceinline float collisions_simple_plane_distance(|}
+// @source source/math/collisions_simple.cpp|bool collision_point_in_box(const real_point3d *point,|}
+
+enum {_object_type_crate=10, _variant_placement_symmetric_bit=2, _variant_placement_asymmetric_bit=3,
+      _game_engine_symmetric_placement_symmetric=1, _game_engine_symmetric_placement_asymmetric=2,
+      _multiplayer_object_boundary_shape_unused=0};
+struct Flags {
+    unsigned bits;
+    bool test(int n) const {return (bits & (1u<<n))!=0;}
+    void set(int n,bool value) { if(value)bits|=1u<<n;else bits&=~(1u<<n); }
+    bool is_empty()const{return !bits;}
+    void set_unsafe(unsigned x){bits=x;}
+};
+using e_scenario_game_engine=int;
+static float fabs(float a){return __builtin_fabsf(a);}
+static float fabsf(float a){return __builtin_fabsf(a);}
+static bool multiplayer_game_objects_flags_valid(Flags v){return (v.bits&~0x3ffu)==0;}
+static bool multiplayer_game_objects_enum_in_range(int value){return unsigned(value)<4;}
+// @source source/game/game_engine.cpp|static __forceinline long game_engine_variant_scenario_engine(long engine_type)|}
+struct Raw {
+    int boundary_shape;
+    Flags game_engine_flags;
+    float box_width,box_length,box_height,box_top;
+    static constexpr float boundary_size=0;
+    static constexpr int remapping_policy=0,team_designator=0;
+};
+struct Properties {
+    Raw definition, placement;
+    int symmetry,flags;
+};
+extern "C" int h3_variant_object(int engine, int symmetric, const Properties *data,match_io::Zone *out) {
+    struct { struct {Flags placement_flags,game_engine_flags;} properties; } object{};
+    union Team {int m_storage; void operator=(int v) {m_storage=v;}} team_designator;
+    int remapping_policy;
+    float boundary_size;
+    auto variant_object=&object;
+    auto &game_engine_flags=object.properties.game_engine_flags;
+    const Raw *definition=&data->definition, *placement=&data->placement;
+    int boundary_shape=definition->boundary_shape;
+    float box_width,box_length,box_height,box_top;
+// @source source/objects/multiplayer_game_objects.cpp|game_engine_flags = definition->game_engine_flags;|team_designator.m_storage = 8;
+// @source source/objects/multiplayer_game_objects.cpp|box_width = definition->box_width;|boundary_size = definition->boundary_size;
+// @source source/objects/multiplayer_game_objects.cpp|boundary_shape = multiplayer_game_objects_enum_in_range(placement->boundary_shape)|remapping_policy = placement->remapping_policy;
+// @source source/objects/multiplayer_game_objects.cpp|const bool &placement_flags_valid = multiplayer_game_objects_flags_valid(placement->game_engine_flags);|team_designator = placement->team_designator;
+// @source source/objects/multiplayer_game_objects.cpp|if (fabsf(placement->box_width) > 0.001f)|if (fabsf(placement->boundary_size) > multiplayer_game_objects_boundary_size_epsilon)
+// @source source/scenario/scenario_map_variant.cpp|variant_object->properties.placement_flags.set(_variant_placement_asymmetric_bit, true);|variant_object->properties.team_designator =
+    auto game_engine_has_symmetric_rules=[=](){return symmetric!=0;};
+    auto game_engine_has_asymmetric_rules=[=](){return symmetric==0;};
+    auto game_engine_get_type=[=](){return engine;};
+    bool create_object=true;
+// @source source/game/game_engine.cpp|create_object &= (game_engine_has_symmetric_rules() &&|if (game_get_grenade_type_index_from_item_defintion(definition_index) != -1)
+    out->shape=boundary_shape;
+    struct Bound {float boundary_box_length,boundary_negative_height,boundary_positive_height,boundary_width;};
+    struct {Bound properties;} bound{};
+    auto &properties = bound.properties;
+    struct {float box_width,box_length,box_height,box_top;} resolved{box_width,box_length,box_height,box_top};
+    if(boundary_shape) {
+        auto data=&resolved;
+        auto variant_object=&bound;
+// @source source/scenario/scenario_map_variant.cpp|variant_object->properties.boundary_box_length = (float)fabs(data->box_length);|        }
+    }
+    out->width=properties.boundary_width; out->length=properties.boundary_box_length;
+    out->positive_height=properties.boundary_positive_height; out->negative_height=properties.boundary_negative_height;
+    return create_object;
+}
+
+// The original incident area query tests two points (origin and body).
+struct s_multiplayer_object_properties {
+    int flags, boundary_shape, standard_shader, boundary_center_marker;
+    float box_width,box_length,box_height,box_top;
+};
+struct s_multiplayer_object_boundary_geometry_data {
+    real_matrix4x3 matrix;
+    int type,shader;
+    float width,depth,height,neg_height,radius;
+};
+struct object_marker { real_matrix4x3 matrix; };
+struct player_datum { int unit_index; };
+SCENARIO_TLS real_matrix4x3 frame_matrix;
+SCENARIO_TLS real_point3d origin, body;
+SCENARIO_TLS player_datum player;
+static int internal_object_get_markers_by_string_id(int,int,object_marker*,int,bool){return 0;}
+static void world_matrix(long,real_matrix4x3* m){*m=frame_matrix;}
+static player_datum* player_get(long){return &player;}
+static void object_get_origin(int,real_point3d *p){*p=origin;}
+static void unit_get_body_position(int,real_point3d *p){*p=body;}
+#pragma push_macro("object_get_world_matrix")
+#pragma push_macro("collision_point_in_cylinder")
+#pragma push_macro("collision_point_in_box")
+#pragma push_macro("_rotl")
+#pragma push_macro("memset")
+#define object_get_world_matrix scenario_bridge::world_matrix
+#define collision_point_in_cylinder scenario_bridge::collision_point_in_cylinder
+#define collision_point_in_box scenario_bridge::collision_point_in_box
+#define _rotl(x,k) __builtin_rotateleft32((unsigned)(x),(unsigned)(k))
+#define memset __builtin_memset
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_sphere_boundary(const real_point3d *point,|}
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_cylinder_boundary(const real_point3d *point,|}
+static __forceinline bool
+// @source source/objects/multiplayer_game_objects.cpp|multiplayer_game_objects_point_in_box_boundary(const real_point3d *point,|}
+// @source source/objects/multiplayer_game_objects.cpp|bool point_in_multiplayer_object_boundary(const real_point3d *point,|}
+// @source source/objects/multiplayer_game_objects.cpp|bool player_in_multiplayer_object_boundary(long player_index,|}
+// @source source/objects/multiplayer_game_objects.cpp|static __forceinline void multiplayer_game_objects_calculate_sphere_boundary_geometry(|}
+// @source source/objects/multiplayer_game_objects.cpp|static __forceinline void multiplayer_game_objects_calculate_cylinder_boundary_geometry(|}
+// @source source/objects/multiplayer_game_objects.cpp|void multiplayer_object_calculate_box_boundary_geometry(|}
+// @source source/objects/multiplayer_game_objects.cpp|void multiplayer_object_calculate_boundary_geometry_from_properties(|}
+#pragma pop_macro("memset")
+#pragma pop_macro("_rotl")
+#pragma pop_macro("collision_point_in_box")
+#pragma pop_macro("collision_point_in_cylinder")
+#pragma pop_macro("object_get_world_matrix")
+
+static real_vector3d vec(const float *p){return {{p[0],p[1],p[2]}};}
+static real_point3d point(const float *p){return {p[0],p[1],p[2]};}
+extern "C" unsigned h3_zone_membership(const match_io::Zone *z,int flags,const match_io::Player *players,int count) {
+    auto forward=vec(z->forward),up=vec(z->up);
+    matrix4x3_rotation_from_vectors(&frame_matrix,&forward,&up);
+    frame_matrix.position=point(z->pos);
+    s_multiplayer_object_properties props{flags,z->shape,0,0,z->width,z->length,z->positive_height,z->negative_height};
+    s_multiplayer_object_boundary_geometry_data g;
+    multiplayer_object_calculate_boundary_geometry_from_properties(0,&props,&g,false);
+    unsigned result=0;
+    for(int i=0;i<count;i++) {
+        player.unit_index=players[i].alive ? i : -1;
+        origin=point(players[i].pos); body=point(players[i].center);
+        if(player_in_multiplayer_object_boundary(i,&g))result|=1u<<i;
+    }
+    return result;
+}
+
+// These scenario triggers are all world-relative (object name == NONE).
+// Use the original rotated box test and round-robin kill-volume schedule.
+struct scenario_trigger_volume {
+    static constexpr unsigned short object_slot=0xffff;
+    static constexpr int node_name=-1;
+    real_vector3d forward,up;
+    real_point3d position;
+    real_point3d extents;
+};
+struct tag_block {int count;const void* address;};
+struct scenario {tag_block trigger_volumes,trigger_volume_indices,kill_trigger_volume_indices;};
+struct object_datum {real_point3d bounding_center; struct {int offset;} node_matrices;};
+struct TriggerState {unsigned disabled_volumes[8];};
+struct Tick {int time;};
+SCENARIO_TLS Tick clock;
+SCENARIO_TLS scenario current;
+SCENARIO_TLS object_datum unit;
+static const TriggerState enabled{};
+static const TriggerState *const g_scenario_kill_trigger_volumes_state=&enabled;
+static object_datum* object_get_and_verify_type(int,int){return &unit;}
+static const Tick* tls_game_time_globals(){return &clock;}
+static int scenario_object_name_get_object_index(int){return -1;}
+static int model_find_node(int,int){return -1;}
+static void matrix4x3_compute_product(real_matrix4x3*,real_matrix4x3*,real_matrix4x3*){__builtin_trap();}
+struct Tag {struct {int index;} model;};
+#pragma push_macro("TAG_GET")
+#undef TAG_GET
+static const Tag unattached{};
+#define TAG_GET(...) (&unattached)
+// @source source/scenario/scenario_trigger_volumes.cpp|bool trigger_volume_get_matrix(const scenario_trigger_volume *trigger_volume,|}
+#pragma pop_macro("TAG_GET")
+#pragma push_macro("NONE")
+#pragma push_macro("global_scenario")
+#define NONE (-1)
+#define global_scenario (&current)
+// @source source/scenario/scenario_trigger_volumes.cpp|bool scenario_trigger_volume_test_point(long volume_index,|}
+// @source source/scenario/scenario_trigger_volumes.cpp|bool scenario_trigger_volume_test_object(long trigger_volume_index,|}
+// @source source/scenario/scenario_trigger_volumes.cpp|extern "C" unsigned char scenario_trigger_volumes_test_point(const real_point3d *point)|}
+// @source source/scenario/scenario_kill_trigger_volumes.cpp|bool scenario_kill_trigger_volumes_test_object(long object_index,|}
+
+extern "C" int h3_scenario_outside(const scenario_trigger_volume* volumes,int safe,int kill,const float *center,int index,int tick) {
+    short ids[256];
+    for(short i=0;i<safe+kill;i++)ids[i]=i;
+    current={{safe+kill,volumes},{safe,ids},{kill,ids+safe}};
+    unit.bounding_center=point(center);
+    clock.time=tick;
+    bool inside;
+    bool out=index<0 ? !scenario_trigger_volumes_test_point(&unit.bounding_center)
+                     : scenario_kill_trigger_volumes_test_object(index,&inside) || !inside;
+    current={};
+    return out;
+}
+#pragma pop_macro("global_scenario")
+#pragma pop_macro("NONE")
+#pragma pop_macro("sqrt")
+#undef SCENARIO_TLS
+} // namespace scenario_bridge

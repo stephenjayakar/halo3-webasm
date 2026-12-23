@@ -1,0 +1,695 @@
+// Halo 3 Juggernaut (engine_type 7) objective controller compiled directly from
+// the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum_no_init, c_enum
+// - source/math/random_math.h: random_seed_next
+// - source/math/random_math_range.h: random_range
+// - source/game/area_cycle_options_types.h: e_area_cycle_options
+// - source/game/game_engine_kill_flags_types.h: e_game_engine_kill_flags
+// - source/game/game_engine_juggernaut_variant_types.h:
+//   e_juggernaut_flags, e_juggernaut_initial_juggernaut_settings,
+//   e_juggernaut_next_juggernaut_settings, e_juggernaut_zone_movement_settings,
+//   e_juggernaut_zone_order_settings
+// - source/game/game_engine_area_set.cpp:
+//   c_area::set_selected, c_area::is_selected, c_area_set_compare_by_order_index
+// - source/game/game_engine_juggernaut.cpp:
+//   c_juggernaut_engine::{initialize_for_new_map, initialize_for_new_round,
+//   emit_game_start_event, apply_game_engine_traits_for_player, team_is_enemy,
+//   player_about_to_spawn, update, player_killed_player},
+//   juggernaut_initialize_event, juggernaut_set_player,
+//   juggernaut_zone_movement_time_in_seconds, randomly_choose_juggernaut,
+//   set_new_juggernaut, juggernaut_round_delay_seconds, update_delay_timers,
+//   player_became_juggernaut, player_is_juggernaut, cycle_zones,
+//   c_area_set::{initialize, select_area, find_selected_area, update_areas}
+
+namespace objective_juggernaut {
+
+#pragma push_macro("NONE")
+#undef NONE
+static constexpr long NONE = -1;
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+static __forceinline double ceil(double x) {
+    long long i = (long long)x;
+    return (x > (double)i) ? (double)(i + 1) : (double)i;
+}
+static __forceinline unsigned int jugg_rotl(unsigned int value, int shift) {
+    unsigned int s = (unsigned int)shift & 31u;
+    return s == 0 ? value : (value << s) | (value >> (32u - s));
+}
+
+static void qsort(void *base, unsigned long count, unsigned long size,
+                  int (*cmp)(const void *, const void *)) {
+    unsigned char *bytes = (unsigned char *)base;
+    unsigned char tmp[16];
+    for (unsigned long i = 1; i < count; ++i) {
+        __builtin_memcpy(tmp, bytes + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && cmp(bytes + (j - 1) * size, tmp) > 0) {
+            __builtin_memcpy(bytes + j * size, bytes + (j - 1) * size, size);
+            --j;
+        }
+        __builtin_memcpy(bytes + j * size, tmp, size);
+    }
+}
+
+#pragma push_macro("_rotl")
+#undef _rotl
+#define _rotl objective_juggernaut::jugg_rotl
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short random_range(unsigned long *seed, short minimum, short maximum)|}
+
+// @source source/game/area_cycle_options_types.h|enum e_area_cycle_options|};
+};
+
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+
+// @source source/game/game_engine_juggernaut_variant_types.h|enum e_juggernaut_flags|#endif
+
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_none = 8,
+};
+
+enum e_game_engine_type : long {
+    _game_engine_juggernaut = 7,
+    _game_engine_type_jugg = 7,
+};
+
+enum e_game_results_statistic : long {
+    _game_results_statistic_juggernaut_total_control_time = 1,
+    _game_results_statistic_juggernaut_kills_as_juggernaut = 2,
+    _game_results_statistic_juggernaut_kills = 3,
+};
+
+enum e_game_engine_end_condition : long {
+    game_engine_end_condition_lone_juggernaut = 1,
+    game_engine_end_condition_juggernaut_out_of_lives = 2,
+};
+
+enum e_multiplayer_object_data_flags : long {
+    _multiplayer_object_data_flag_selected = 8,
+    k_multiplayer_object_data_flags_count = 12,
+};
+
+template <typename T, long k_count> struct c_static_array {
+    T m_storage[k_count];
+    __forceinline T &operator[](long index) { return m_storage[index]; }
+    __forceinline const T &operator[](long index) const { return m_storage[index]; }
+    __forceinline T *begin() { return m_storage; }
+    __forceinline void set_all(const T &v) {
+        for (long i = 0; i < k_count; ++i) m_storage[i] = v;
+    }
+};
+
+template <typename T, long k_count> struct c_static_stack {
+    long m_count;
+    T m_storage[k_count];
+    __forceinline c_static_stack() : m_count(0) {}
+    __forceinline void push_back(const T &v) {
+        if (m_count < k_count) m_storage[m_count++] = v;
+    }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long zone_index;
+};
+
+struct s_multiplayer_object_properties {
+    c_flags_no_init<e_multiplayer_object_data_flags, short, 12> flags;
+    long object_type;
+    unsigned short team_designator;
+    signed char spawn_sequence;
+};
+
+struct object_datum {
+    long multiplayer_data_offset;
+    long scenario_datum_index;
+    long map_variant_index;
+    s_multiplayer_object_properties multiplayer_properties;
+};
+
+struct s_object_header {
+    unsigned short flags;
+    object_datum *datum;
+};
+
+struct c_player_traits {
+    int mask;
+    __forceinline void set(const c_player_traits *source, bool) { mask |= source->mask; }
+};
+
+struct player_datum {
+    unsigned long flags;
+    long unit_index;
+    long count;
+    long respawn_timer;
+    long respawn_seconds;
+    struct {
+        struct {
+            long team;
+            long team_index;
+        } host;
+    } configuration;
+};
+
+struct s_data_array {
+    unsigned char *data;
+    long size;
+    long first_unallocated;
+};
+
+struct c_game_engine_juggernaut_variant {
+    short m_score_to_win;
+    c_enum_no_init<e_juggernaut_initial_juggernaut_settings, unsigned char, 0, 3> m_initial_juggernaut;
+    c_enum_no_init<e_juggernaut_next_juggernaut_settings, unsigned char, 0, 4> m_next_juggernaut;
+    c_flags_no_init<e_juggernaut_flags, unsigned char, 3> m_flags;
+    c_enum_no_init<e_juggernaut_zone_movement_settings, unsigned char, 0, 11> m_zone_movement;
+    c_enum_no_init<e_juggernaut_zone_order_settings, unsigned char, 0, 2> m_zone_order;
+    char m_kill_points;
+    char m_juggernaut_kill_points;
+    char m_kill_as_juggernaut_points;
+    char m_destination_arrival_points;
+    char m_suicide_points;
+    char m_betrayal_points;
+    unsigned char m_juggernaut_delay;
+    c_player_traits m_juggernaut_traits;
+
+    __forceinline bool get_allied_against_juggernaut() const {
+        return m_flags.test(_juggernaut_flags_allied_against_juggernaut);
+    }
+    __forceinline bool get_respawn_on_lone_juggernaut() const {
+        return m_flags.test(_juggernaut_flags_respawn_on_lone_juggernaut);
+    }
+    __forceinline bool get_destination_zones_enabled() const {
+        return m_flags.test(_juggernaut_flags_destination_zones_enabled);
+    }
+    __forceinline e_juggernaut_initial_juggernaut_settings get_initial_juggernaut() const {
+        return (e_juggernaut_initial_juggernaut_settings)m_initial_juggernaut.m_storage;
+    }
+    __forceinline e_juggernaut_next_juggernaut_settings get_next_juggernaut() const {
+        return (e_juggernaut_next_juggernaut_settings)m_next_juggernaut.m_storage;
+    }
+    __forceinline e_juggernaut_zone_movement_settings get_zone_movement() const {
+        return (e_juggernaut_zone_movement_settings)m_zone_movement.m_storage;
+    }
+    __forceinline e_juggernaut_zone_order_settings get_zone_order() const {
+        return (e_juggernaut_zone_order_settings)m_zone_order.m_storage;
+    }
+    __forceinline char get_destination_arrival_points() const { return m_destination_arrival_points; }
+    __forceinline unsigned char get_juggernaut_delay() const { return m_juggernaut_delay; }
+    __forceinline const c_player_traits *get_juggernaut_traits() const { return &m_juggernaut_traits; }
+    __forceinline bool can_be_cast_to(e_game_engine_type, const void **out) const {
+        *out = this;
+        return true;
+    }
+};
+
+struct c_game_variant {
+    c_game_engine_juggernaut_variant jugg_variant;
+    __forceinline const c_game_engine_juggernaut_variant *get_active_variant() const { return &jugg_variant; }
+};
+
+struct s_game_options {
+    long game_mode;
+    long simulation_type;
+    c_game_variant game_variant;
+};
+
+struct game_globals_storage {
+    s_game_options options;
+};
+
+struct s_game_time_globals {
+    long time;
+    long ticks_per_second;
+    float tick_length;
+};
+
+struct s_game_engine_event_data {
+    long type;
+    long data;
+    long event;
+    long identifier;
+    union {
+        long flags;
+        long audience_player_index;
+    };
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data_word;
+};
+
+class c_area {
+public:
+    void set_selected(bool selected);
+    bool is_selected() const;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+    __forceinline void calculate_boundary_geometry() { m_boundary_geometry.zone_index = m_object_index; }
+
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    long m_object_index;
+};
+
+template <class t_area, long k_area_count> class c_area_set {
+public:
+    __forceinline t_area *begin() { return m_areas.begin(); }
+    __forceinline t_area *end() { return m_areas.begin() + m_area_count; }
+    __forceinline long get_area_count() { return m_area_count; }
+    __forceinline t_area &operator[](long index) { return m_areas[index]; }
+    __forceinline long get_absolute_index(t_area *area) { return (long)(area - &m_areas[0]); }
+    __forceinline void update() { update_areas(); }
+    void initialize(long type_flags, long area_flags, e_multiplayer_team_designator team_designator);
+    void select_area(e_area_cycle_options cycle);
+    t_area *find_selected_area();
+    void update_areas();
+
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+};
+
+struct s_juggernaut_spawn_state {
+    int player_index;
+    unsigned short state_word;
+    unsigned char state_byte;
+    char padding;
+    int state_status;
+    c_area_set<c_area, 12> areas;
+    c_static_array<long, 16> kills;
+
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+};
+
+struct s_game_engine_globals {
+    s_juggernaut_spawn_state jugg_storage;
+    __forceinline s_juggernaut_spawn_state &juggernaut() { return jugg_storage; }
+};
+
+struct State {
+    int map_initialized;
+    int prev_alive[16];
+    int ever_active_players;
+    unsigned long random_seed;
+    s_game_engine_globals engine_globals;
+    game_globals_storage game_globals;
+    s_game_time_globals time_globals;
+    player_datum players[16];
+    s_data_array player_array;
+    object_datum zone_objects[32];
+    s_object_header zone_headers[32];
+    int zone_count;
+    int player_count;
+    int in_round;
+};
+
+static_assert(sizeof(State) <= 32768, "objective_juggernaut::State exceeds 32768 bytes");
+
+#if defined(__wasm__)
+#define JUGG_CTX static
+#else
+#define JUGG_CTX static thread_local
+#endif
+JUGG_CTX State *g_state = nullptr;
+JUGG_CTX match_io::Frame *g_io = nullptr;
+JUGG_CTX c_game_engine_juggernaut_variant *g_juggernaut_variant = nullptr;
+#undef JUGG_CTX
+
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return &g_state->engine_globals; }
+static __forceinline game_globals_storage *tls_game_globals() { return &g_state->game_globals; }
+static __forceinline s_game_time_globals *tls_game_time_globals() { return &g_state->time_globals; }
+static __forceinline s_data_array *tls_player_data() { return &g_state->player_array; }
+static __forceinline unsigned long *tls_random_seed() { return &g_state->random_seed; }
+static __forceinline bool game_engine_in_round() { return g_state->in_round != 0; }
+static __forceinline bool simulation_starting_up() { return g_io->tick > 0; }
+static __forceinline long game_seconds_integer_to_ticks(long seconds) {
+    return seconds * g_state->time_globals.ticks_per_second;
+}
+static __forceinline bool game_engine_player_is_awaiting_respawn(long player_index) {
+    return player_index >= 0 && player_index < g_state->player_count && g_state->players[player_index].unit_index == NONE;
+}
+static __forceinline bool game_engine_player_is_out_of_lives(long) { return false; }
+static __forceinline short get_ever_active_team_or_player_count() { return (short)g_state->ever_active_players; }
+static __forceinline long game_engine_choose_winner_index() { return NONE; }
+
+namespace game_simulation {
+static __forceinline bool game_is_predicted() { return false; }
+} // namespace game_simulation
+
+template <typename T> static __forceinline T *datum_get_typed(s_data_array *arr, long index) {
+    return (T *)(arr->data + arr->size * (index & 0xffff));
+}
+static __forceinline void *datum_try_and_get(s_data_array *arr, long index) {
+    if (index < 0 || index >= arr->first_unallocated) return nullptr;
+    return arr->data + arr->size * index;
+}
+
+static __forceinline void simulation_action_game_engine_globals_update(unsigned long) {}
+static __forceinline void simulation_action_object_update(long, unsigned long) {}
+static __forceinline void game_results_statistic_increment(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_engine_handle_player_killed(
+    const void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline void jugg_player_update(short player_index, unsigned long flags) {
+    if ((flags & 0x800u) != 0 && player_index >= 0 && player_index < g_io->player_count)
+        g_io->force_spawn |= 1u << player_index;
+}
+
+static __forceinline void game_engine_send_event(const s_game_engine_event_data *ev) {
+    if (g_io->event_count < 16) {
+        int team = ev->cause_team_index != NONE ? (int)ev->cause_team_index : (int)ev->effect_team_index;
+        g_io->capture(g_io->event_count, ev);
+        g_io->events[g_io->event_count][0] = (int)ev->event;
+        g_io->events[g_io->event_count][1] = (int)ev->cause_player_index;
+        g_io->events[g_io->event_count][2] = (int)ev->effect_player_index;
+        g_io->events[g_io->event_count][3] = team;
+        g_io->event_count++;
+    }
+}
+
+static __forceinline void jugg_time_message(long code, long, long cause, long effect, int *) {
+    s_game_engine_event_data ev{};
+    ev.type = 1;
+    ev.data = 0;
+    ev.event = code;
+    ev.identifier = -1;
+    ev.flags = -1;
+    ev.cause_player_index = cause;
+    ev.cause_team_index = (cause >= 0 && cause < g_io->player_count) ? g_io->players[cause].team : -1;
+    ev.effect_player_index = effect;
+    ev.effect_team_index = (effect >= 0 && effect < g_io->player_count) ? g_io->players[effect].team : -1;
+    ev.data_word = -1;
+    game_engine_send_event(&ev);
+}
+
+static __forceinline void game_engine_adjust_player_score(long player_index, long delta) {
+    if (player_index >= 0 && player_index < g_io->player_count)
+        g_io->players[player_index].score += (int)delta;
+}
+
+static __forceinline void game_engine_end_round_with_winner(long winner, bool, e_game_engine_end_condition) {
+    g_io->round_over = 1;
+    g_io->winning_team = (int)winner;
+}
+
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *boundary) {
+    int zone_idx = (int)boundary->zone_index;
+    if (zone_idx >= 0 && zone_idx < g_io->zone_count && player_index >= 0 && player_index < 32)
+        return (g_io->zones[zone_idx].inside & (1u << (unsigned)player_index)) != 0;
+    return false;
+}
+
+struct c_player_in_game_iterator {
+    long idx;
+    void begin() { idx = -1; }
+    bool next() { return ++idx < g_state->player_count; }
+    long get_index() const { return idx; }
+    player_datum *get_datum() const { return &g_state->players[idx]; }
+};
+
+class c_juggernaut_object_iterator {
+    long idx;
+public:
+    void begin(unsigned long, unsigned long, unsigned long) { idx = -1; }
+    bool next() {
+        while (++idx < g_state->zone_count) {
+            if (g_io->zones[idx].kind == 23) return true;
+        }
+        return false;
+    }
+    long get_index() const { return idx; }
+};
+
+static __forceinline s_object_header *juggernaut_object_get_header(long handle) {
+    return &g_state->zone_headers[handle];
+}
+static __forceinline s_multiplayer_object_properties *juggernaut_object_get_owner_data(long handle) {
+    if (handle < 0 || handle >= g_state->zone_count) return nullptr;
+    return &g_state->zone_objects[handle].multiplayer_properties;
+}
+static __forceinline void *object_get_and_verify_type(long handle, long) {
+    return &g_state->zone_objects[handle];
+}
+static __forceinline s_multiplayer_object_properties *object_try_and_get_multiplayer(long handle) {
+    if (handle < 0 || handle >= g_state->zone_count) return nullptr;
+    return &g_state->zone_objects[handle].multiplayer_properties;
+}
+static __forceinline const void *object_header_block_get(const object_datum *, const s_multiplayer_object_properties *p) {
+    return p;
+}
+
+// @source source/game/game_engine_area_set.cpp|void c_area::set_selected(bool selected)|}
+// @source source/game/game_engine_area_set.cpp|bool c_area::is_selected() const|}
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+
+class c_juggernaut_engine {
+public:
+    bool initialize_for_new_map() const;
+    bool initialize_for_new_round() const;
+    void emit_game_start_event(long player_index) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const;
+    bool team_is_enemy(e_game_team team, e_game_team other_team) const;
+    void player_about_to_spawn(long player_index) const;
+    void update() const;
+    void player_killed_player(long killer, long assistant, long victim, bool betrayal,
+                              c_flags<e_game_engine_kill_flags, long, 24> flags, long damage) const;
+};
+
+static const c_juggernaut_engine g_juggernaut_engine{};
+
+static void set_new_juggernaut(long player_index);
+static void update_delay_timers();
+static void player_became_juggernaut(long player_index);
+static bool player_is_juggernaut(long player_index);
+static void cycle_zones(bool send_event);
+
+// Adapter for the decomp's PowerPC-ABI cast `((void (*)(long))randomly_choose_juggernaut)(-1)`:
+// converting to `void (*)(long)` yields the exact function pointer type so wasm32 call_indirect
+// has zero signature mismatch while running the verbatim @source body.
+static void randomly_choose_juggernaut_impl(long);
+struct RandomlyChooseJuggernautAdapter {
+    using Fn = void (*)(long);
+    operator Fn() const { return &randomly_choose_juggernaut_impl; }
+    void operator()() const { randomly_choose_juggernaut_impl(-1); }
+};
+static constexpr RandomlyChooseJuggernautAdapter randomly_choose_juggernaut{};
+
+#pragma push_macro("simulation_action_game_engine_player_update")
+#pragma push_macro("game_engine_handle_time_messages")
+#undef simulation_action_game_engine_player_update
+#undef game_engine_handle_time_messages
+#define simulation_action_game_engine_player_update objective_juggernaut::jugg_player_update
+#define game_engine_handle_time_messages objective_juggernaut::jugg_time_message
+
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline s_juggernaut_spawn_state *get_juggernaut_spawn_state()|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline void game_engine_player_about_to_spawn(long player_index) {}|
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline const c_game_variant *juggernaut_current_game_variant()|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline bool juggernaut_game_is_predicted()|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline bool juggernaut_game_is_authoritative()|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline player_datum *juggernaut_player_get(long player_index)|}
+// @source source/game/game_engine_juggernaut.cpp|bool c_juggernaut_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_juggernaut.cpp|bool c_juggernaut_engine::initialize_for_new_round() const|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::emit_game_start_event(long player_index) const|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const|}
+// @source source/game/game_engine_juggernaut.cpp|bool c_juggernaut_engine::team_is_enemy(e_game_team team, e_game_team other_team) const|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::player_about_to_spawn(long player_index) const|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline void juggernaut_initialize_event(s_game_engine_event_data *event, long type, long event_type)|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline long juggernaut_zone_movement_time_in_seconds()|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::update() const|}
+static void randomly_choose_juggernaut_impl(long) {
+// @source source/game/game_engine_juggernaut.cpp|c_static_stack<long, 16> candidates;|}
+// @source source/game/game_engine_juggernaut.cpp|void set_new_juggernaut(long player_index)|}
+// @source source/game/game_engine_juggernaut.cpp|static __forceinline long juggernaut_round_delay_seconds(float seconds)|}
+// @source source/game/game_engine_juggernaut.cpp|void update_delay_timers()|}
+// @source source/game/game_engine_juggernaut.cpp|void player_became_juggernaut(long player_index)|}
+// @source source/game/game_engine_juggernaut.cpp|void c_juggernaut_engine::player_killed_player(long killer, long assistant, long victim, bool betrayal,|}
+// @source source/game/game_engine_juggernaut.cpp|bool player_is_juggernaut(long player_index)|}
+// @source source/game/game_engine_juggernaut.cpp|void cycle_zones(bool send_event)|}
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_juggernaut.cpp|void c_area_set<t_area, k_area_count>::initialize(long type_mask, long match_flags,|}
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_juggernaut.cpp|void c_area_set<t_area, k_area_count>::select_area(e_area_cycle_options area_cycle_options)|}
+// @source source/game/game_engine_juggernaut.cpp|template <class t_area, long k_area_count> t_area *c_area_set<t_area, k_area_count>::find_selected_area()|}
+// @source source/game/game_engine_juggernaut.cpp|template <class t_area, long k_area_count> void c_area_set<t_area, k_area_count>::update_areas()|}
+
+#pragma pop_macro("game_engine_handle_time_messages")
+#pragma pop_macro("simulation_action_game_engine_player_update")
+#pragma pop_macro("_rotl")
+
+static void sync_variant_from_io(match_io::Frame *io, State *st) {
+    c_game_engine_juggernaut_variant &v = st->game_globals.options.game_variant.jugg_variant;
+    v.m_flags.set_unsafe((unsigned char)io->options[0]);
+    v.m_score_to_win = (short)io->options[1];
+    v.m_initial_juggernaut.m_storage = (unsigned char)io->options[2];
+    v.m_next_juggernaut.m_storage = (unsigned char)io->options[3];
+    v.m_zone_movement.m_storage = (unsigned char)io->options[4];
+    v.m_zone_order.m_storage = (unsigned char)io->options[5];
+    v.m_kill_points = (char)io->options[6];
+    v.m_juggernaut_kill_points = (char)io->options[7];
+    v.m_kill_as_juggernaut_points = (char)io->options[8];
+    v.m_destination_arrival_points = (char)io->options[9];
+    v.m_suicide_points = (char)io->options[10];
+    v.m_betrayal_points = (char)io->options[11];
+    v.m_juggernaut_delay = (unsigned char)io->options[12];
+    v.m_juggernaut_traits.mask = 1 << 0;
+    g_juggernaut_variant = &v;
+}
+
+static void sync_inputs_from_io(match_io::Frame *io, State *st) {
+    st->random_seed = (unsigned long)io->seed;
+    st->player_count = io->player_count < 0 ? 0 : (io->player_count > 16 ? 16 : io->player_count);
+    st->zone_count = io->zone_count < 0 ? 0 : (io->zone_count > 32 ? 32 : io->zone_count);
+    if (st->player_count > st->ever_active_players)
+        st->ever_active_players = st->player_count;
+    st->game_globals.options.game_mode = 2;
+    st->game_globals.options.simulation_type = 0;
+    st->time_globals.time = io->tick;
+    st->time_globals.ticks_per_second = 30;
+    st->time_globals.tick_length = 1.0f / 30.0f;
+    st->player_array.data = (unsigned char *)st->players;
+    st->player_array.size = (long)sizeof(player_datum);
+    st->player_array.first_unallocated = st->player_count;
+
+    for (int i = 0; i < st->player_count; ++i) {
+        st->players[i].flags = 0;
+        st->players[i].unit_index = io->players[i].alive ? i : NONE;
+        st->players[i].count = 1;
+        st->players[i].respawn_timer = 0;
+        st->players[i].respawn_seconds = 0;
+        st->players[i].configuration.host.team = io->players[i].team;
+        st->players[i].configuration.host.team_index = io->players[i].team;
+    }
+    for (int z = 0; z < st->zone_count; ++z) {
+        st->zone_headers[z].flags = 0;
+        st->zone_headers[z].datum = &st->zone_objects[z];
+        st->zone_objects[z].multiplayer_data_offset =
+            (long)((char *)&st->zone_objects[z].multiplayer_properties - (char *)&st->zone_objects[z]);
+        st->zone_objects[z].scenario_datum_index = z;
+        st->zone_objects[z].map_variant_index = z;
+        st->zone_objects[z].multiplayer_properties.object_type = io->zones[z].kind;
+        st->zone_objects[z].multiplayer_properties.team_designator = (unsigned short)io->zones[z].team;
+        st->zone_objects[z].multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+    }
+}
+
+static void write_outputs_to_io(match_io::Frame *io, State *st) {
+    io->seed = (unsigned int)st->random_seed;
+    io->custom_team_score = 0;
+
+    for (int i = 0; i < st->player_count; ++i) {
+        bool is_jugg = player_is_juggernaut(i);
+        io->players[i].role = is_jugg ? 3 : 0;
+        c_player_traits tr{0};
+        g_juggernaut_engine.apply_game_engine_traits_for_player(i, &tr);
+        io->players[i].traits = tr.mask;
+        io->players[i].force_team = -1;
+
+        int enemy_mask = 0;
+        for (int j = 0; j < st->player_count; ++j) {
+            if (g_juggernaut_engine.team_is_enemy((e_game_team)io->players[i].team,
+                                                  (e_game_team)io->players[j].team))
+                enemy_mask |= (1 << j);
+        }
+        io->players[i].enemies = enemy_mask;
+        st->prev_alive[i] = io->players[i].alive;
+    }
+
+    for (int z = 0; z < st->zone_count; ++z) {
+        io->zones[z].active = 0;
+        io->zones[z].owner = -1;
+        io->zones[z].progress = 0.0f;
+    }
+    if (g_juggernaut_variant->get_destination_zones_enabled()) {
+        c_area *sel = st->engine_globals.juggernaut().areas.find_selected_area();
+        if (sel) {
+            long z = sel->get_object_index();
+            if (z >= 0 && z < st->zone_count) {
+                io->zones[z].active = 1;
+                io->zones[z].owner = -1;
+            }
+        }
+    }
+}
+
+extern "C" void h3_objective_juggernaut(match_io::Frame *io, void *memory) {
+    State *st = (State *)memory;
+    g_state = st;
+    g_io = io;
+    io->event_count = 0;
+
+    sync_variant_from_io(io, st);
+    sync_inputs_from_io(io, st);
+
+    if (io->initialize) {
+        if (!st->map_initialized || io->round == 0) {
+            memset(st, 0, sizeof(State));
+            sync_variant_from_io(io, st);
+            sync_inputs_from_io(io, st);
+            g_juggernaut_engine.initialize_for_new_map();
+            st->map_initialized = 1;
+        }
+        st->in_round = 0;
+        st->ever_active_players = st->player_count;
+        st->engine_globals.juggernaut().state_status = 0;
+        st->engine_globals.juggernaut().state_word = 0;
+        st->engine_globals.juggernaut().state_byte = 0;
+        st->engine_globals.juggernaut().kills.set_all(0);
+        for (int i = 0; i < 16; ++i) st->prev_alive[i] = 0;
+        for (int z = 0; z < st->zone_count; ++z)
+            st->zone_objects[z].multiplayer_properties.flags.clear();
+
+        g_juggernaut_engine.initialize_for_new_round();
+        g_juggernaut_engine.emit_game_start_event(0);
+        write_outputs_to_io(io, st);
+        g_state = nullptr;
+        g_io = nullptr;
+        g_juggernaut_variant = nullptr;
+        return;
+    }
+
+    st->in_round = 1;
+
+    for (int i = 0; i < st->player_count; ++i) {
+        if (io->players[i].spawned || (io->players[i].alive && !st->prev_alive[i]))
+            g_juggernaut_engine.player_about_to_spawn(i);
+    }
+
+    for (int i = 0; i < st->player_count; ++i) {
+        int killer = io->players[i].killed_by;
+        if (killer != -2) {
+            bool betrayal = false;
+            if (killer >= 0 && killer < st->player_count && killer != i) {
+                betrayal = !g_juggernaut_engine.team_is_enemy(
+                    (e_game_team)io->players[killer].team, (e_game_team)io->players[i].team);
+            }
+            c_flags<e_game_engine_kill_flags, long, 24> kill_flags{};
+            g_juggernaut_engine.player_killed_player(killer, NONE, i, betrayal, kill_flags, 0);
+        }
+    }
+
+    g_juggernaut_engine.update();
+
+    write_outputs_to_io(io, st);
+    g_state = nullptr;
+    g_io = nullptr;
+    g_juggernaut_variant = nullptr;
+}
+
+#pragma pop_macro("NONE")
+
+} // namespace objective_juggernaut

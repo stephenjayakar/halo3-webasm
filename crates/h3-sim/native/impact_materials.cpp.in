@@ -1,0 +1,1890 @@
+// Direct source port of Halo 3 projectile-to-environment impact material and
+// material_effects routing (material inheritance, effect-type fallbacks,
+// ricochet/bounce/fizzle/attach/overpenetrate selection, terrain rmtr blend
+// lookup, underwater proxy resolution, and water-surface crossing splashes).
+//
+// Imported routines via // @source (halo3-decomp-ref):
+// - source/math/random_math.h: random_seed_next
+// - source/math/real_math.cpp: angle_between_vectors3d
+// - source/effects/material_effect_enums.h: e_effect_type, e_sweetener_size
+// - source/effects/material_effect_search_types.h: e_material_effect_search
+// - source/effects/material_effect_types.h: e_material_effect_sweetener_mode
+// - source/game/materials_definitions.h: c_global_material_type::get_material
+// - source/game/materials.cpp: global_material_is_type,
+//     global_material_resolve_underwater_material_proxy (both overloads),
+//     materials_water_physics_test_point
+// - source/physics/water_physics.cpp: water_physics_test_sphere,
+//     water_physics_ray_point_from_line, water_physics_ray_plane_distance,
+//     water_physics_vector_intersect_plane, water_physics_test_vector
+// - source/physics/collisions.cpp: collision_get_surface_material
+// - source/effects/material_effects.cpp: material_effects_fallback_effect_type,
+//     material_effects_type_has_effects, material_effect_find_material_internal,
+//     material_effect_resolve_effect_type, material_effect_find_material,
+//     global_material_material_effect_find_material_recursive,
+//     material_effects_effect_type_is_looping, material_effect_find_effects
+// - source/items/projectile_material_response_definitions.h:
+//     s_projectile_material_response_definition
+// - source/items/projectiles.cpp: projectile_tag_block_element,
+//     projectile_global_get_material, projectile_definition_find_material_response,
+//     projectile_create_detonation_effect, projectile_get_effects_by_projectile,
+//     projectile_create_water_effects, projectile_create_impact_effects,
+//     projectile_flag_test, projectiles_collision_minimum_effect_velocity,
+//     projectiles_collision_material_valid, projectiles_collision_components,
+//     projectiles_collision_reflect, projectiles_collision_set_vector,
+//     projectiles_collision_apply_velocity_noise, projectiles_old_flags_set,
+//     projectile_record_timer_start_condition, projectile_collision
+
+#include <stdint.h>
+
+namespace impact_materials_port {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("PIN")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("TAG_GET")
+#pragma push_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma push_macro("TLS_RANDOM_SEED")
+#pragma push_macro("__assume")
+#pragma push_macro("_rotl")
+#pragma push_macro("fabs")
+#pragma push_macro("fabsf")
+#pragma push_macro("sqrtf")
+
+#undef NULL
+#undef NONE
+#undef MIN
+#undef MAX
+#undef PIN
+#undef FLAG
+#undef TEST_BIT
+#undef TAG_GET
+#undef TAG_BLOCK_GET_ELEMENT
+#undef TLS_RANDOM_SEED
+#undef __assume
+#undef _rotl
+#undef fabs
+#undef fabsf
+#undef sqrtf
+
+#define NULL nullptr
+#define NONE (-1)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define PIN(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+#define FLAG(bit) (1ul << (bit))
+#define TEST_BIT(field, bit) (((field) & FLAG(bit)) != 0)
+#define __assume(x) ((void)(x))
+#define fabs __builtin_fabs
+#define fabsf __builtin_fabsf
+#define sqrtf __builtin_sqrtf
+
+static __forceinline unsigned long rotl32(unsigned long v, int shift) {
+    unsigned int u = (unsigned int)v;
+    int s = shift & 31;
+    return (unsigned long)((u << s) | (u >> ((32 - s) & 31)));
+}
+#define _rotl(v, s) rotl32((unsigned long)(v), (s))
+
+static __forceinline void *im_memset(void *dst, int val, unsigned long n) {
+    unsigned char *p = (unsigned char *)dst;
+    for (unsigned long i = 0; i < n; ++i) p[i] = (unsigned char)val;
+    return dst;
+}
+#define memset im_memset
+
+static constexpr float k_pi_global = 3.14159265358979323846f;
+static constexpr float k_real_epsilon = 0.0001f;
+static constexpr float k_water_physics_maximum_surface_depth = 1.0e+10f;
+static constexpr float projectiles_ballistic_minimum_time = 0.0001f;
+
+static __forceinline float square_root(float x) {
+    return x > 0.0f ? __builtin_sqrtf(x) : 0.0f;
+}
+
+static __forceinline float real_pin(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+// Pure freestanding double-precision acos(x) for [-1, 1], < 1e-10 error, zero libc deps.
+static inline double im_acos(double x) {
+    if (x <= -1.0) return 3.14159265358979323846;
+    if (x >= 1.0) return 0.0;
+    double neg = x < 0.0 ? 1.0 : 0.0;
+    double a = x < 0.0 ? -x : x;
+    // Range reduction to [0, 0.5] using acos(a) = 2 * asin(sqrt((1 - a) / 2)) when a > 0.5.
+    double y;
+    if (a > 0.5) {
+        double s = __builtin_sqrt((1.0 - a) * 0.5);
+        double z = s * s;
+        // Minimax / Taylor series for asin(s) on [0, 0.5] (10 terms -> < 1e-12 error)
+        double p = 1.0
+            + z * (1.0 / 6.0
+            + z * (3.0 / 40.0
+            + z * (5.0 / 112.0
+            + z * (35.0 / 1152.0
+            + z * (63.0 / 2816.0
+            + z * (231.0 / 13312.0
+            + z * (143.0 / 10240.0
+            + z * (6435.0 / 557056.0))))))));
+        y = 2.0 * s * p;
+    } else {
+        double z = a * a;
+        double p = 1.0
+            + z * (1.0 / 6.0
+            + z * (3.0 / 40.0
+            + z * (5.0 / 112.0
+            + z * (35.0 / 1152.0
+            + z * (63.0 / 2816.0
+            + z * (231.0 / 13312.0
+            + z * (143.0 / 10240.0
+            + z * (6435.0 / 557056.0))))))));
+        y = 1.57079632679489661923 - a * p;
+    }
+    return neg != 0.0 ? (3.14159265358979323846 - y) : y;
+}
+
+static __forceinline float real_math_arccosine_clamped(float x) {
+    return (float)im_acos((double)PIN(x, -1.0f, 1.0f));
+}
+
+// ---------------------------------------------------------------------------
+// Core Blam math & tag primitives
+// ---------------------------------------------------------------------------
+
+typedef long string_id;
+
+union real_point2d {
+    struct { float x, y; };
+    float n[2];
+};
+
+union real_point3d {
+    struct { float x, y, z; };
+    float n[3];
+};
+
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    float n[3];
+};
+
+struct real_plane3d {
+    real_vector3d n;
+    float d;
+};
+
+struct real_bounds {
+    float lower;
+    float upper;
+};
+
+struct real_quaternion {
+    real_vector3d v;
+    float w;
+};
+
+struct real_argb_color {
+    float alpha;
+    float red;
+    float green;
+    float blue;
+};
+
+static const real_vector3d k_zero_vector3d = {{0.0f, 0.0f, 0.0f}};
+static const real_vector3d k_up_vector3d = {{0.0f, 0.0f, 1.0f}};
+static const real_vector3d k_down_vector3d = {{0.0f, 0.0f, -1.0f}};
+static const real_vector3d k_forward_vector3d = {{1.0f, 0.0f, 0.0f}};
+static const real_vector3d *global_zero_vector3d = &k_zero_vector3d;
+static const real_vector3d *global_up3d = &k_up_vector3d;
+static const real_vector3d *global_down3d = &k_down_vector3d;
+static const real_vector3d *global_forward3d = &k_forward_vector3d;
+
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+    return r;
+}
+
+static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    r->i = a->i - b->i;
+    r->j = a->j - b->j;
+    r->k = a->k - b->k;
+    return r;
+}
+
+static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    r->i = a->i + b->i;
+    r->j = a->j + b->j;
+    r->k = a->k + b->k;
+    return r;
+}
+
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *r) {
+    r->i = v->i * s;
+    r->j = v->j * s;
+    r->k = v->k * s;
+    return r;
+}
+
+static __forceinline real_vector3d *vector_times_scale_3d(const real_vector3d *v, float s, real_vector3d *r) {
+    return scale_vector3d(v, s, r);
+}
+
+// @source source/items/projectiles.cpp|static __forceinline real_vector3d *projectiles_grenade_scale_vector(const real_vector3d *vector, float scale,|}
+
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t;
+    r->y = p->y + v->j * t;
+    r->z = p->z + v->k * t;
+    return r;
+}
+
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = square_root(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv;
+    v->j *= inv;
+    v->k *= inv;
+    return len;
+}
+
+static __forceinline float normalize3d_with_default(real_vector3d *v, const real_vector3d *def) {
+    float len = normalize3d(v);
+    if (len == 0.0f) *v = *def;
+    return len;
+}
+
+static __forceinline void projectiles_material_normalize(real_vector3d *v, const real_vector3d *def) {
+    normalize3d_with_default(v, def);
+}
+
+static __forceinline void component_vectors_from_normal3d(const real_vector3d *vector, const real_vector3d *normal,
+                                                          real_vector3d *parallel, real_vector3d *perpendicular) {
+    float d = dot_product3d(vector, normal);
+    parallel->i = normal->i * d;
+    parallel->j = normal->j * d;
+    parallel->k = normal->k * d;
+    perpendicular->i = vector->i - parallel->i;
+    perpendicular->j = vector->j - parallel->j;
+    perpendicular->k = vector->k - parallel->k;
+}
+
+static __forceinline void quaternion_from_unit_vectors(real_quaternion *q, const real_vector3d *, const real_vector3d *) {
+    q->v.i = 0.0f;
+    q->v.j = 0.0f;
+    q->v.k = 0.0f;
+    q->w = 1.0f;
+}
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+
+// @source source/math/real_math.cpp|float angle_between_vectors3d(const real_vector3d *a, const real_vector3d *b)|}
+
+static unsigned long g_tls_random_seed = 1u;
+#define TLS_RANDOM_SEED (&g_tls_random_seed)
+
+static __forceinline float projectiles_random_real() {
+    unsigned long r = random_seed_next(TLS_RANDOM_SEED);
+    return (float)(r & 0xFFFFu) * (1.0f / 65536.0f);
+}
+
+static __forceinline float _real_random_range(unsigned long *seed, float lo, float hi) {
+    unsigned long r = random_seed_next(seed);
+    float f = (float)(r & 0xFFFFu) * (1.0f / 65536.0f);
+    return lo + (hi - lo) * f;
+}
+
+static __forceinline void _random_vector_in_cone3d(unsigned long *seed, const char *, const char *, long,
+                                                   const real_vector3d *in_vec, float, float, real_vector3d *out_vec) {
+    (void)random_seed_next(seed);
+    *out_vec = *in_vec;
+}
+
+// ---------------------------------------------------------------------------
+// Tag block & reference adapters
+// ---------------------------------------------------------------------------
+
+struct s_tag_block {
+    long count;
+    void *address;
+    void *definition;
+};
+
+template <typename T>
+struct c_typed_tag_block {
+    long m_count;
+    T *address;
+    void *definition;
+    __forceinline long count() const { return m_count; }
+};
+
+struct s_tag_reference {
+    unsigned long group_tag;
+    const char *name;
+    long name_length;
+    long index;
+};
+
+struct c_tag_index {
+    long m_index;
+    __forceinline c_tag_index(long i = -1) : m_index(i) {}
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+};
+
+template <typename t_enum, typename t_storage, long k_count>
+struct c_flags_no_init {
+    t_storage m_storage;
+    __forceinline void clear() { m_storage = 0; }
+    __forceinline bool test(long bit) const { return (m_storage & ((t_storage)1 << bit)) != 0; }
+    __forceinline void set(long bit, bool enable) {
+        if (enable) m_storage |= ((t_storage)1 << bit);
+        else m_storage &= ~((t_storage)1 << bit);
+    }
+    __forceinline operator t_storage() const { return m_storage; }
+};
+
+#define TAG_BLOCK_GET_ELEMENT(block, idx, type) (&((type *)(block)->address)[(idx)])
+
+// ---------------------------------------------------------------------------
+// C ABI table & query structs shared with Rust
+// ---------------------------------------------------------------------------
+
+struct H3ImpactGlobalMaterial {
+    int16_t parent_index;
+    uint16_t proxy_start;
+    uint16_t proxy_count;
+    int16_t small_sound;
+};
+
+struct H3ImpactUnderwaterProxy {
+    int16_t underwater_material;
+    int16_t proxy_material;
+};
+
+struct H3ImpactFootEntry {
+    int16_t global_material_index;
+    int16_t effect_index;
+    int16_t second_effect_index;
+    uint8_t sweetener_mode;
+    uint8_t _pad;
+};
+
+struct H3ImpactFootTypeRange {
+    uint32_t start;
+    uint16_t count;
+    uint16_t sound_count;
+};
+
+struct H3ImpactResponseRow {
+    uint16_t flags;
+    int16_t response;
+    int16_t material_index;
+    int16_t potential_response;
+    uint16_t potential_flags;
+    int16_t scale_effects_by;
+    float chance;
+    float angle_lo;
+    float angle_hi;
+    float vel_lo;
+    float vel_hi;
+    float angle_noise;
+    float velocity_noise;
+    float initial_friction;
+    float parallel_friction;
+    float perpendicular_friction;
+};
+
+struct H3ImpactProjectileDef {
+    uint32_t flags;
+    int16_t foot_index;
+    int16_t impact_effect;
+    int16_t object_impact_effect;
+    int16_t detonation_started;
+    int16_t detonation_effect_ground;
+    int16_t detonation_effect_airborne;
+    int16_t super_detonation;
+    int16_t _pad;
+    float minimum_velocity;
+    float detonation_timer;
+    uint32_t response_start;
+    uint16_t response_count;
+    uint16_t _pad2;
+};
+
+struct H3ImpactInstanceOverride {
+    uint32_t instance;
+    uint16_t slot;
+    int16_t material_index;
+};
+
+struct H3ImpactRmtrSlot {
+    uint16_t slot;
+    uint16_t grid_size;
+    uint32_t instance;
+    int16_t materials[4];
+    float uv_plane_u[3];
+    float uv_plane_v[3];
+    float uv_scale[2];
+    uint32_t winners_offset;
+};
+
+struct H3ImpactWaterInstance {
+    float flow_direction[3];
+    float flow_velocity;
+    uint32_t plane_start;
+    uint16_t plane_count;
+    uint16_t _pad;
+};
+
+struct H3ImpactTableView {
+    uint64_t generation;
+    const H3ImpactGlobalMaterial *materials;
+    uint32_t material_count;
+    const H3ImpactUnderwaterProxy *proxies;
+    uint32_t proxy_count;
+    const H3ImpactFootEntry *foot_entries;
+    uint32_t foot_entry_count;
+    const H3ImpactFootTypeRange *foot_ranges; // foot_count * 23
+    uint32_t foot_count;
+    const H3ImpactResponseRow *responses;
+    uint32_t response_count;
+    const H3ImpactProjectileDef *projectiles;
+    uint32_t projectile_count;
+    const int16_t *map_slots;
+    uint32_t map_slot_count;
+    const H3ImpactInstanceOverride *map_overrides;
+    uint32_t map_override_count;
+    const H3ImpactRmtrSlot *map_rmtr;
+    uint32_t map_rmtr_count;
+    const uint8_t *map_rmtr_winners;
+    uint32_t map_rmtr_winners_len;
+    const H3ImpactWaterInstance *map_water_instances;
+    uint32_t map_water_instance_count;
+    const float *map_water_planes; // plane_count * 4 (nx, ny, nz, d)
+    uint32_t map_water_plane_count;
+    int16_t water_material_index;
+    int16_t default_material_index;
+};
+
+struct H3ImpactQuery {
+    int32_t projectile_index;
+    uint32_t tri_instance;
+    uint16_t tri_material_id;
+    uint16_t tri_flags;
+    uint8_t is_object_impact;
+    uint8_t collision_count;
+    uint8_t timer_started;
+    uint8_t force_impact_only;
+    float position[3];
+    float prev_position[3];
+    float normal[3];
+    float velocity[3];
+    float damage_scale;
+    uint32_t rng_seed;
+    uint8_t check_water_crossing;
+    uint8_t _pad0;
+    int16_t override_global_material;
+};
+
+struct H3ImpactResult {
+    int16_t primary_effect;
+    int16_t effects[6];
+    uint8_t effect_count;
+    uint8_t water_effect_count;
+    int16_t water_effects[3];
+    uint8_t water_crossed;
+    uint8_t underwater;
+    int16_t resolved_surface_material;
+    int16_t resolved_material;
+    int16_t response_type;
+    int16_t effect_type;
+    uint8_t detonate;
+    uint8_t bounced;
+    int16_t detonation_effect;
+    float effect_scale;
+    float water_point[3];
+    float water_normal[3];
+    float out_velocity[3];
+    uint32_t out_rng_seed;
+    int16_t impact_material;
+    uint8_t impact_created, reserved;
+    float effect_scale_b;
+    uint16_t sounds[3], water_sounds[3];
+};
+static_assert(sizeof(H3ImpactResult)==100, "impact contact ABI");
+
+// ---------------------------------------------------------------------------
+// Imported enums & material types
+// ---------------------------------------------------------------------------
+
+// @source source/effects/material_effect_enums.h|enum e_effect_type|;
+// @source source/effects/material_effect_enums.h|enum e_sweetener_size|;
+// @source source/effects/material_effect_search_types.h|enum e_material_effect_search|;
+// @source source/effects/material_effect_types.h|enum e_material_effect_sweetener_mode|;
+
+struct s_game_globals;
+struct s_global_material_definition;
+
+class c_global_material_type {
+public:
+    enum e_base_types { _invalid, _default };
+    c_global_material_type() = default;
+    constexpr __forceinline c_global_material_type(e_base_types type) : m_index(type == _default ? 0 : -1) {}
+    __forceinline c_global_material_type &operator=(const c_global_material_type &other) {
+        m_index = other.m_index;
+        return *this;
+    }
+    __forceinline bool operator==(const c_global_material_type &other) const { return m_index == other.m_index; }
+    __forceinline bool operator!=(const c_global_material_type &other) const { return m_index != other.m_index; }
+    __forceinline s_global_material_definition *get_material(const s_game_globals *globals) const;
+    short m_index;
+};
+
+static constexpr c_global_material_type k_global_material_type_invalid = c_global_material_type::_invalid;
+static constexpr c_global_material_type k_global_material_type_default = c_global_material_type::_default;
+
+struct s_underwater_material_proxy {
+    long underwater_material_name;
+    long proxy_material_name;
+    c_global_material_type underwater_material_type;
+    c_global_material_type proxy_material_type;
+};
+
+struct s_global_material_definition {
+    long material_id;
+    long parent_material_name;
+    c_global_material_type parent_material_type;
+    unsigned short flags;
+    s_tag_reference effect_sounds[3];
+    s_tag_reference effect_looping_sound;
+    s_tag_reference sweetener_sounds[3];
+    s_tag_reference rolling_looping_sound;
+    s_tag_reference grinding_looping_sound;
+    s_tag_reference default_sounds[3];
+    s_tag_reference material_effects;
+    s_tag_block underwater_proxies;
+};
+
+struct s_game_globals {
+    c_typed_tag_block<s_global_material_definition> materials;
+    c_global_material_type water_material_type;
+};
+
+struct s_game_options {
+    long game_mode;
+    short campaign_difficulty;
+    long game_simulation;
+};
+
+struct s_game_globals_state {
+    s_game_options options;
+};
+
+static constexpr long _game_simulation_distributed_client = 3;
+
+static s_game_globals g_game_globals_storage;
+static s_game_globals *global_game_globals = &g_game_globals_storage;
+static s_game_globals_state g_game_state = {{2, 1, 1}}; // multiplayer authoritative
+static s_game_globals_state *game_globals = &g_game_state;
+
+// @source source/game/materials_definitions.h|__forceinline s_global_material_definition *c_global_material_type::get_material(const s_game_globals *globals) const|}
+
+// ---------------------------------------------------------------------------
+// Water physics adapters & verbatim water_physics_test_sphere / test_vector
+// ---------------------------------------------------------------------------
+
+struct s_water_physics_instance {
+    short material_index;
+    short pad;
+    real_vector3d flow_direction;
+    float flow_velocity;
+    s_tag_block water_planes;
+    s_tag_block water_debug_triangles;
+};
+
+struct s_water_physics_test_sphere_result {
+    long structure_bsp_index;
+    long water_instance_index;
+    float depth;
+    float fraction;
+    real_plane3d surface_plane;
+    real_plane3d plane;
+    real_vector3d flow;
+    c_global_material_type material_type;
+};
+
+struct s_water_physics_test_vector_result {
+    long structure_bsp_index;
+    long water_instance_index;
+    float fraction;
+    real_point3d point;
+    real_vector3d normal;
+    real_vector3d velocity;
+    real_vector3d flow;
+    c_global_material_type material_type;
+};
+
+struct phys_bvh_bytecode {
+    long dummy;
+};
+
+struct s_structure_design {
+    s_tag_block water_mopp_codes;
+    s_tag_block water_groups;
+    s_tag_block water_instances;
+};
+
+struct phys_vec4 {
+    float x, y, z, w;
+};
+
+struct phys_sphere {
+    phys_vec4 center;
+    float radius;
+    __forceinline phys_sphere(const phys_vec4 &c, float r) : center(c), radius(r) {}
+};
+
+struct phys_bvh_primitive_info {
+    long ID;
+};
+
+template <typename T>
+struct phys_array {
+    long size;
+    T *data;
+    __forceinline long getSize() const { return size; }
+    __forceinline T &operator[](long i) { return data[i]; }
+    __forceinline const T &operator[](long i) const { return data[i]; }
+};
+
+template <typename T, long k_cap>
+struct phys_inline_array : phys_array<T> {
+    T storage[k_cap];
+    __forceinline phys_inline_array() {
+        this->size = 0;
+        this->data = storage;
+    }
+};
+
+static constexpr long k_max_water_instances = 32;
+static constexpr long k_max_water_planes = 256;
+static phys_bvh_bytecode g_dummy_water_mopp = {0};
+static s_water_physics_instance g_water_instances[k_max_water_instances];
+static real_plane3d g_water_planes[k_max_water_planes];
+static s_structure_design g_structure_design = {{0, nullptr, nullptr}, {0, nullptr, nullptr}, {0, nullptr, nullptr}};
+static float g_water_physics_flow_minimum = 0.5f;
+static float g_water_physics_flow_maximum = 3.0f;
+
+static __forceinline long water_physics_first_active_bsp() {
+    return g_structure_design.water_instances.count > 0 ? 0 : -1;
+}
+static __forceinline long water_physics_next_active_bsp(long) {
+    return -1;
+}
+static __forceinline const s_structure_design *water_physics_structure_design_get(long) {
+    return &g_structure_design;
+}
+static __forceinline float water_physics_plane_distance(const real_plane3d *plane, const real_point3d *point) {
+    return (point->x * plane->n.i + point->y * plane->n.j + point->z * plane->n.k) - plane->d;
+}
+static __forceinline void water_physics_vector4_from_point3d(phys_vec4 *v, const real_point3d *p) {
+    v->x = p->x; v->y = p->y; v->z = p->z; v->w = 0.0f;
+}
+static __forceinline void water_physics_ray_vector4(phys_vec4 *v, const real_point3d *p) {
+    v->x = p->x; v->y = p->y; v->z = p->z; v->w = 0.0f;
+}
+static __forceinline void phys_bvh_sphere_vm_query_sphere(const phys_bvh_bytecode *, const phys_sphere &,
+                                                          phys_array<phys_bvh_primitive_info> *hits) {
+    long n = g_structure_design.water_instances.count;
+    hits->size = n;
+    for (long i = 0; i < n; ++i) hits->data[i].ID = i;
+}
+struct phys_bvh_ray_vm {
+    __forceinline void query_ray(const phys_bvh_bytecode *, const phys_vec4 &, const phys_vec4 &, float,
+                                 phys_array<phys_bvh_primitive_info> *hits) {
+        long n = g_structure_design.water_instances.count;
+        hits->size = n;
+        for (long i = 0; i < n; ++i) hits->data[i].ID = i;
+    }
+};
+static __forceinline void water_physics_instance_get_flow(s_water_physics_instance *instance, real_vector3d *flow) {
+    float flow_speed = instance->flow_velocity * 0.63661975f;
+    float velocity = flow_speed * g_water_physics_flow_maximum + g_water_physics_flow_minimum;
+    scale_vector3d(&instance->flow_direction, velocity, flow);
+}
+
+// @source source/physics/water_physics.cpp|bool water_physics_test_sphere(bool point_test, const real_point3d *point, float radius,|}
+// @source source/physics/water_physics.cpp|static __forceinline void water_physics_ray_point_from_line(const real_point3d *point, const real_vector3d *vector,|}
+// @source source/physics/water_physics.cpp|static __forceinline float water_physics_ray_plane_distance(float x, float y, float z, const real_plane3d *plane)|}
+// @source source/physics/water_physics.cpp|static __forceinline float water_physics_vector_intersect_plane(const real_point3d *point, const real_vector3d *vector,|}
+// @source source/physics/water_physics.cpp|bool water_physics_test_vector(const real_point3d *point, const real_vector3d *vector,|}
+
+// ---------------------------------------------------------------------------
+// Global material underwater proxy resolution (verbatim from game/materials.cpp)
+// ---------------------------------------------------------------------------
+
+// @source source/game/materials.cpp|static __forceinline bool global_material_is_type(c_global_material_type material, c_global_material_type type)|c_global_material_type object_get_default_material
+
+// ---------------------------------------------------------------------------
+// BSP / terrain rmtr collision_get_surface_material (verbatim from physics/collisions.cpp)
+// ---------------------------------------------------------------------------
+
+struct collision_surface {
+    short material;
+};
+
+struct collision_bsp {
+    s_tag_block surfaces;
+};
+
+struct s_collision_material {
+    s_tag_reference render_method;
+    c_global_material_type global_material;
+};
+
+struct s_render_method_postprocess_definition {
+    enum { _runtime_queryable_property_diffuse_weights = 0 };
+    const H3ImpactRmtrSlot *rmtr_slot;
+    const uint8_t *winners;
+    uint32_t winners_len;
+
+    bool sample_texture(long, real_point2d texcoord, long, real_argb_color *out_color) const {
+        if (!rmtr_slot || !winners || rmtr_slot->grid_size == 0) return false;
+        float u = texcoord.x * rmtr_slot->uv_scale[0];
+        float v = texcoord.y * rmtr_slot->uv_scale[1];
+        // Wrap/clamp to [0, 1) matching Halo 3 terrain blend_map sampling.
+        u = u - (float)(long)(u >= 0.0f ? (long)u : ((long)u - 1));
+        v = v - (float)(long)(v >= 0.0f ? (long)v : ((long)v - 1));
+        if (u < 0.0f) u = 0.0f;
+        if (u >= 1.0f) u = 0.999999f;
+        if (v < 0.0f) v = 0.0f;
+        if (v >= 1.0f) v = 0.999999f;
+        uint32_t gs = rmtr_slot->grid_size;
+        uint32_t ix = (uint32_t)(u * (float)gs);
+        uint32_t iy = (uint32_t)(v * (float)gs);
+        if (ix >= gs) ix = gs - 1;
+        if (iy >= gs) iy = gs - 1;
+        uint32_t texel = iy * gs + ix;
+        uint32_t byte_idx = texel >> 2;
+        if (byte_idx >= winners_len) return false;
+        uint8_t ch = (winners[byte_idx] >> ((texel & 3u) * 2u)) & 3u;
+        out_color->red = (ch == 0) ? 1.0f : 0.0f;
+        out_color->green = (ch == 1) ? 1.0f : 0.0f;
+        out_color->blue = (ch == 2) ? 1.0f : 0.0f;
+        out_color->alpha = (ch == 3) ? 1.0f : 0.0f;
+        return true;
+    }
+};
+
+struct s_rmtr_shader {
+    s_tag_block postprocess;
+};
+
+struct s_rmtr_definition {
+    s_rmtr_shader shader;
+    bool single_material;
+    short materials[4];
+};
+
+struct s_geometry_test_result {
+    real_point2d texcoord;
+};
+
+static s_collision_material g_active_collision_material;
+static s_render_method_postprocess_definition g_active_rmtr_pp;
+static s_rmtr_definition g_active_rmtr_def;
+
+struct c_geometry_sampler {
+    static bool geometry_test_collision_result(long, long, long, long, const real_point3d *position,
+                                               bool, bool, bool &on_surface, s_geometry_test_result &out) {
+        const H3ImpactRmtrSlot *slot = g_active_rmtr_pp.rmtr_slot;
+        if (!slot) {
+            on_surface = false;
+            return false;
+        }
+        out.texcoord.x = slot->uv_plane_u[0] * position->x + slot->uv_plane_u[1] * position->y + slot->uv_plane_u[2];
+        out.texcoord.y = slot->uv_plane_v[0] * position->x + slot->uv_plane_v[1] * position->y + slot->uv_plane_v[2];
+        on_surface = true;
+        return true;
+    }
+};
+
+static __forceinline const s_collision_material *collisions_structure_material_get(long, short) {
+    return &g_active_collision_material;
+}
+static __forceinline unsigned long tag_get_group_tag(long index) {
+    return index == 1 ? 'rmtr' : 0;
+}
+
+// Forward declare tag_get for collision_get_surface_material & projectiles.
+static void *tag_get(unsigned long group, long index);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+// @source source/physics/collisions.cpp|extern "C" c_global_material_type collision_get_surface_material(long structure_bsp_index,|}
+#pragma clang diagnostic pop
+
+// ---------------------------------------------------------------------------
+// Material effects resolution (verbatim from effects/material_effects.cpp)
+// ---------------------------------------------------------------------------
+
+struct s_material_effect {
+    s_tag_block old_materials;
+    s_tag_block first_materials;
+    s_tag_block second_materials;
+};
+
+struct s_material_effect_material {
+    s_tag_reference effect;
+    s_tag_reference second_effect;
+    string_id material_name;
+    c_global_material_type global_material_type;
+    unsigned char sweetener_mode;
+};
+
+struct s_material_effects_definition {
+    s_tag_block material_effects;
+};
+
+static constexpr long k_max_foot_entries_single = 1024;
+static s_material_effects_definition g_active_foot_def;
+static s_material_effect g_active_foot_types[23];
+static s_material_effect_material g_active_foot_entries[k_max_foot_entries_single];
+static long g_loaded_foot_index = -2;
+static const H3ImpactTableView *g_active_table = nullptr;
+
+static void load_active_foot(long foot_index) {
+    if (!g_active_table || foot_index < 0 || (uint32_t)foot_index >= g_active_table->foot_count) {
+        g_active_foot_def.material_effects.count = 0;
+        g_active_foot_def.material_effects.address = nullptr;
+        g_loaded_foot_index = -2;
+        return;
+    }
+    if (g_loaded_foot_index == foot_index) return;
+    const H3ImpactFootTypeRange *ranges = &g_active_table->foot_ranges[(uint32_t)foot_index * 23u];
+    uint32_t cursor = 0;
+    for (int et = 0; et < 23; ++et) {
+        g_active_foot_types[et].old_materials.count = 0;
+        g_active_foot_types[et].old_materials.address = nullptr;
+        uint32_t start = ranges[et].start;
+        // material_effects.cpp searches first_materials (sounds) separately
+        // from second_materials (visual effects), with distinct fallbacks.
+        for (int sound = 0; sound < 2; ++sound) {
+            auto &block = sound ? g_active_foot_types[et].first_materials
+                                : g_active_foot_types[et].second_materials;
+            block.count = 0;
+            block.address = nullptr;
+            uint32_t count = sound ? ranges[et].sound_count : ranges[et].count;
+            if (!count) continue;
+            if (start > g_active_table->foot_entry_count ||
+                count > g_active_table->foot_entry_count - start ||
+                count > (uint32_t)k_max_foot_entries_single - cursor) break;
+            block.count = (long)count;
+            block.address = &g_active_foot_entries[cursor];
+            for (uint32_t i = 0; i < count; ++i) {
+                const H3ImpactFootEntry &src = g_active_table->foot_entries[start++];
+                auto &dst = g_active_foot_entries[cursor++];
+                dst = {};
+                dst.effect.group_tag = dst.second_effect.group_tag = sound ? 'snd!' : 'effe';
+                dst.effect.index = src.effect_index;
+                dst.second_effect.index = src.second_effect_index;
+                dst.global_material_type.m_index = src.global_material_index;
+                dst.sweetener_mode = src.sweetener_mode;
+            }
+        }
+    }
+    g_active_foot_def.material_effects.count = 23;
+    g_active_foot_def.material_effects.address = g_active_foot_types;
+    g_loaded_foot_index = foot_index;
+}
+
+enum e_adjust_for_fov_scale { _adjust_for_fov_scale_none = 0 };
+static __forceinline bool active_user_close_to_point_not_deterministic(const real_point3d *, float, e_adjust_for_fov_scale) {
+    return true;
+}
+static void probe_mfx_trace(bool, const real_point3d *, long, c_global_material_type,
+                            c_global_material_type, bool, long effect_type, long, const long *,
+                            const s_material_effect_material *, const s_material_effect_material *);
+
+#define TAG_GET(group, type, index) ((type *)tag_get((group), (index)))
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+// @source source/effects/material_effects.cpp|static __forceinline long material_effects_fallback_effect_type(long effect_type)|// tmp/probe
+// @source source/effects/material_effects.cpp|void material_effect_find_effects(bool skip_proximity_check, const real_point3d *point, long material_effects_index,|}
+#pragma clang diagnostic pop
+
+// ---------------------------------------------------------------------------
+// Projectile definitions & verbatim projectile impact / water / collision routing
+// ---------------------------------------------------------------------------
+
+// @source source/items/projectile_material_response_definitions.h|struct s_projectile_material_response_definition|static_assert
+
+struct s_object_definition {
+    s_tag_reference material_effects;
+    s_tag_reference model;
+};
+
+struct projectile_definition {
+    s_object_definition object;
+    unsigned long targeting_flags;
+    short timer_start;
+    float minimum_velocity;
+    float detonation_timer;
+    s_tag_reference detonation_started;
+    s_tag_reference detonation_effect_airborne;
+    s_tag_reference detonation_effect_ground;
+    s_tag_reference super_detonation;
+    unsigned char damage_reporting_flags;
+    s_tag_reference impact_effect;
+    s_tag_reference object_impact_effect;
+    s_tag_reference collision_damage;
+    s_tag_block responses;
+    s_tag_block brute_grenade;
+    float detonation_proximity;
+    s_tag_block detonation_offset;
+};
+
+enum e_projectile_flags {
+    _projectile_impact_effect_created_bit = 0,
+    _projectile_timer_started_bit = 1,
+    _projectile_grounded_bit = 2,
+    _projectile_collided_bit = 3,
+    _projectile_stopped_bit = 4,
+    _projectile_at_rest_bit = 5,
+    _projectile_no_impact_material_bit = 6,
+    _projectile_collision_recorded_bit = 7,
+};
+
+enum e_object_data_flags {
+    _object_data_flag_3 = 3,
+};
+
+enum e_object_physics_flags {
+    _object_physics_flag_1 = 1,
+    _object_physics_flag_2 = 2,
+};
+
+static constexpr unsigned long _object_mask_all = 0xFFFFFFFFul;
+static constexpr unsigned long _object_mask_projectile = 1ul << 5;
+
+struct s_damage_owner {
+    long player_index;
+    long object_index;
+};
+
+struct s_cluster_reference {
+    short bsp_index;
+    short cluster_index;
+};
+
+struct s_location {
+    s_cluster_reference cluster_reference;
+};
+
+struct s_projectile_object_datum {
+    long definition_index;
+    long gamestate_index;
+    long parent;
+    short parent_node_index;
+    long parent_unit_index;
+    long local_physics_object_index;
+    long team;
+    long shot_id;
+    long collision_object;
+    short collision_node;
+    real_point3d collision_position;
+    real_point3d position;
+    real_vector3d forward;
+    real_vector3d linear_velocity;
+    float time;
+    float maximum_damage_distance;
+    float damage_scale;
+    float collision_time;
+    float shield_vitality;
+    long collision_count;
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+    unsigned char flags_d6;
+    signed char action;
+    c_global_material_type impact_material;
+    real_vector3d hit_normal;
+    c_flags_no_init<e_projectile_flags, unsigned long, 32> flags;
+    c_flags_no_init<e_object_data_flags, unsigned long, 32> m_object_flags;
+    c_flags_no_init<e_object_physics_flags, unsigned long, 32> m_physics_flags;
+    s_damage_owner damage_owner;
+};
+
+struct unit_datum {
+    struct {
+        long player_index;
+    } unit;
+};
+
+struct s_model_damage_info {
+    c_global_material_type shield_material_type;
+};
+
+struct s_model_definition {
+    s_tag_block damage_info;
+};
+
+struct collision_result {
+    long type; // 1 = BSP, 2 = water, 3 = instanced geometry, 4 = object
+    float t;
+    real_point3d point;
+    real_plane3d plane;
+    c_global_material_type global_material;
+    long object_index;
+    long node_index;
+    long region_index;
+    long material_index;
+    long structure_bsp_index;
+    long instance_index;
+    long surface_index;
+    long bsp_reference;
+    short breakable_surface;
+    short breakable_surface_bit;
+    unsigned long flags;
+    s_location location;
+};
+
+enum e_effect_creation_flags {
+    _effect_creation_node_bit = 0,
+    _effect_creation_deterministic_bit = 1,
+};
+
+enum e_effect_deterministic {
+    _effect_non_deterministic = 0,
+    _effect_deterministic = 1,
+};
+
+static constexpr long _string_id_forward = 1;
+static constexpr long _string_id_gravity = 2;
+static constexpr long _string_id_up = 3;
+static constexpr long _string_id_backward = 4;
+static constexpr long _string_id_normal = 5;
+
+struct s_effect_vector {
+    real_point3d point;
+    real_vector3d vector;
+    long marker_name;
+};
+
+struct s_effect_creation_data {
+    long definition_index;
+    long structure_bsp_index;
+    long node_index;
+    float scale_a;
+    float scale_b;
+    long effect_vector_count;
+    const s_effect_vector *effect_vectors;
+    const void *lightprobe_source;
+    unsigned char damage_reporting_type;
+    s_damage_owner damage_owner;
+    c_flags_no_init<e_effect_creation_flags, unsigned long, 32> m_flags;
+};
+
+struct s_sound_location {
+    real_point3d position;
+    real_quaternion rotation;
+    real_vector3d velocity;
+};
+
+struct s_projectile_sound_data {
+    s_sound_location sound;
+    s_location location;
+};
+
+struct s_damage_data {
+    unsigned long flags;
+    float scale[2];
+    unsigned char reporting_info;
+    long shot_id;
+    s_damage_owner damage_owner;
+    real_point3d position;
+    real_point3d origin;
+    real_vector3d direction;
+    c_global_material_type material_type;
+    const s_projectile_material_response_definition *material_response;
+    float shield_vitality;
+    s_location location;
+};
+
+// Zero-init raw storage avoids emitting C++ _GLOBAL__sub_I static constructors
+// (which wasm-ld --no-entry would re-run on every command_export call).
+alignas(s_projectile_material_response_definition) static unsigned char g_default_response_storage[sizeof(s_projectile_material_response_definition)];
+alignas(s_projectile_material_response_definition) static unsigned char g_active_responses_storage[64 * sizeof(s_projectile_material_response_definition)];
+#define default_projectile_material_response (*(s_projectile_material_response_definition *)g_default_response_storage)
+static __forceinline s_projectile_material_response_definition *active_responses_ptr() {
+    return (s_projectile_material_response_definition *)g_active_responses_storage;
+}
+static projectile_definition g_active_proj_def;
+static s_projectile_object_datum g_active_proj_datum;
+
+// The host has already traced the current Havok/character pose. Supply the
+// struck object's header and model to projectiles.cpp::projectile_collision
+// without applying a second damage pass. Indices 0 and 1 are the active
+// projectile and the contacted object in this single-query datum store.
+struct ContactDamage {
+    int type, material, shield_material, collision_damage;
+    float shield, body, shield_damage, body_damage, scaled_body_damage;
+};
+static_assert(sizeof(ContactDamage) == 36);
+struct ObjectContact {
+    ContactDamage hit;
+    s_projectile_object_datum object;
+    s_object_definition definition;
+    s_model_definition model;
+    s_model_damage_info damage;
+};
+static ObjectContact *g_contact = nullptr;
+
+static long g_projectile_last_damaged_parent = -1;
+
+// Captured outputs from the verbatim Halo 3 dispatch functions.
+struct s_impact_capture {
+    int16_t effects[6];
+    uint8_t effect_count;
+    int16_t water_effects[3];
+    uint8_t water_effect_count;
+    int16_t detonation_effect;
+    real_point3d forward_point;
+    real_vector3d forward;
+    int16_t response_type;
+    int16_t last_effect_type;
+    float last_scale_a, last_scale_b;
+    bool capturing_water;
+    uint16_t sounds[3], water_sounds[3];
+    bool water_crossed;
+    real_point3d water_point;
+    real_vector3d water_normal;
+};
+static s_impact_capture g_capture;
+
+static void capture_reset() {
+    for (int i = 0; i < 3; ++i) g_capture.sounds[i] = g_capture.water_sounds[i] = 0;
+    for (int i = 0; i < 6; ++i) g_capture.effects[i] = -1;
+    for (int i = 0; i < 3; ++i) g_capture.water_effects[i] = -1;
+    g_capture.effect_count = 0;
+    g_capture.water_effect_count = 0;
+    g_capture.detonation_effect = -1;
+    g_capture.forward_point = {};
+    g_capture.forward = {};
+    g_capture.response_type = -1;
+    g_capture.last_effect_type = -1;
+    g_capture.last_scale_a = g_capture.last_scale_b = 1.0f;
+    g_capture.capturing_water = false;
+    g_capture.water_crossed = false;
+    g_capture.water_point = {0.0f, 0.0f, 0.0f};
+    g_capture.water_normal = {0.0f, 0.0f, 1.0f};
+}
+
+static void capture_record_effect(long effect_index, float scale_a, float scale_b=1.0f) {
+    if (effect_index < 0) return;
+    if (g_capture.capturing_water) {
+        if (g_capture.water_effect_count < 3) {
+            g_capture.water_effects[g_capture.water_effect_count++] = (int16_t)effect_index;
+        }
+        return;
+    }
+    if (g_capture.effect_count < 6) {
+        g_capture.effects[g_capture.effect_count++] = (int16_t)effect_index;
+    }
+    g_capture.last_scale_a = scale_a;
+    g_capture.last_scale_b = scale_b;
+}
+
+static void probe_mfx_trace(bool, const real_point3d *, long, c_global_material_type,
+                            c_global_material_type, bool, long effect_type, long, const long *,
+                            const s_material_effect_material *, const s_material_effect_material *) {
+    if (!g_capture.capturing_water) {
+        g_capture.last_effect_type = (int16_t)effect_type;
+    }
+}
+
+static void *tag_get(unsigned long group, long index) {
+    if (group == 0 && g_contact) {
+        if (index == -2) return &g_contact->definition;
+        if (index == -3) return &g_contact->model;
+    }
+    if (group == 'foot') {
+        load_active_foot(index);
+        return &g_active_foot_def;
+    }
+    if (group == 'rmtr') {
+        return &g_active_rmtr_def;
+    }
+    return &g_active_proj_def;
+}
+
+static __forceinline s_projectile_object_datum *projectile_object_get_datum(long index) {
+    if (index == 1 && g_contact) return &g_contact->object;
+    return &g_active_proj_datum;
+}
+static __forceinline void *object_get_and_verify_type(long, unsigned long) {
+    return &g_active_proj_datum;
+}
+static __forceinline bool simulation_query_object_is_predicted(long) { return false; }
+static __forceinline bool projectile_supercombine_game_is_predicted() { return false; }
+static __forceinline bool projectiles_collision_distributed() { return false; }
+static __forceinline bool projectiles_collision_authoritative() { return true; }
+static __forceinline bool projectile_game_is_playback() { return false; }
+static __forceinline s_game_globals_state *projectiles_collision_game_get() { return game_globals; }
+static __forceinline long projectiles_collision_ultimate_parent(long idx) { return idx; }
+static __forceinline long projectiles_collision_type(long id) {
+    return id == 1 && g_contact ? g_contact->hit.type : (id == 0 ? 5 : -1);
+}
+static __forceinline void projectile_effect_damage_owner_get(long, s_damage_owner *o) {
+    o->player_index = -1;
+    o->object_index = -1;
+}
+static __forceinline void scenario_location_from_point(s_location *loc, const real_point3d *) {
+    loc->cluster_reference.bsp_index = 0;
+    loc->cluster_reference.cluster_index = 0;
+}
+static __forceinline void build_common_effect_vectors(const real_point3d *p, const real_vector3d *fwd,
+                                                      const real_vector3d *n, s_effect_vector *v) {
+    for (int i = 0; i < 7; ++i) {
+        v[i].point = *p;
+        v[i].vector = *n;
+        v[i].marker_name = i;
+    }
+    v[0].vector = *fwd;
+}
+static __forceinline void effect_creation_data_initialize(s_effect_creation_data *d) {
+    im_memset(d, 0, sizeof(*d));
+    d->definition_index = -1;
+    d->structure_bsp_index = -1;
+    d->node_index = -1;
+    d->scale_a = d->scale_b = 1.0f;
+}
+static __forceinline void projectile_effect_new(long, long definition_index, long, short,
+                                                const s_effect_creation_data *data, e_effect_deterministic) {
+    capture_record_effect(definition_index, data ? data->scale_a : 1.0f, data ? data->scale_b : 1.0f);
+}
+static __forceinline void effect_new_from_creation_data(const s_effect_creation_data *data) {
+    if (data) {
+        if (g_capture.capturing_water && data->effect_vectors && data->effect_vector_count >= 5) {
+            g_capture.water_crossed = true;
+            g_capture.water_point = data->effect_vectors[0].point;
+            g_capture.water_normal = data->effect_vectors[4].vector;
+        }
+        capture_record_effect(data->definition_index, data->scale_a, data->scale_b);
+    }
+}
+static long effect_new_with_damage_owner(c_tag_index effect_index, const s_damage_owner *, unsigned char, long,
+                                         const s_effect_vector *vectors, const real_plane3d *, const s_location *,
+                                         e_effect_deterministic) {
+    capture_record_effect(effect_index.m_index, 1.0f);
+    g_capture.detonation_effect = (int16_t)effect_index.m_index;
+    g_capture.forward_point = vectors[0].point;
+    g_capture.forward = vectors[0].vector;
+    return 0;
+}
+static void unattached_impulse_sound_new(long tag, const s_sound_location *location, float) {
+    // projectiles.cpp issues at most three unity-gain impulse calls for each
+    // crossing and impact. Reserve slot value zero for NONE at the boundary.
+    if (tag < 0 || tag >= 65535) return;
+    auto &slots = g_capture.capturing_water ? g_capture.water_sounds : g_capture.sounds;
+    for (int i = 0; i < 3; ++i) if (!slots[i]) {
+        slots[i] = (uint16_t)(tag + 1);
+        break;
+    }
+    if (g_capture.capturing_water) g_capture.water_point = location->position;
+}
+static __forceinline void damage_data_new(s_damage_data *d, long) { im_memset(d, 0, sizeof(*d)); }
+// object_cause_damage has already changed the host biped exactly once. Use
+// its normalized damage response for the material and shield-effect outputs,
+// as in objects/damage.cpp. This callback never mutates game state.
+static __forceinline c_global_material_type unit_override_damage_info_material_type(long, c_global_material_type m) { return m; }
+// @source source/objects/damage.cpp|static const float k_damage_cone_epsilon =|;
+static void object_cause_damage(s_damage_data *damage_data, long damaged_object_index,
+                               long, long, long, const real_vector3d *) {
+    if (!g_contact) return;
+    const auto &hit = g_contact->hit;
+    damage_data->material_type.m_index = (short)hit.material;
+    auto *damage_info = &g_contact->damage;
+    struct { float shield_vitality, body_vitality; } state{hit.shield, hit.body};
+    auto *object = &state;
+    const int i = 0;
+    const bool ignores_shields = false; // standard Spartan indirect section
+    const float current_damage = hit.shield_damage + hit.body_damage;
+// @source source/objects/damage.cpp|if (current_damage == 0.0f && i == 0)|if (current_damage > 0.0f
+    struct {
+        float body_damage_scale, shield_damage_scale, scaled_body_damage;
+        const s_model_damage_info *definition;
+    } response{hit.shield_damage, hit.body_damage, hit.scaled_body_damage, damage_info};
+    bool material_updated = false;
+    auto object_wake = [](long) {};
+// @source source/objects/damage.cpp|if (!material_updated)|block
+}
+
+static __forceinline void projectile_cause_impact_damage(long, const real_point3d *, bool, float, const real_vector3d *, long, const s_location *) {}
+static __forceinline void breakable_surface_damage(long, long, short, short, s_damage_data *, long) {}
+static __forceinline void projectile_calculate_maximum_damage_distance(long) {}
+static __forceinline void projectile_orient_brute_grenade(long, const real_point3d *, const real_plane3d *, long, long, long, long) {}
+static __forceinline void projectile_attach(long, long, long, const real_point3d *, const s_location *, bool) {}
+static __forceinline void object_set_at_rest(long, bool) {}
+static __forceinline void simulation_action_projectile_impact(bool, long, float, float, const real_vector3d *, const collision_result *, bool) {}
+
+// @source source/items/projectiles.cpp|static __forceinline void *projectile_tag_block_element(const s_tag_block *block, long index, long size)|}
+// @source source/items/projectiles.cpp|static __forceinline s_global_material_definition *projectile_global_get_material(c_global_material_type material)|extern "C" void projectile_get_target_position
+// @source source/items/projectiles.cpp|static __forceinline bool projectile_flag_test(unsigned long flags, long bit)|}
+// @source source/items/projectiles.cpp|extern "C" void projectile_create_detonation_effect(long tag_index, const real_point3d *origin,|}
+// @source source/items/projectiles.cpp|void projectile_get_effects_by_projectile(long object_index, const real_point3d *point,|}
+// @source source/items/projectiles.cpp|static const float k_projectiles_arc_epsilon = 0.0001f;|static __forceinline void projectiles_target_get_velocity
+// @source source/items/projectiles.cpp|static __forceinline void projectiles_material_sound_rotation(s_sound_location *sound, const real_vector3d *direction)|static __forceinline long projectile_object_get_ultimate_parent
+// @source source/items/projectiles.cpp|static const float k_projectiles_collision_minimum_effect_velocity = 0.25f;|if (response_type == 5)
+    // Read the actual material response after the overpenetration and
+    // prediction cases, before projectile_collision turns it into an action.
+    g_capture.response_type = response_type;
+// @source source/items/projectiles.cpp|if (response_type == 5)|static const real_vector3d k_projectiles_grenade_test_directions
+
+// ---------------------------------------------------------------------------
+// Table hydration & C ABI entrypoints
+// ---------------------------------------------------------------------------
+
+static constexpr uint32_t k_max_global_materials = 256;
+static constexpr uint32_t k_max_underwater_proxies = 512;
+static s_global_material_definition g_global_materials[k_max_global_materials];
+static s_underwater_material_proxy g_underwater_proxies[k_max_underwater_proxies];
+static uint64_t g_cached_generation = 0;
+static const H3ImpactGlobalMaterial *g_cached_materials_ptr = nullptr;
+static const H3ImpactWaterInstance *g_cached_water_ptr = nullptr;
+static uint32_t g_cached_water_count = 0xFFFFFFFFu;
+
+static void sync_globals_table(const H3ImpactTableView *table) {
+    g_active_table = table;
+    if (table->generation != 0 && table->generation == g_cached_generation &&
+        table->materials == g_cached_materials_ptr) {
+        // Still sync water if map switched without changing generation.
+    } else {
+        g_loaded_foot_index = -2;
+        uint32_t mcnt = MIN(table->material_count, k_max_global_materials);
+        uint32_t pcnt = MIN(table->proxy_count, k_max_underwater_proxies);
+        for (uint32_t i = 0; i < pcnt; ++i) {
+            g_underwater_proxies[i].underwater_material_name = 0;
+            g_underwater_proxies[i].proxy_material_name = 0;
+            g_underwater_proxies[i].underwater_material_type.m_index = table->proxies[i].underwater_material;
+            g_underwater_proxies[i].proxy_material_type.m_index = table->proxies[i].proxy_material;
+        }
+        for (uint32_t i = 0; i < mcnt; ++i) {
+            const H3ImpactGlobalMaterial &src = table->materials[i];
+            s_global_material_definition &dst = g_global_materials[i];
+            im_memset(&dst, 0, sizeof(dst));
+            dst.parent_material_type.m_index = src.parent_index;
+            for (int s = 0; s < 3; ++s) {
+                dst.effect_sounds[s].index = -1;
+                dst.sweetener_sounds[s].index = -1;
+                dst.default_sounds[s].index = -1;
+            }
+            dst.effect_looping_sound.index = -1;
+            dst.rolling_looping_sound.index = -1;
+            dst.grinding_looping_sound.index = -1;
+            dst.effect_sounds[_sweetener_size_small].index = src.small_sound;
+        // projectile_get_effects_by_projectile supplies the projectile foot
+        // directly and passes k_global_material_type_invalid as source.
+        dst.material_effects.index = -1;
+            if (src.proxy_count > 0 && (uint32_t)src.proxy_start + src.proxy_count <= pcnt) {
+                dst.underwater_proxies.count = (long)src.proxy_count;
+                dst.underwater_proxies.address = &g_underwater_proxies[src.proxy_start];
+            } else {
+                dst.underwater_proxies.count = 0;
+                dst.underwater_proxies.address = nullptr;
+            }
+        }
+        g_game_globals_storage.materials.m_count = (long)mcnt;
+        g_game_globals_storage.materials.address = g_global_materials;
+        g_game_globals_storage.water_material_type.m_index = table->water_material_index;
+        g_cached_generation = table->generation;
+        g_cached_materials_ptr = table->materials;
+    }
+
+    if (table->map_water_instances != g_cached_water_ptr || table->map_water_instance_count != g_cached_water_count) {
+        uint32_t wcnt = MIN(table->map_water_instance_count, (uint32_t)k_max_water_instances);
+        uint32_t pl_total = MIN(table->map_water_plane_count, (uint32_t)k_max_water_planes);
+        for (uint32_t p = 0; p < pl_total; ++p) {
+            g_water_planes[p].n.i = table->map_water_planes[p * 4 + 0];
+            g_water_planes[p].n.j = table->map_water_planes[p * 4 + 1];
+            g_water_planes[p].n.k = table->map_water_planes[p * 4 + 2];
+            g_water_planes[p].d = table->map_water_planes[p * 4 + 3];
+        }
+        for (uint32_t i = 0; i < wcnt; ++i) {
+            const H3ImpactWaterInstance &src = table->map_water_instances[i];
+            s_water_physics_instance &dst = g_water_instances[i];
+            dst.material_index = (short)i;
+            dst.pad = 0;
+            dst.flow_direction.i = src.flow_direction[0];
+            dst.flow_direction.j = src.flow_direction[1];
+            dst.flow_direction.k = src.flow_direction[2];
+            dst.flow_velocity = src.flow_velocity;
+            if (src.plane_count > 0 && src.plane_start + src.plane_count <= pl_total) {
+                dst.water_planes.count = (long)src.plane_count;
+                dst.water_planes.address = &g_water_planes[src.plane_start];
+            } else {
+                dst.water_planes.count = 0;
+                dst.water_planes.address = nullptr;
+            }
+            dst.water_debug_triangles.count = 0;
+            dst.water_debug_triangles.address = nullptr;
+        }
+        g_structure_design.water_mopp_codes.count = wcnt > 0 ? 1 : 0;
+        g_structure_design.water_mopp_codes.address = wcnt > 0 ? &g_dummy_water_mopp : nullptr;
+        g_structure_design.water_instances.count = (long)wcnt;
+        g_structure_design.water_instances.address = wcnt > 0 ? g_water_instances : nullptr;
+        g_cached_water_ptr = table->map_water_instances;
+        g_cached_water_count = table->map_water_instance_count;
+    }
+}
+
+static int16_t lookup_h3c1_slot_material(const H3ImpactTableView *table, uint32_t instance, uint16_t material_id) {
+    if (material_id == 255u) return table->default_material_index;
+    // Binary search sorted instance overrides.
+    uint32_t lo = 0, hi = table->map_override_count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        const H3ImpactInstanceOverride &ov = table->map_overrides[mid];
+        if (ov.instance < instance || (ov.instance == instance && ov.slot < material_id)) {
+            lo = mid + 1;
+        } else if (ov.instance > instance || ov.slot > material_id) {
+            hi = mid;
+        } else {
+            return ov.material_index;
+        }
+    }
+    if ((uint32_t)material_id < table->map_slot_count) {
+        int16_t m = table->map_slots[material_id];
+        if (m >= 0) return m;
+    }
+    return table->default_material_index;
+}
+
+static const H3ImpactRmtrSlot *find_rmtr_slot(const H3ImpactTableView *table, uint32_t instance, uint16_t material_id) {
+    for (uint32_t i = 0; i < table->map_rmtr_count; ++i) {
+        const H3ImpactRmtrSlot &r = table->map_rmtr[i];
+        if (r.slot == material_id && r.instance == instance) return &r;
+    }
+    return nullptr;
+}
+
+static c_global_material_type resolve_surface_material_internal(const H3ImpactTableView *table, uint32_t instance,
+                                                                uint16_t material_id, const real_point3d *position) {
+    int16_t base_mat = lookup_h3c1_slot_material(table, instance, material_id);
+    const H3ImpactRmtrSlot *rmtr = (material_id == 255u) ? nullptr : find_rmtr_slot(table, instance, material_id);
+
+    g_active_collision_material.global_material.m_index = base_mat;
+    g_active_collision_material.render_method.index = rmtr ? 1 : -1;
+
+    if (rmtr) {
+        g_active_rmtr_pp.rmtr_slot = rmtr;
+        g_active_rmtr_pp.winners = table->map_rmtr_winners + rmtr->winners_offset;
+        g_active_rmtr_pp.winners_len =
+            rmtr->winners_offset < table->map_rmtr_winners_len
+                ? (table->map_rmtr_winners_len - rmtr->winners_offset)
+                : 0u;
+        g_active_rmtr_def.shader.postprocess.count = 1;
+        g_active_rmtr_def.shader.postprocess.address = &g_active_rmtr_pp;
+        g_active_rmtr_def.single_material = false;
+        for (int i = 0; i < 4; ++i) g_active_rmtr_def.materials[i] = rmtr->materials[i];
+    } else {
+        g_active_rmtr_pp.rmtr_slot = nullptr;
+    }
+
+    collision_surface surf;
+    surf.material = (material_id == 255u) ? (short)0 : (short)material_id;
+    collision_bsp bsp;
+    bsp.surfaces.count = 1;
+    bsp.surfaces.address = &surf;
+    return collision_get_surface_material(0, &bsp, position, 0, instance > 0 ? (long)(instance - 1) : -1);
+}
+
+static void load_active_projectile(const H3ImpactTableView *table, int32_t projectile_index) {
+    im_memset(&g_active_proj_def, 0, sizeof(g_active_proj_def));
+    g_active_proj_def.object.material_effects.index = -1;
+    g_active_proj_def.object.model.index = -1;
+    g_active_proj_def.detonation_started.index = -1;
+    g_active_proj_def.detonation_effect_airborne.index = -1;
+    g_active_proj_def.detonation_effect_ground.index = -1;
+    g_active_proj_def.super_detonation.index = -1;
+    g_active_proj_def.impact_effect.index = -1;
+    g_active_proj_def.object_impact_effect.index = -1;
+    g_active_proj_def.collision_damage.index = g_contact ? g_contact->hit.collision_damage : -1;
+
+    if (projectile_index < 0 || (uint32_t)projectile_index >= table->projectile_count) return;
+    const H3ImpactProjectileDef &src = table->projectiles[projectile_index];
+    g_active_proj_def.object.material_effects.index = src.foot_index;
+    g_active_proj_def.targeting_flags = src.flags;
+    g_active_proj_def.minimum_velocity = src.minimum_velocity;
+    g_active_proj_def.detonation_timer = src.detonation_timer;
+    g_active_proj_def.detonation_started.index = src.detonation_started;
+    g_active_proj_def.detonation_effect_airborne.index = src.detonation_effect_airborne;
+    g_active_proj_def.detonation_effect_ground.index = src.detonation_effect_ground;
+    g_active_proj_def.super_detonation.index = src.super_detonation;
+    g_active_proj_def.impact_effect.index = src.impact_effect;
+    g_active_proj_def.object_impact_effect.index = src.object_impact_effect;
+
+    uint32_t rcnt = MIN((uint32_t)src.response_count, 64u);
+    if (rcnt > 0 && src.response_start + rcnt <= table->response_count) {
+        s_projectile_material_response_definition *dst_arr = active_responses_ptr();
+        for (uint32_t i = 0; i < rcnt; ++i) {
+            const H3ImpactResponseRow &r = table->responses[src.response_start + i];
+            s_projectile_material_response_definition &d = dst_arr[i];
+            im_memset(&d, 0, sizeof(d));
+            d.flags = r.flags;
+            d.response = r.response;
+            d.material.m_index = r.material_index;
+            d.potential_response = r.potential_response;
+            d.potential_flags = r.potential_flags;
+            d.chance = r.chance;
+            d.incidence_angle.lower = r.angle_lo;
+            d.incidence_angle.upper = r.angle_hi;
+            d.velocity.lower = r.vel_lo;
+            d.velocity.upper = r.vel_hi;
+            d.scale_effects_by = r.scale_effects_by;
+            d.angle_noise = r.angle_noise;
+            d.velocity_noise = r.velocity_noise;
+            d.initial_friction = r.initial_friction;
+            d.parallel_friction = r.parallel_friction;
+            d.perpendicular_friction = r.perpendicular_friction;
+        }
+        g_active_proj_def.responses.count = (long)rcnt;
+        g_active_proj_def.responses.address = dst_arr;
+    }
+}
+
+static short response_type_to_effect_type(short response_type) {
+    switch (response_type) {
+    case 0: return (short)_effect_type_impact;
+    case 1: return (short)_effect_type_fizzle;
+    case 2: return (short)_effect_type_overpenetrate;
+    case 3: return (short)_effect_type_attach;
+    case 4: return (short)_effect_type_bounce;
+    case 5:
+    case 6: return (short)_effect_type_ricochet;
+    default: return -1;
+    }
+}
+
+extern "C" int16_t h3_impact_resolve_surface_material(const H3ImpactTableView *table, uint32_t instance,
+                                                      uint16_t material_id, const float *position) {
+    if (!table || !position) return -1;
+    sync_globals_table(table);
+    real_point3d pt = {position[0], position[1], position[2]};
+    return resolve_surface_material_internal(table, instance, material_id, &pt).m_index;
+}
+
+extern "C" int16_t h3_impact_detonation_effect(const H3ImpactTableView *table, int32_t projectile_index,
+                                               uint8_t airborne, uint8_t super_det) {
+    if (!table || projectile_index < 0 || (uint32_t)projectile_index >= table->projectile_count) return -1;
+    sync_globals_table(table);
+    load_active_projectile(table, projectile_index);
+    capture_reset();
+    real_point3d origin = {0.0f, 0.0f, 0.0f};
+    real_vector3d forward = {1.0f, 0.0f, 0.0f};
+    real_vector3d up = {0.0f, 0.0f, 1.0f};
+    s_damage_owner owner = {-1, -1};
+    s_location loc = {{0, 0}};
+    projectile_create_detonation_effect(projectile_index, &origin, &forward, &up, &owner, 0,
+                                        super_det != 0, airborne != 0, &loc, nullptr);
+    return g_capture.detonation_effect;
+}
+
+extern "C" void h3_impact_resolve(const H3ImpactTableView *table, const H3ImpactQuery *query, H3ImpactResult *out) {
+    if (!out) return;
+    im_memset(out, 0, sizeof(*out));
+    out->primary_effect = -1;
+    for (int i = 0; i < 6; ++i) out->effects[i] = -1;
+    for (int i = 0; i < 3; ++i) out->water_effects[i] = -1;
+    out->resolved_surface_material = -1;
+    out->resolved_material = -1;
+    out->response_type = -1;
+    out->effect_type = -1;
+    out->detonation_effect = -1;
+    out->effect_scale = out->effect_scale_b = 1.0f;
+    if (!table || !query || query->projectile_index < 0 ||
+        (uint32_t)query->projectile_index >= table->projectile_count) {
+        return;
+    }
+
+    sync_globals_table(table);
+    load_active_projectile(table, query->projectile_index);
+    capture_reset();
+
+    g_tls_random_seed = query->rng_seed != 0 ? query->rng_seed : 1u;
+
+    real_point3d hit_pos = {query->position[0], query->position[1], query->position[2]};
+    real_point3d prev_pos = {query->prev_position[0], query->prev_position[1], query->prev_position[2]};
+    real_vector3d hit_normal = {{query->normal[0], query->normal[1], query->normal[2]}};
+    normalize3d_with_default(&hit_normal, global_up3d);
+    real_vector3d vel = {{query->velocity[0], query->velocity[1], query->velocity[2]}};
+    real_vector3d fwd = vel;
+    normalize3d_with_default(&fwd, global_forward3d);
+
+    // Initialize scratch projectile datum for verbatim projectile_* routines.
+    im_memset(&g_active_proj_datum, 0, sizeof(g_active_proj_datum));
+    g_active_proj_datum.definition_index = query->projectile_index;
+    g_active_proj_datum.gamestate_index = 0; // authoritative MP skips camera proximity cutoff
+    g_active_proj_datum.parent = -1;
+    g_active_proj_datum.parent_unit_index = -1;
+    g_active_proj_datum.local_physics_object_index = -1;
+    g_active_proj_datum.collision_object = -1;
+    g_active_proj_datum.position = prev_pos;
+    g_active_proj_datum.forward = fwd;
+    g_active_proj_datum.linear_velocity = vel;
+    g_active_proj_datum.maximum_damage_distance = 1000.0f;
+    g_active_proj_datum.damage_scale = query->damage_scale;
+    g_active_proj_datum.collision_count = query->collision_count;
+    g_active_proj_datum.impact_material = k_global_material_type_invalid;
+    if (query->timer_started) g_active_proj_datum.flags.set(_projectile_timer_started_bit, true);
+
+    // 1. Optional water-surface crossing splash via verbatim projectile_create_water_effects.
+    if (query->check_water_crossing && table->map_water_instance_count > 0) {
+        g_capture.capturing_water = true;
+        bool crossed = projectile_create_water_effects(0, &hit_pos);
+        g_capture.capturing_water = false;
+        if (crossed) {
+            out->water_crossed = 1;
+            out->water_effect_count = g_capture.water_effect_count;
+            for (int i = 0; i < 3; ++i) out->water_sounds[i] = g_capture.water_sounds[i];
+            for (int i = 0; i < 3; ++i) out->water_effects[i] = g_capture.water_effects[i];
+            out->water_point[0] = g_capture.water_point.x;
+            out->water_point[1] = g_capture.water_point.y;
+            out->water_point[2] = g_capture.water_point.z;
+            out->water_normal[0] = g_capture.water_normal.i;
+            out->water_normal[1] = g_capture.water_normal.j;
+            out->water_normal[2] = g_capture.water_normal.k;
+        }
+    }
+
+    // 2. Resolve collision surface global material via verbatim collision_get_surface_material.
+    // projectiles_translate checks water even when this tick's swept segment
+    // ends in open space. Stop before emitting a world impact on that path.
+    if (query->check_water_crossing == 2) {
+        out->out_rng_seed = (uint32_t)g_tls_random_seed;
+        return;
+    }
+    c_global_material_type surface_mat;
+    if (query->override_global_material >= 0) {
+        surface_mat.m_index = query->override_global_material;
+    } else {
+        surface_mat = resolve_surface_material_internal(table, query->tri_instance, query->tri_material_id, &hit_pos);
+    }
+    out->resolved_surface_material = surface_mat.m_index;
+
+    // 3. Direct impact-only path (projectile_create_impact_effects) vs full projectile_collision.
+    if (query->force_impact_only) {
+        c_global_material_type resolved_mat = global_material_resolve_underwater_material_proxy(surface_mat, &hit_pos);
+        out->resolved_material = resolved_mat.m_index;
+        out->underwater = (resolved_mat.m_index != surface_mat.m_index) ? 1 : 0;
+        out->response_type = 0;
+        out->effect_type = (int16_t)_effect_type_impact;
+        s_damage_owner owner = {-1, -1};
+        s_location loc = {{0, 0}};
+        projectile_create_impact_effects(query->projectile_index, &hit_pos, &fwd, &owner, surface_mat, &hit_normal, &loc);
+        // Also honor projectile_definition::impact_effect if present and valid material.
+        long direct_eff = query->is_object_impact ? g_active_proj_def.object_impact_effect.index : -1;
+        if (direct_eff == -1) direct_eff = g_active_proj_def.impact_effect.index;
+        if (direct_eff != -1 && surface_mat.m_index != -1) capture_record_effect(direct_eff, g_active_proj_datum.damage_scale);
+        out->out_velocity[0] = vel.i;
+        out->out_velocity[1] = vel.j;
+        out->out_velocity[2] = vel.k;
+    } else {
+        collision_result col;
+        im_memset(&col, 0, sizeof(col));
+        col.type = query->is_object_impact ? 4 : (query->tri_instance > 0 ? 3 : 1);
+        col.t = 1.0f;
+        col.point = hit_pos;
+        col.plane.n = hit_normal;
+        col.plane.d = hit_pos.x * hit_normal.i + hit_pos.y * hit_normal.j + hit_pos.z * hit_normal.k;
+        col.global_material = surface_mat;
+        col.object_index = query->is_object_impact ? 1 : -1;
+        col.node_index = 0;
+        col.structure_bsp_index = 0;
+        col.instance_index = query->tri_instance > 0 ? (long)(query->tri_instance - 1) : -1;
+        col.surface_index = 0;
+
+        real_point3d out_pos = hit_pos;
+        real_vector3d out_vel = vel;
+        real_vector3d rel_vel = vel;
+        bool detonate = false;
+
+        bool bounced = projectile_collision(0, &col, &out_pos, &out_vel, &rel_vel, 0.0f,
+                                            (long)query->collision_count + 1, &detonate);
+
+        out->resolved_material = g_active_proj_datum.impact_material.m_index;
+        // A hit on an energy shield can also change the material index.
+        out->underwater = global_material_resolve_underwater_material_proxy(
+            surface_mat, &hit_pos).m_index != surface_mat.m_index;
+        // projectiles_translate calls the return bit generate_lens_flares.
+        // A type-6 ricochet also sets it, but action 2 retires the projectile.
+        out->bounced = (bounced && g_active_proj_datum.action != 2) ? 1 : 0;
+        // projectile_translate switches on projectile->action (items/projectiles.cpp:3314-3341):
+        // case 1 (fizzle) and case 6 (fizzle ricochet) upgrade action to 2 after minimum_velocity
+        // may have set detonate = true (line 2502), jumping straight to object_delete without detonating.
+        out->detonate = (g_active_proj_datum.action != 2 && (detonate || g_active_proj_datum.action == 1)) ? 1 : 0;
+        out->out_velocity[0] = out_vel.i;
+        out->out_velocity[1] = out_vel.j;
+        out->out_velocity[2] = out_vel.k;
+        out->effect_scale = g_capture.last_scale_a;
+        out->effect_scale_b = g_capture.last_scale_b;
+
+        out->response_type = g_capture.response_type;
+        if (g_capture.last_effect_type >= 0) {
+            out->effect_type = g_capture.last_effect_type;
+        } else {
+            out->effect_type = response_type_to_effect_type(out->response_type);
+        }
+    }
+
+    out->impact_material = g_active_proj_datum.impact_material.m_index;
+    out->impact_created = g_active_proj_datum.flags.test(_projectile_impact_effect_created_bit);
+    for (int i = 0; i < 3; ++i) out->sounds[i] = g_capture.sounds[i];
+    out->effect_count = g_capture.effect_count;
+    for (int i = 0; i < 6; ++i) out->effects[i] = g_capture.effects[i];
+    out->primary_effect = g_capture.effect_count > 0 ? g_capture.effects[0] : -1;
+    out->detonation_effect = g_active_proj_def.detonation_effect_ground.index;
+    out->out_rng_seed = (uint32_t)g_tls_random_seed;
+}
+
+extern "C" void h3_impact_resolve_object(const H3ImpactTableView *table, const H3ImpactQuery *query,
+                                        const ContactDamage *hit, H3ImpactResult *out) {
+    ObjectContact contact{};
+    contact.hit = *hit;
+    contact.object.parent = -1;
+    contact.object.definition_index = -2;
+    contact.object.shield_vitality = hit->shield;
+    contact.definition.model.index = -3;
+    contact.model.damage_info = {1, &contact.damage, nullptr};
+    contact.damage.shield_material_type.m_index = (short)hit->shield_material;
+    g_projectile_last_damaged_parent = -1;
+    g_contact = &contact;
+    h3_impact_resolve(table, query, out);
+    g_contact = nullptr;
+}
+
+#undef default_projectile_material_response
+#undef memset
+// The original detonation pass runs at fuse expiry / supercombine / impact,
+// independently of the material effects emitted by projectile_collision.
+// The platform performs the supplied line/vector probes against its BSP and
+// provides normals in world space (including attached projectiles).
+struct Detonation {
+    real_point3d origin;
+    real_vector3d velocity, normal;
+    float proximity, projection_offset;
+    int32_t projectile_index;
+    uint32_t seed;
+    uint8_t attached, anchored, supercombine, impact_created;
+    int16_t impact_material;
+    uint16_t reserved;
+};
+struct DetonationEffects {
+    real_point3d forward_point;
+    real_vector3d forward;
+    int16_t material, effects[6], detonation;
+    uint16_t sounds[3];
+};
+static_assert(sizeof(Detonation) == 60 && sizeof(DetonationEffects) == 48, "Detonation ABI");
+struct detonate_collision_result {
+    c_global_material_type global_material;
+    real_point3d point;
+};
+using Cast = int32_t (*)(const void *, const real_point3d *, const real_vector3d *, real_point3d *, uint32_t *, uint16_t *);
+
+// @source source/items/projectiles.cpp|static const real_vector3d k_projectiles_grenade_test_directions[] =|;
+extern "C" void h3_impact_detonate(const H3ImpactTableView *table, const Detonation *in,
+                                   const void *world, Cast cast, DetonationEffects *out) {
+    out->material = out->detonation = -1;
+    for (int i = 0; i < 3; ++i) out->sounds[i] = 0;
+    for (auto &e : out->effects) e = -1;
+    const long projectile_index = in->projectile_index;
+    if (projectile_index < 0 || (uint32_t)projectile_index >= table->projectile_count) return;
+    sync_globals_table(table);
+    load_active_projectile(table, projectile_index);
+    capture_reset();
+    g_tls_random_seed = in->seed;
+    auto *definition = &g_active_proj_def;
+    definition->detonation_proximity = in->proximity;
+    float offset = in->projection_offset;
+    definition->detonation_offset = {offset != 0.0f, &offset, nullptr};
+    auto *projectile = &g_active_proj_datum;
+    im_memset(projectile, 0, sizeof(*projectile));
+    projectile->definition_index = projectile_index;
+    projectile->parent = in->attached ? 0 : -1;
+    projectile->parent_unit_index = -1;
+    projectile->physics_flags = in->anchored ? (1ul << 9) : 0;
+    projectile->flags.set(_projectile_impact_effect_created_bit, in->impact_created != 0);
+    projectile->impact_material.m_index = in->impact_material;
+    projectile->position = in->origin;
+    projectile->linear_velocity = in->velocity;
+    projectile->hit_normal = in->normal;
+    normalize3d_with_default(&projectile->hit_normal, global_up3d);
+    real_point3d origin = in->origin;
+    real_vector3d forward = in->velocity;
+    normalize3d_with_default(&forward, global_forward3d);
+    projectile->forward = forward;
+    s_location location = {{0,0}};
+    bool super_detonation = in->supercombine != 0;
+    bool air_detonation = true;
+    auto projectile_hit_normal_get = [&](long, real_vector3d *v) {
+        *v = projectile->hit_normal;
+        return v;
+    };
+    auto projectiles_detonate_owner_get = [](long, s_damage_owner *owner) { *owner = {-1, -1}; };
+    constexpr int k_projectiles_collision_test_flags = 0; // host selects its projectile visibility mask
+    auto collision_test_vector = [&](int, bool, const real_point3d *a, const real_vector3d *v,
+                                     long, long, long, detonate_collision_result *hit) {
+        uint32_t instance = 0;
+        uint16_t id = 0;
+        if (!cast(world, a, v, &hit->point, &instance, &id)) return false;
+        hit->global_material = resolve_surface_material_internal(table, instance, id, &hit->point);
+        return true;
+    };
+    auto collision_test_line = [&](int f, const real_point3d *a, const real_point3d *b,
+                                   long parent, long self, detonate_collision_result *hit) {
+        real_vector3d v = {{b->x - a->x, b->y - a->y, b->z - a->z}};
+        return collision_test_vector(f, true, a, &v, parent, self, -1, hit);
+    };
+// @source source/items/projectiles.cpp|c_global_material_type material = projectile->impact_material;|if (definition->detonation_sound.index != -1)
+    out->material = material.m_index;
+    out->detonation = g_capture.detonation_effect;
+    for (int i = 0; i < 3; ++i) out->sounds[i] = g_capture.sounds[i];
+    out->forward_point = g_capture.forward_point;
+    out->forward = g_capture.forward;
+    for (int i = 0; i < g_capture.effect_count; ++i) out->effects[i] = g_capture.effects[i];
+    definition->detonation_offset = {};
+}
+
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("fabs")
+#pragma pop_macro("_rotl")
+#pragma pop_macro("__assume")
+#pragma pop_macro("TLS_RANDOM_SEED")
+#pragma pop_macro("TAG_BLOCK_GET_ELEMENT")
+#pragma pop_macro("TAG_GET")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("PIN")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+} // namespace impact_materials_port

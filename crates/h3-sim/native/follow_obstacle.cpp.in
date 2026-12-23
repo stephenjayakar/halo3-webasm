@@ -1,0 +1,574 @@
+// Vehicle following camera collision and obstacle handling compiled directly
+// from source/camera/observer.cpp, source/camera/following_camera.cpp,
+// source/physics/collision_features.cpp and source/physics/collisions.cpp.
+// Isolated in namespace follow_obstacle so shared globals and types compile
+// alongside the other native templates in one translation unit.
+namespace follow_obstacle {
+
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+extern "C" float h3_tan(float);
+
+#define TEST_BIT(flags, bit) (((flags) & (1u << (bit))) != 0)
+
+union real_point2d {
+    struct { float x, y; };
+    struct { float i, j; };
+    float n[2];
+};
+union real_vector2d {
+    struct { float i, j; };
+    struct { float x, y; };
+    float n[2];
+};
+union real_point3d {
+    struct { float x, y, z; };
+    struct { float i, j, k; };
+    float n[3];
+    float coordinates[3];
+};
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    float n[3];
+    float coordinates[3];
+};
+struct real_euler_angles2d { float yaw, pitch; };
+struct real_plane3d {
+    union { real_vector3d normal; real_vector3d n; };
+    union { float distance; float d; };
+};
+
+static constexpr struct {
+    struct { real_vector3d forward, left, up; } matrix;
+} k_real_math_identity_matrix_storage = { { { {1.0f, 0.0f, 0.0f} }, { {0.0f, 1.0f, 0.0f} }, { {0.0f, 0.0f, 1.0f} } } };
+static constexpr real_vector3d k_up3d{{0.0f, 0.0f, 1.0f}};
+static constexpr const real_vector3d *global_up3d = &k_up3d;
+
+static inline float sine(float a) { return h3_sin(a); }
+static inline float cosine(float a) { return h3_cos(a); }
+static inline float tan(float a) { return h3_tan(a); }
+static inline double sin(double a) { return (double)h3_sin((float)a); }
+static inline void *memcpy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
+
+static __forceinline real_point2d *set_real_point2d(real_point2d *p, float x, float y) {
+    p->x = x; p->y = y; return p;
+}
+static __forceinline real_point3d *set_real_point3d(real_point3d *p, float x, float y, float z) {
+    p->x = x; p->y = y; p->z = z; return p;
+}
+static __forceinline real_vector3d *set_real_vector3d(real_vector3d *v, float i, float j, float k) {
+    v->i = i; v->j = j; v->k = k; return v;
+}
+static __forceinline real_vector2d *vector_from_points2d(const real_point2d *a, const real_point2d *b, real_vector2d *r) {
+    r->i = b->x - a->x; r->j = b->y - a->y; return r;
+}
+static __forceinline float cross_product2d(const real_vector2d *a, const real_vector2d *b) {
+    return a->i * b->j - a->j * b->i;
+}
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static __forceinline float dot_product3d(const real_point3d *a, const real_vector3d *b) {
+    return a->x * b->i + a->y * b->j + a->z * b->k;
+}
+static __forceinline float magnitude_squared3d(const real_vector3d *v) {
+    return v->i * v->i + v->j * v->j + v->k * v->k;
+}
+static __forceinline real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *r) {
+    r->i = v->i * s; r->j = v->j * s; r->k = v->k * s; return r;
+}
+static __forceinline real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *r) {
+    float i = a->j * b->k - a->k * b->j;
+    float j = a->k * b->i - a->i * b->k;
+    float k = a->i * b->j - a->j * b->i;
+    r->i = i; r->j = j; r->k = k; return r;
+}
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *r) {
+    r->i = b->x - a->x; r->j = b->y - a->y; r->k = b->z - a->z; return r;
+}
+static __forceinline real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *r) {
+    r->x = p->x + v->i * t; r->y = p->y + v->j * t; r->z = p->z + v->k * t; return r;
+}
+static __forceinline real_vector3d *point_from_line3d(const real_vector3d *p, const real_vector3d *v, float t, real_vector3d *r) {
+    r->i = p->i + v->i * t; r->j = p->j + v->j * t; r->k = p->k + v->k * t; return r;
+}
+static __forceinline float normalize3d(real_vector3d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv; v->k *= inv;
+    return len;
+}
+static __forceinline float normalize2d(real_vector2d *v) {
+    float len = sqrtf(v->i * v->i + v->j * v->j);
+    if (fabsf(len) < k_real_epsilon) return 0.0f;
+    float inv = 1.0f / len;
+    v->i *= inv; v->j *= inv;
+    return len;
+}
+
+// @source source/math/real_math.cpp|const short global_projection3d_mappings[3][2][3] =|;
+// @source source/math/projection_math.h|static __forceinline short projection_from_vector3d(|}
+// @source source/math/projection_math.h|static __forceinline bool projection_sign_from_vector3d(|}
+// @source source/math/projection_math.h|static __forceinline real_point2d *project_point3d(|}
+// @source source/math/projection_math.h|static __forceinline real_vector2d *project_vector3d(|}
+// @source source/math/real_math.cpp|real_vector3d *vector3d_from_euler_angles2d(|}
+// @source source/math/real_math.cpp|real_vector3d *generate_up_vector3d(const real_vector3d *forward, real_vector3d *up)|}
+// @source source/math/real_math.cpp|__forceinline real_vector3d *real_math_add_scaled_vector3d(|}
+// @source source/math/real_math.cpp|extern "C" bool planes_try_and_get_intersection_point(|}
+// @source source/math/real_math.cpp|static __forceinline void real_math_scaled_vector3d(|}
+// @source source/math/real_math.cpp|static __forceinline void real_math_add_scaled_vector3d(|}
+// @source source/math/real_math.cpp|extern "C" bool planes_try_and_get_intersection_line(|}
+
+static __forceinline bool planes_try_and_get_intersection_point(
+    const real_plane3d *p0, const real_plane3d *p1, const real_plane3d *p2, real_point3d *out) {
+    real_vector3d v;
+    if (!planes_try_and_get_intersection_point(p0, p1, p2, &v)) return false;
+    out->x = v.i; out->y = v.j; out->z = v.k;
+    return true;
+}
+static __forceinline bool planes_try_and_get_intersection_line(
+    const real_plane3d *p0, const real_plane3d *p1, real_point3d *point, real_vector3d *direction) {
+    real_vector3d p;
+    if (!planes_try_and_get_intersection_line(p0, p1, &p, direction)) return false;
+    point->x = p.i; point->y = p.j; point->z = p.k;
+    return true;
+}
+
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_7_depth_bias =|;
+// @source source/rasterizer/rasterizer_globals.cpp|float global_z_near =|;
+// @source source/physics/collision_features.cpp|const float collision_features_k_epsilon =|;
+
+struct s_collision_test_flags {
+    unsigned int collision_flags;
+    unsigned int object_flags;
+};
+static_assert(sizeof(s_collision_test_flags) == 8);
+static constexpr s_collision_test_flags k_collision_test_structure{0x809u, 0u};
+static constexpr s_collision_test_flags k_collision_test_structure_and_water{0x80bu, 0u};
+
+enum e_collision_result_type {
+    _collision_result_none = 0,
+    _collision_result_structure = 1,
+};
+
+struct collision_result {
+    float fraction;
+    real_point3d point;
+};
+
+// Exact 32-bit field widths matching physics/collision_feature_types.h so
+// collision_plane::t stays at float index 4 (offset 16) on both wasm32 and x64.
+struct collision_sphere {
+    int user0;
+    unsigned int user1;
+    int user2;
+    int user3;
+    unsigned char user4;
+    unsigned char user5;
+    short user6;
+    real_point3d center;
+    float radius;
+};
+struct collision_cylinder {
+    int user0;
+    unsigned int user1;
+    int user2;
+    int user3;
+    unsigned char user4;
+    unsigned char user5;
+    short user6;
+    real_point3d base;
+    real_vector3d height;
+    float radius;
+};
+struct collision_prism {
+    int user0;
+    unsigned int user1;
+    int user2;
+    int user3;
+    unsigned char user4;
+    unsigned char user5;
+    short user6;
+    real_plane3d plane;
+    float height;
+    short projection;
+    bool sign;
+    int count;
+    real_point2d points[8];
+};
+struct collision_feature_list {
+    union {
+        struct {
+            short sphere_count;
+            short cylinder_count;
+            short prism_count;
+        };
+        short counts[3];
+    };
+    collision_sphere spheres[256];
+    collision_cylinder cylinders[256];
+    collision_prism prisms[256];
+};
+struct collision_plane {
+    int user0;
+    unsigned int user1;
+    int user2;
+    unsigned char user4;
+    unsigned char user5;
+    short user6;
+    float t;
+    real_point3d point;
+    real_plane3d plane;
+};
+static_assert(sizeof(collision_sphere) == 0x24);
+static_assert(sizeof(collision_cylinder) == 0x30);
+static_assert(sizeof(collision_prism) == 0x70);
+static_assert(sizeof(collision_feature_list) == 0xc408);
+static_assert(sizeof(collision_plane) == 0x30);
+static_assert(__builtin_offsetof(collision_plane, t) == 4 * sizeof(float));
+
+// @source source/physics/collision_features.cpp|void collision_features_from_point(|}
+// @source source/physics/collision_features.cpp|void collision_features_from_polygon(|}
+// @source source/physics/collision_features.cpp|extern "C" bool collision_cylinder_test_vector(|}
+// @source source/physics/collision_features.cpp|extern "C" bool collision_sphere_test_vector(|}
+// @source source/physics/collision_features.cpp|static __forceinline float collision_features_plane3d_distance_to_point(|}
+// @source source/physics/collision_features.cpp|extern "C" bool collision_prism_test_vector(|}
+// @source source/physics/collision_features.cpp|template <class T>|bool collision_features_test_vector(
+// @source source/physics/collision_features.cpp|bool collision_features_test_vector(|}
+
+// Adapter callback: Rust feeds triangles overlapping (center, radius + 0.0625)
+// from CollisionMesh BVH into the unmodified Halo 3 collision_feature_list.
+extern "C" void h3_follow_push_triangle(
+    collision_feature_list *features,
+    const real_point3d *a,
+    const real_point3d *b,
+    const real_point3d *c,
+    const real_vector3d *normal,
+    bool one_way,
+    float feature_radius,
+    float margin)
+{
+    real_point3d verts[3] = {*a, *b, *c};
+    real_plane3d plane;
+    plane.normal = *normal;
+    plane.distance = dot_product3d(a, normal);
+    collision_features_from_polygon(3, verts, &plane, feature_radius, margin, -1, 0, -1, -1, 0, 0, -1, features);
+    if (!one_way) {
+        real_point3d rev[3] = {*a, *c, *b};
+        real_plane3d neg_plane;
+        neg_plane.normal = {-normal->i, -normal->j, -normal->k};
+        neg_plane.distance = -plane.distance;
+        collision_features_from_polygon(3, rev, &neg_plane, feature_radius, margin, -1, 0, -1, -1, 0, 0, -1, features);
+    }
+    const real_point3d *p[3] = {a, b, c};
+    for (int e = 0; e < 3; ++e) {
+        const real_point3d *v0 = p[e];
+        const real_point3d *v1 = p[(e + 1) % 3];
+        if (features->cylinder_count >= 0 && features->cylinder_count < 256) {
+            collision_cylinder *cyl = &features->cylinders[features->cylinder_count++];
+            cyl->user0 = -1; cyl->user1 = 0; cyl->user2 = -1; cyl->user3 = -1;
+            cyl->user4 = 0; cyl->user5 = 0; cyl->user6 = -1;
+            cyl->base = *v0;
+            vector_from_points3d(v0, v1, &cyl->height);
+            cyl->radius = margin;
+        }
+        collision_features_from_point(v0, feature_radius, margin, -1, 0, -1, -1, 0, 0, -1, features);
+    }
+}
+
+extern "C" bool h3_follow_ray(
+    const void *world,
+    unsigned int collision_flags,
+    const real_point3d *origin,
+    const real_point3d *end,
+    float *fraction,
+    real_point3d *hit_point);
+extern "C" bool h3_follow_point_solid(const void *world, unsigned int collision_flags, const real_point3d *point);
+extern "C" bool h3_follow_sphere_features(
+    const void *world,
+    unsigned int collision_flags,
+    const real_point3d *center,
+    float search_radius,
+    float feature_radius,
+    float margin,
+    collision_feature_list *features);
+
+struct s_observer_command {
+    unsigned int flags;
+    real_point3d position;
+    real_point3d focus_position;
+    float focus_distance;
+    real_vector3d forward;
+    real_vector3d up;
+    real_point3d parent_position;
+};
+
+struct s_observer {
+    s_observer_command *command;
+    bool focus_offset_in_view_space;
+    float interpolation;
+    float interpolation_rate;
+    real_point3d focus_point;
+    real_vector3d focus_offset;
+    real_vector3d motion_forward;
+    real_vector3d motion_up;
+};
+
+struct s_follow_context {
+    const void *world;
+    s_observer observer;
+};
+
+#if defined(__wasm__)
+static s_follow_context *g_context = nullptr;
+#else
+static thread_local s_follow_context *g_context = nullptr;
+#endif
+
+static __forceinline s_observer *observer_get(long) {
+    return &g_context->observer;
+}
+
+static __forceinline s_collision_test_flags observer_get_collision_flags(int) {
+    s_collision_test_flags result;
+    result.collision_flags = k_collision_test_structure_and_water.collision_flags | 0x100000u;
+    result.object_flags = 0x2985u;
+    return result;
+}
+
+static __forceinline bool collision_test_point(
+    s_collision_test_flags flags, const real_point3d *point, long, long, e_collision_result_type *type) {
+    if (h3_follow_point_solid(g_context->world, flags.collision_flags, point)) {
+        if (type) *type = _collision_result_structure;
+        return true;
+    }
+    if (type) *type = _collision_result_none;
+    return false;
+}
+
+static __forceinline bool collision_test_line(
+    s_collision_test_flags flags, const real_point3d *p0, const real_point3d *p1,
+    long, long, collision_result *result) {
+    return h3_follow_ray(g_context->world, flags.collision_flags, p0, p1, &result->fraction, &result->point);
+}
+
+static __forceinline bool collision_test_vector(
+    s_collision_test_flags flags, bool, const real_point3d *p0, const real_vector3d *v,
+    long, long, long, collision_result *result) {
+    real_point3d p1;
+    point_from_line3d(p0, v, 1.0f, &p1);
+    return h3_follow_ray(g_context->world, flags.collision_flags, p0, &p1, &result->fraction, &result->point);
+}
+
+static __forceinline bool observer_test_collision_line(
+    long user_index, const real_point3d *p0, const real_point3d *p1,
+    long, long, float *fraction, bool) {
+    collision_result hit;
+    s_collision_test_flags flags = observer_get_collision_flags((int)user_index);
+    if (collision_test_line(flags, p0, p1, -1, -1, &hit)) {
+        *fraction = hit.fraction;
+        return true;
+    }
+    return false;
+}
+
+static __forceinline bool collision_get_features_in_sphere(
+    unsigned long long test_flags, const real_point3d *point, float radius,
+    float feature_radius, float height, long, long, collision_feature_list *features) {
+    s_collision_test_flags flags;
+    memcpy(&flags, &test_flags, sizeof(flags));
+    // collisions.cpp:2037 expands the sphere query by 0.0625 world units.
+    radius += 0.0625f;
+    features->sphere_count = 0;
+    features->cylinder_count = 0;
+    features->prism_count = 0;
+    return h3_follow_sphere_features(
+        g_context->world, flags.collision_flags, point, radius, feature_radius, height, features);
+}
+
+// Browser has no water physics volumes; return Halo 3's exact no-water sentinel.
+static __forceinline float water_physics_get_depth_at_point(const real_point3d *) {
+    return -3.4028234663852886e+38f;
+}
+
+static __forceinline real_vector3d *
+// @source source/physics/collisions.cpp|collisions_vector_from_line3d(const real_vector3d *point,|}
+// @source source/physics/collisions.cpp|static __forceinline real_vector3d *collisions_move_cross_product3d(|}
+// @source source/physics/collisions.cpp|static __forceinline void collisions_project_vector_onto_plane(|}
+// @source source/physics/collisions.cpp|static __forceinline void collisions_project_point_onto_plane(|}
+// @source source/physics/collisions.cpp|static __forceinline void collisions_project_point_onto_line(|}
+// @source source/physics/collisions.cpp|static __forceinline void collisions_project_vector_onto_line(|}
+// @source source/physics/collisions.cpp|short collision_move_point(|}
+// @source source/physics/collisions.cpp|extern "C" short collision_move_point_with_features(|}
+
+// @source source/camera/observer.cpp|float observer_compute_collision_radius(|}
+// @source source/camera/observer.cpp|static __forceinline float magnitude_squared3d_k_first(|}
+// @source source/camera/observer.cpp|void observer_fix_focus_position_to_safe_position(|}
+// @source source/camera/observer.cpp|static const float k_observer_world_minimum =|;
+// @source source/camera/observer.cpp|static const float k_observer_world_maximum =|;
+// @source source/camera/observer.cpp|static __forceinline real_point3d *observer_point_add_vector3d(|}
+
+// observer_fix_point_for_collision (observer.cpp:983-1018). Split around the
+// global-scope `::collision_features_test_vector` token so all feature types
+// stay isolated inside namespace follow_obstacle.
+static void observer_fix_point_for_collision(
+    real_point3d *point, const real_vector3d *direction,
+    const real_point3d *start, float distance, float radius)
+{
+    int features[12548];
+    float result[12];
+    real_point3d end;
+    real_vector3d vector;
+    union {
+        s_collision_test_flags flags;
+        unsigned long long flags_as_bits;
+    };
+// @source source/camera/observer.cpp|flags.collision_flags = 0x100001;|if (((unsigned char)::collision_features_test_vector(
+        if (collision_features_test_vector(
+                (const collision_feature_list *)features, start, &vector, (collision_plane *)result))
+        {
+// @source source/camera/observer.cpp|real_point3d hit;|static __forceinline float observer_plane_dot_product3d(
+
+// @source source/camera/observer.cpp|static __forceinline float observer_plane_dot_product3d(|}
+// @source source/camera/observer.cpp|static const float k_observer_interpolation_speed =|;
+// @source source/camera/observer.cpp|static __forceinline short observer_collision_test_planes(|}
+// @source source/camera/observer.cpp|extern "C" void observer_update_collision_distance(|}
+// @source source/camera/observer.cpp|static const float k_observer_water_surface_offset =|;
+// @source source/camera/observer.cpp|extern "C" void observer_clamp_to_water_surface(|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_collision_test_with_t(|}
+// @source source/camera/observer.cpp|static __forceinline bool observer_collision_test_offset(|}
+// @source source/camera/observer.cpp|extern "C" void observer_handle_camera_collision(|}
+// @source source/camera/observer.cpp|static __forceinline float observer_pin_world(|}
+// @source source/camera/following_camera.cpp|static __forceinline float following_camera_sine(|}
+
+struct s_follow_state {
+    float interpolation;
+    float interpolation_rate;
+};
+
+struct s_follow_input {
+    real_point3d anchor;
+    real_point3d parent_position;
+    real_vector3d track_offset;
+    float yaw;
+    float pitch;
+    float horizontal_fov;
+    float vertical_fov;
+    float dt;
+    unsigned int flags;
+    real_vector3d up_hint;
+};
+
+struct s_follow_output {
+    real_point3d position;
+    real_point3d focus_position;
+    real_vector3d forward;
+    real_vector3d up;
+    float distance;
+    float desired_distance;
+    float collision_radius;
+};
+
+extern "C" float h3_follow_collision_radius(float horizontal_fov, float vertical_fov) {
+    return observer_compute_collision_radius(horizontal_fov, vertical_fov);
+}
+
+extern "C" void h3_follow_obstacle_resolve(
+    const void *world,
+    s_follow_state *state,
+    const s_follow_input *in,
+    s_follow_output *out)
+{
+    s_observer_command command{};
+    command.flags = in->flags;
+    command.position = in->anchor;
+    command.parent_position = in->parent_position;
+
+    real_euler_angles2d angles{in->yaw, PIN(in->pitch, -1.5707964f, 1.5707964f)};
+    float pitch = angles.pitch;
+    real_vector3d offset = in->track_offset;
+    float m_focus_scale = 1.0f;
+    s_observer_command *result = &command;
+
+    vector3d_from_euler_angles2d(&result->forward, &angles);
+    if (TEST_BIT(command.flags, 9)) {
+        real_vector3d left;
+        cross_product3d(&in->up_hint, &result->forward, &left);
+        cross_product3d(&result->forward, &left, &result->up);
+        if (normalize3d(&result->up) == 0.0f) {
+            generate_up_vector3d(&result->forward, &result->up);
+        }
+    } else {
+        generate_up_vector3d(&result->forward, &result->up);
+    }
+
+// @source source/camera/following_camera.cpp|result->focus_distance = sqrtf(|object_get_velocities(
+
+    s_follow_context ctx{};
+    ctx.world = world;
+    ctx.observer.command = &command;
+    ctx.observer.focus_offset_in_view_space = TEST_BIT(command.flags, 9);
+    ctx.observer.interpolation = state->interpolation;
+    ctx.observer.interpolation_rate = state->interpolation_rate;
+    ctx.observer.focus_point = command.position;
+    ctx.observer.focus_offset = {command.focus_position.x, command.focus_position.y, command.focus_position.z};
+    ctx.observer.motion_forward = command.forward;
+    ctx.observer.motion_up = command.up;
+
+    s_follow_context *prev_ctx = g_context;
+    g_context = &ctx;
+
+    s_observer *observer = &ctx.observer;
+    real_point3d focus_position = observer->focus_point;
+    float focus_distance = command.focus_distance;
+    focus_position.x = observer_pin_world(focus_position.x);
+    focus_position.y = observer_pin_world(focus_position.y);
+    focus_position.z = observer_pin_world(focus_position.z);
+
+// @source source/camera/observer.cpp|if (observer->focus_offset_in_view_space)|observer->result.velocity.i
+
+    float hfov = in->horizontal_fov > 0.0f ? in->horizontal_fov : 1.22173047f;
+    float vfov = in->vertical_fov;
+    if (vfov <= 0.0f) {
+        float half_tan = tan(0.5f * hfov);
+        vfov = 2.0f * h3_atan2(half_tan / (16.0f / 9.0f), 1.0f);
+    }
+    float radius = observer_compute_collision_radius(hfov, vfov);
+    const real_point3d *parent_position = TEST_BIT(command.flags, 10) ? &command.parent_position : NULL;
+    real_vector3d forward = observer->motion_forward;
+    real_vector3d up = observer->motion_up;
+    float desired_distance = focus_distance;
+
+    if (!TEST_BIT(command.flags, 4)) {
+        if (TEST_BIT(command.flags, 10)) {
+            observer_fix_focus_position_to_safe_position(0, &focus_position, -1, -1, parent_position);
+        }
+        observer_handle_camera_collision(
+            0, &focus_position, &forward, &up, parent_position, radius,
+            -1, -1, &focus_distance, 0.02f, in->dt);
+    }
+
+    real_point3d cam_pos;
+    cam_pos.x = observer_pin_world(focus_position.x - forward.i * focus_distance);
+    cam_pos.y = observer_pin_world(focus_position.y - forward.j * focus_distance);
+    cam_pos.z = observer_pin_world(focus_position.z - forward.k * focus_distance);
+
+    state->interpolation = ctx.observer.interpolation;
+    state->interpolation_rate = ctx.observer.interpolation_rate;
+    g_context = prev_ctx;
+
+    out->position = cam_pos;
+    out->focus_position = focus_position;
+    out->forward = forward;
+    out->up = up;
+    out->distance = focus_distance;
+    out->desired_distance = desired_distance;
+    out->collision_radius = radius;
+}
+
+#undef TEST_BIT
+} // namespace follow_obstacle

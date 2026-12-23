@@ -1,0 +1,169 @@
+// One local controller, one dead biped, and its current Havok root. These
+// are the fields touched by the director and orbit camera in multiplayer.
+// The controller endpoint already integrates browser mouse and pad deltas.
+namespace orbit {
+using follow_obstacle::real_point3d;
+using follow_obstacle::real_vector3d;
+using follow_obstacle::real_vector2d;
+struct real_matrix4x3 {
+    float scale;
+    struct {real_vector3d forward,left,up;} rotation;
+    real_point3d position;
+};
+using follow_obstacle::generate_up_vector3d;
+using drive::pow;
+union real_euler_angles2d { struct {float yaw,pitch;}; float n[2]; };
+static void vector3d_from_euler_angles2d(real_vector3d *out, const real_euler_angles2d *angles) {
+    follow_obstacle::real_euler_angles2d a{angles->yaw,angles->pitch};
+    follow_obstacle::vector3d_from_euler_angles2d(out,&a);
+}
+struct s_camera_globals {
+    float transition,falling,initial_distance,final_distance,dead_height,dead_pitch,dead_delay;
+    float director_idle_time,director_idle_speed,forward_scale,side_scale,up_scale,boost_scale;
+    float orbiting_camera_minimum_distance,orbiting_camera_maximum_distance;
+    float orbiting_camera_transition_time,orbiting_camera_height;
+    float orbiting_camera_maximum_pitch,orbiting_camera_minimum_pitch;
+};
+static_assert(sizeof(s_camera_globals)==19*sizeof(float));
+struct s_game_input_state {
+    struct button { float value; float down_amount()const{return value;} } buttons[16];
+    real_vector2d look,throttle;
+};
+struct s_observer_command {
+    real_point3d position,parent_position;
+    real_vector3d forward,up,velocity;
+    float focus_distance,timer,field_of_view;
+    long flags,ignore_object_indices[1],ignore_object_count;
+};
+struct object_datum {
+    long parent_object_index;
+    real_matrix4x3 node_matrices;
+    float bounding_radius;
+    struct {long last_active_time;} unit;
+    struct {long flags;} biped;
+};
+using biped_datum=object_datum;
+using unit_datum=object_datum;
+struct s_object_header { long object_type; union {object_datum *datum,*object;}; };
+struct c_director {
+    long mode;
+    c_director *get_director(){return this;}
+    c_director *get_camera(){return this;}
+    long get_type(){return mode;}
+    long get_target(){return 0;}
+};
+struct orbit_context {
+    const s_camera_globals *globals;
+    real_vector3d velocity;
+    real_euler_angles2d mouse;
+    bool moved,airborne;
+    struct {c_director directors[1];} director;
+    struct {bool game_lost; struct {long game_mode;} options;} game;
+    struct {long time,ticks_per_second;} clock;
+    struct {
+        struct {struct {float horizontal_look_sensitivity,vertical_look_sensitivity;} preferences;} look_settings[1];
+        s_game_input_state input_states[1];
+    } input;
+    object_datum body;
+    s_object_header header;
+};
+#ifdef __wasm__
+static orbit_context *local;
+#else
+static thread_local orbit_context *local;
+#endif
+#define input_abstraction_globals (local->input)
+#define game_time_globals (&local->clock)
+#define g_camera_globals (*local->globals)
+#define g_camera_mouse (local->mouse)
+#define g_camera_mouse_moved (local->moved)
+enum e_controller_index {_controller0};
+static constexpr long _object_type_vehicle=1;
+static constexpr float g_observer_default_field_of_view=0; // field of view comes from the observer pass
+static auto *tls_director_globals(){return &local->director;}
+static auto *tls_game_globals(){return &local->game;}
+static bool motor_system_in_airborne_state(long){return local->airborne;}
+static object_datum *object_get(long){return &local->body;}
+static s_object_header *object_header_get(long){return &local->header;}
+static s_object_header *observer_director_object_header(long){return &local->header;}
+static auto *object_header_block_get(object_datum*,real_matrix4x3 *node){return node;}
+static void object_get_velocities(long,real_vector3d *v,real_vector3d*){*v=local->velocity;}
+static void object_get_center_of_mass(long,real_point3d *p){*p=local->body.node_matrices.position;}
+static long user_interface_controller_get_rumble_enabled(long){return _controller0;}
+static int camera_responding_gate(e_controller_index){return 0;}
+static void observer_validate_camera_command(const s_observer_command*){}
+// @source source/input/input_abstraction.cpp|bool input_abstraction_apply_camera_mouse(long controller,|}
+// @source source/camera/observer_director.cpp|extern "C" long observer_director_get_dead_camera_mode(|}
+// @source source/camera/orbiting_camera.cpp|void make_valid_real_euler_angles2d(union real_euler_angles2d *angles)|}
+struct c_orbiting_camera {
+    long m_target=0;
+    float m_distance,m_height;
+    bool m_distance_overridden=false,m_orientation_enabled=true,m_movement_enabled=true;
+    real_euler_angles2d m_angles;
+    void update(long,float,s_observer_command*);
+};
+// @source source/camera/orbiting_camera.cpp|void c_orbiting_camera::update(long user_index,|}
+
+struct orbit_input {
+    real_point3d root;
+    real_vector3d velocity;
+    real_euler_angles2d mouse;
+    float forward,right,seconds,radius;
+    int ticks,tick_rate;
+    unsigned boost,up,down,falling,airborne;
+};
+struct orbit_state {
+    real_euler_angles2d angles;
+    float distance,command_distance;
+    unsigned active;
+};
+static_assert(sizeof(orbit_input)==76 && sizeof(orbit_state)==20);
+
+extern "C" void h3_orbit(orbit_state *state,const orbit_input *in,const s_camera_globals *globals) {
+    orbit_context frame{};
+    auto *old=local;
+    local=&frame;
+    frame.globals=globals;
+    frame.game.options.game_mode=2;
+    frame.director.directors[0].mode=state->active ? 1:4;
+    frame.body.parent_object_index=-1;
+    frame.body.bounding_radius=in->radius;
+    frame.body.node_matrices.position=in->root;
+    frame.body.biped.flags=in->falling<<4;
+    frame.header.datum=&frame.body;
+    frame.clock={in->ticks,in->tick_rate};
+    frame.airborne=in->airborne;
+    frame.velocity=in->velocity;
+    frame.mouse=in->mouse;
+    frame.moved=true;
+    auto &input=frame.input.input_states[0];
+    input.look.i=in->mouse.yaw;
+    input.look.j=in->mouse.pitch;
+    input.throttle.i=in->forward;
+    input.throttle.j=-in->right;
+    input.buttons[0].value=(float)in->boost;
+    input.buttons[14].value=(float)in->up;
+    input.buttons[15].value=(float)in->down;
+    if(observer_director_get_dead_camera_mode(0,0)==1) {
+        // game_director.cpp, changing from dead camera preserves the last
+        // command's forward and focus distance. Already in polar form here.
+        c_orbiting_camera camera{};
+        camera.m_height=globals->orbiting_camera_height;
+        camera.m_angles=state->angles;
+        camera.m_distance=state->distance;
+        camera.m_distance_overridden=!state->active;
+        s_observer_command cmd{};
+        camera.update(0,in->seconds,&cmd);
+        state->angles=camera.m_angles;
+        state->distance=camera.m_distance;
+        state->command_distance=cmd.focus_distance;
+        state->active=1;
+    } else state->active=0;
+    local=old;
+}
+#undef input_abstraction_globals
+#undef game_time_globals
+#undef g_camera_globals
+#undef g_camera_mouse
+#undef g_camera_mouse_moved
+}

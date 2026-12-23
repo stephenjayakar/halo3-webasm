@@ -1,0 +1,101 @@
+// Browser Havok supplies a normal pointing out of the other shape in each
+// contact pair. Expose these records to the game's dead-mode iterator.
+// Physics runs at the simulation clock. No view or render data is consulted.
+namespace corpse_contacts {
+using drive::add_vectors3d;
+using drive::dot_product3d;
+using drive::global_up3d;
+using vtol::normalize3d_with_default;
+#define NONE (-1)
+#define TEST_BIT(f,b) (((f) >> (b)) & 1)
+#define FLAG(b) (1u << (b))
+#define VALID_INDEX(i,n) ((unsigned)(i) < (unsigned)(n))
+struct c_havok_contact_point {
+    real_vector3d normal;
+    int other;
+    const real_vector3d *get_normal() const {return &normal;}
+    long get_contact_point_object_index() const {return other;}
+    long get_contact_havok_component_index() const {return other;}
+};
+struct s_havok_contact_point_reference {
+    int rigid_body_index,contact_point_index;
+};
+static const s_havok_contact_point_reference k_invalid_contact_point_reference={NONE,NONE};
+struct c_havok_component {
+    c_havok_contact_point *items;
+    int count;
+    bool active;
+    float gravity;
+    int m_object_postion_controlling_rigid_body_index=0;
+    int get_rigid_body_count() const {return 1;}
+    int get_object_index() const {return 0;}
+    c_havok_contact_point *get_contact_point(int,int i) const {return items+i;}
+};
+#ifdef __wasm__
+static c_havok_component *g_havok_component_data;
+#else
+static thread_local c_havok_component *g_havok_component_data;
+#endif
+template <typename T> static T* datum_get(T *value,long) {return value;}
+static bool havok_component_has_active_entity(const c_havok_component *component){return component->active;}
+static float global_gravity_get(){return g_havok_component_data->gravity;}
+struct c_havok_contact_point_iterator {
+    s_havok_contact_point_reference ref{0,0};
+    c_havok_contact_point_iterator(int,bool){}
+    bool valid() const {return ref.contact_point_index<g_havok_component_data->count;}
+    c_havok_contact_point *get_contact_point() const {
+        return g_havok_component_data->get_contact_point(0,ref.contact_point_index);
+    }
+    const s_havok_contact_point_reference *get_reference() const {return &ref;}
+    void next(){++ref.contact_point_index;}
+};
+struct s_character_physics_move_output_datum {
+    unsigned flags=1;
+    int object_index=NONE;
+    real_vector3d velocity;
+};
+struct s_character_physics_move_input_datum {
+    unsigned flags=0;
+    int havok_component_index=0,local_physics=NONE,accepted_physics=NONE;
+};
+static const struct Clock {int ticks_per_second;} clock{30};
+static const Clock *game_time_globals=&clock;
+// @source source/game/game_time_inline.h|static __forceinline long game_seconds_to_ticks_round(float seconds)|}
+// @source source/physics/character_physics_mode_dead.cpp|static __forceinline short character_physics_mode_dead_controlling_body(|void c_character_physics_mode_dead_datum::update(
+struct c_character_physics_mode_dead_datum {
+    real_vector3d m_ground_plane;
+    unsigned char m_ground_ticks,m_contact_ticks,m_resting_ticks;
+    bool m_contact_on_relaxable_surface;
+    void move(s_character_physics_move_output_datum *, const s_character_physics_move_input_datum *);
+    void update_rest(const c_havok_component *component, s_character_physics_move_output_datum *output,
+                     const s_character_physics_move_input_datum *input) {
+        // Only the contact/rest portion of update is consumed by move.
+        // Rag-doll velocity comes from the controlling Havok body.
+// @source source/physics/character_physics_mode_dead.cpp|c_havok_contact_point_iterator contact_points(component->get_object_index(), false);|if (apply_support_velocity)
+    }
+};
+// @source source/physics/character_physics_mode_dead.cpp|void c_character_physics_mode_dead_datum::move(|}
+
+static_assert(sizeof(c_havok_contact_point)==16);
+extern "C" void h3_dead_move(float *state, c_havok_contact_point *contacts, int count,
+                             bool active, float gravity, float vx, float vy, float vz) {
+    c_havok_component component{contacts,count,active,gravity};
+    g_havok_component_data=&component;
+    c_character_physics_mode_dead_datum dead{{state[0],state[1],state[2]},
+        (unsigned char)state[3],(unsigned char)state[4],(unsigned char)state[5],false};
+    s_character_physics_move_output_datum output;
+    output.velocity={vx,vy,vz};
+    s_character_physics_move_input_datum input;
+    input.flags=(!active?FLAG(0):0) | (state[6]!=0?FLAG(1):0);
+    dead.update_rest(&component,&output,&input);
+    dead.move(&output,&input);
+    state[0]=dead.m_ground_plane.i; state[1]=dead.m_ground_plane.j; state[2]=dead.m_ground_plane.k;
+    state[3]=dead.m_ground_ticks; state[4]=dead.m_contact_ticks; state[5]=dead.m_resting_ticks;
+    state[6]=float(output.flags&FLAG(0)); state[7]=float(dead.m_contact_on_relaxable_surface);
+    g_havok_component_data=nullptr;
+}
+#undef VALID_INDEX
+#undef FLAG
+#undef TEST_BIT
+#undef NONE
+} // namespace corpse_contacts

@@ -1,0 +1,594 @@
+// Multiplayer driver adapter. Compile the same routines for native tests and
+// wasm. Only the fields read by these routines cross the ABI, and the world
+// pointer is borrowed synchronously. No static player or map state.
+namespace mp_adapter {
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+static float sinf(float x) { return h3_sin(x); }
+static float cosf(float x) { return h3_cos(x); }
+static float atan2f(float y,float x) { return h3_atan2(y,x); }
+static float ceilf(float x) { return __builtin_ceilf(x); }
+static float atanf(float x) { return h3_atan2(x,1); }
+constexpr int NONE=-1, _object_type_vehicle=1;
+constexpr int _vehicle_type_human_tank=0, _vehicle_type_human_jeep=1,
+    _vehicle_type_alien_scout=3, _vehicle_type_alien_fighter=4, _vehicle_type_turret=5,
+    _vehicle_type_vtol=7, _vehicle_type_chopper=8;
+constexpr bool campaign=false, k_aim_assist_los_collision_flags=false, k_biped_ground_collision_flags=true;
+// @source port/sdk/bots/navigation.h|struct bot_point {|#if defined(_WIN32)
+using real_point3d = bot_point;
+struct real_vector3d {float i,j,k;};
+struct object_datum {
+    real_point3d position, bounding_center;
+    real_vector3d linear_velocity, forward;
+    float bounding_radius, body_vitality, body_damage;
+    int kind;
+    static constexpr int parent_object_index=NONE, object_type=_object_type_vehicle;
+    static constexpr float shield_damage=0;
+};
+static_assert(sizeof(object_datum)==64);
+struct player_datum { int unit_index; };
+struct player_action {
+    struct {float x,y;} move;
+    struct {float yaw,pitch;} facing;
+    float primary,secondary;
+    unsigned flags, extra_short;
+};
+struct bot_contact {
+    bot_point feet, target;
+    float range;
+    int unit,vehicle,tank;
+};
+namespace h3bots {
+// @source port/sdk/bots/aim.h|struct Skill {|} // namespace h3bots
+// @source port/sdk/bots/behavior.h|constexpr float sight_grace|enum class WeaponKind
+// @source port/sdk/bots/behavior.h|enum class WeaponKind|constexpr float meters_per_world_unit
+// @source port/sdk/bots/behavior.h|inline bool duel_crouch(|enum class VehicleRole
+// @source port/sdk/bots/behavior.h|enum class VehicleRole|enum class Archetype
+// @source port/sdk/bots/behavior.h|inline bool should_duel_crouch_dip(|inline bool should_tactical_reload
+// @source port/sdk/bots/behavior.h|inline void weapon_trigger_cadence(|}
+// @source port/sdk/bots/vehicle_combat.h|enum class VehicleArchetype|} // namespace h3bots
+// @source port/sdk/bots/vehicle_plan.h|enum class VehiclePlanKind|} // namespace h3bots
+// @source port/sdk/bots/vehicle_driver.h|struct DynamicVehicleObstacle|} // namespace h3bots
+// The packed vehicle already contains the tag's physics type.
+#define vehicle_get_type(index) (v.kind)
+// @source port/sdk/bots/combat.h|inline bool heavy_tank(|}
+#undef vehicle_get_type
+// The original TeamMind queries can read the active human teammates directly.
+// Only members of this bot's team are handed across the FFI.
+struct HumanMember {
+    bot_point pos, vel;
+    int vehicle_id, honking, is_driver;
+    static constexpr bool alive=true, is_human=true;
+};
+static_assert(sizeof(HumanMember)==36);
+struct HumanMembers {
+    const HumanMember *members_;
+    int member_count_;
+// @source port/sdk/bots/team_mind.h|static float dist3_sq(bot_point a, bot_point b) {|static float dist3(bot_point a, bot_point b)
+// @source port/sdk/bots/team_mind.h|bool human_near_on_foot(bot_point pos, float radius) const {|// True if an alive human teammate is carrying the flag/bomb/skull
+};
+extern "C" unsigned h3_bot_humans(const HumanMember *members,int count,int id,const bot_point &pos) {
+    HumanMembers team{members,count};
+    // team_mind.h::can_claim default human_radius.
+    return unsigned(team.human_near_on_foot(pos,5.5f))
+        | (unsigned(team.human_driving_vehicle(id))<<1)
+        | (unsigned(team.human_honking_vehicle(id))<<2)
+        | (unsigned(team.human_approaching_vehicle(pos))<<3);
+}
+struct TeamMind {
+    bool approaching;
+    bool human_approaching_vehicle(bot_point) const {return approaching;}
+};
+}
+struct Brain {
+    // Mutable fields follow the multiplayer bot brain in mp_bots.cpp.
+    int reverse_until, reverse_steer, escape_until, drive_avoid_side, drive_avoid_until;
+    int human_wait_since, banshee_trick_tick, last_fired, secondary_until;
+    float drive_steer, drive_avoid_offset, yaw, pitch, yaw_rate, pitch_rate, strafe_dir;
+    struct {int vehicle_type,slot,objective,recoveries;} stats;
+    int vehicle_has_gunner_seat, damage_cue_until;
+    h3bots::VehicleTour vehicle_tour;
+    bot_waypoint route[64];
+    bot_point goal, check_position, anchor_pos;
+    int waypoint, count, check_tick, anchor_tick, still_windows, anchor_stuck_streak;
+    int grenade_tick, invite_since, invitee, gunner_no_driver_since, vehicle_entered_tick, next_plan;
+    unsigned rng, vehicle_grit_seed;
+    h3bots::AimNoiseState aim_noise;
+    bool riding_transport;
+    float last_shields;
+};
+static_assert(sizeof(bot_point)==12 && sizeof(bot_waypoint)==16 && sizeof(Brain)<=384*sizeof(unsigned));
+extern "C" int h3_driver_route(const void*,const bot_point*,const bot_point*,float,bot_waypoint*,int);
+struct collision_result {
+    bot_point point;
+    struct {real_vector3d n;} plane;
+    float fraction;
+    static constexpr int object_index = NONE;
+};
+extern "C" bool h3_driver_ray(const void*, const real_point3d*, const real_vector3d*, bool, collision_result*);
+// @source port/app/features/mp_bots.cpp|float distance(bot_point a, bot_point b) {|bot_point origin(long object)
+struct Scene {
+    const void *mesh, *nav;
+    int bot_nav_route(bot_point from,bot_point to,float width,bot_waypoint* out,int size) const {
+        return h3_driver_route(nav,&from,&to,width,out,size);
+    }
+    const object_datum* vehicles;
+    int count, parent_slot;
+    bool free_passenger;
+    const object_datum* bot_get_object_datum(long) const {return vehicles+parent_slot;}
+    bool has_free_passenger_seat(long) const {return free_passenger;}
+    bool collision_test_vector(bool ground,bool,const real_point3d* origin,const real_vector3d* ray,
+                               long,long,long,collision_result* result) const {
+        return h3_driver_ray(mesh,origin,ray,ground,result);
+    }
+    struct VehicleIterator {
+        const object_datum* values;
+        int n,i;
+        bool next() {while (++i<n) if(values[i].body_vitality>0) return true; return false;}
+        int get_index() const {return i;}
+        const object_datum* get_datum() const {return values+i;}
+    };
+// @source port/app/features/mp_bots.cpp|float clearance(bot_point from, bot_point to, long ignore|int parse_difficulty()
+// @source port/app/features/mp_bots.cpp|void compute_vehicle_pure_pursuit(|}
+// @source port/app/features/mp_bots.cpp|struct GroundDrivePlan {|c_object_iterator<object_datum> vobs;
+    VehicleIterator vobs{vehicles,count,-1};
+// @source port/app/features/mp_bots.cpp|while (vobs.next() && din.obstacle_count < 8)|void think(Brain &b,
+
+    // mp_bots.cpp::choose_vehicle_battle_goal. The browser map has the
+    // simulation's navigation graph instead of the desktop path service.
+    void set_goal(Brain &b, long parent, const player_datum &me, bot_point here,
+                  h3bots::VehicleArchetype arch, bool crewed, bool flying, int tick,
+                  const bot_point *cands, int n_cands, bool has_focus, bot_point focus_pos) {
+        const auto &vo = vehicles[parent];
+        bool tank = h3bots::heavy_tank(parent,vo);
+        auto vk = h3bots::vehicle_kinematics(vo.kind,tank,b.vehicle_has_gunner_seat);
+        float nav_width=vo.bounding_radius>=3.8f ? 3.2f : vk.nav_corridor_width;
+        float hull_hw=vk.hull_half_width;
+        float veh_yaw=atan2f(vo.forward.j,vo.forward.i);
+        int unit_id=me.unit_index;
+        auto choose = [&](bot_point &goal_out) -> bool {
+// @source port/app/features/mp_bots.cpp|auto plan_kind = h3bots::choose_vehicle_plan_kind(|// Gather honest battlefront focus
+// @source port/app/features/mp_bots.cpp|auto leg_valid = [&](bot_point from, bot_point to)|return bot_nav_vehicle_roam(random_choice(b), &goal_out);
+            if (n_cands==0) return false;
+            goal_out=cands[random_choice(b)%n_cands];
+            return true;
+        };
+        if (!choose(b.goal)) return;
+        b.waypoint=0;
+        b.count=flying ? 0 : bot_nav_route(here,b.goal,nav_width,b.route,64);
+        if (b.count>=2) {
+            float width=nav_width;
+// @source port/app/features/mp_bots.cpp|float audit_hw = h3bots::limit(width|audit_vehicle_route(b.route
+            audit_vehicle_route(b.route,b.count,audit_hw,parent,unit_id,true);
+        }
+        const bool directive_active=false, driving=true;
+// @source port/app/features/mp_bots.cpp|if (driving && !flying && b.still_windows == 0 && b.count >= 2)|if (use_lift && !b.geometry_route
+    }
+
+    void recover(Brain &b, const player_datum &me, int parent, bot_point here, bool driving,
+                 bool flying, bool hold_stuck, int tick) {
+        auto &s=b.stats;
+        constexpr bool fight=false;
+// @source port/app/features/mp_bots.cpp|bool reversing_now = driving && !flying && tick < b.reverse_until;|if (b.interest != NONE && b.still_windows >= 2)
+                ++s.recoveries;
+                b.escape_until=tick+24;
+                b.next_plan=tick;
+                if (driving && !flying) {
+                const auto *vo = bot_get_object_datum(parent);
+                float vyaw = atan2f(vo->forward.j, vo->forward.i);
+// @source port/app/features/mp_bots.cpp|bot_point bp = {here.x, here.y, here.z + 0.50f};|} else if (parent == NONE && (!campaign ? b.still_windows
+                }
+            }
+            b.check_tick=tick+36;
+            b.check_position=here;
+        }
+    }
+};
+} // namespace mp_adapter
+
+namespace mp_adapter {
+// Per-marker snapshot used by mp_bots.cpp::best_seat. The packed tag has
+// already resolved parent and turret seat indices into a single table.
+struct Role {
+    int driver, gunner, has_driver, armed_driver, separate_gunner;
+    h3bots::VehicleRole get() const {return h3bots::vehicle_role(has_driver,armed_driver,separate_gunner);}
+};
+struct Entry {
+    Role role;
+    int team_game, friendly, friendly_driver, full_crew, human_driver, honking;
+    int recruit, under_fire, close_combat, attempt;
+    float trip, radius;
+    bot_point here, at;
+    real_vector3d facing;
+};
+static_assert(sizeof(Entry)==104);
+struct Human {
+    bool driving, honking;
+    bool human_driving_vehicle(int) const {return driving;}
+    bool human_honking_vehicle(int) const {return honking;}
+};
+extern "C" float h3_bot_entry(const object_datum &v,const Entry &q,bot_point &goal) {
+    auto role=q.role.get();
+    bool crew=role==h3bots::VehicleRole::crew, teams=q.team_game;
+    bool driver=q.role.driver, gunner=q.role.gunner;
+    bool friendly=q.friendly, friendly_driver=q.friendly_driver, full_crew=q.full_crew;
+    const bool carrying=false;
+    const int vehicle=0;
+    auto here=q.here, at=q.at;
+    float d=distance(here,v.position);
+    bool under_fire=q.under_fire, close_combat=q.close_combat;
+    if (d>22.f || ((under_fire || close_combat) && d>6.f)) return 0;
+    bool transport=h3bots::transport_only(role,teams);
+    if (!h3bots::board_transport(q.trip,close_combat) &&
+        ((transport && !friendly_driver) || (crew && !friendly && q.recruit==NONE))) return 0;
+    if (crew && !driver && (!friendly_driver || (!gunner && !full_crew))) return 0;
+    if (!driver && !gunner && !friendly_driver) return 0;
+    if (v.kind==_vehicle_type_turret && !friendly_driver) return 0;
+    bool aircraft=v.kind==_vehicle_type_alien_fighter || v.kind==_vehicle_type_vtol;
+    bool tank=h3bots::heavy_tank(vehicle,v);
+    Human human{bool(q.human_driver),bool(q.honking)};
+    const Human *tm=teams?&human:nullptr;
+// @source port/app/features/mp_bots.cpp|float value = carrying             ? 135.f|if (score > best)
+    int attempt=q.attempt;
+    const auto &facing=q.facing;
+    struct {float entry_radius;} data{q.radius};
+    struct {decltype(data)* definition;} seat{&data};
+// @source port/app/features/mp_bots.cpp|const float angles[] = {0.f, .7f, -.7f, 1.25f, -1.25f, 0.f};|goal = {at.x + x * approach
+    goal={at.x+x*approach,at.y+y*approach,v.position.z};
+    return score;
+}
+
+// On foot, mp_bots.cpp aims directly at the selected entry marker and
+// stops before requesting the seat. Keep the gameplay gate in units.cpp.
+extern "C" void h3_bot_approach(const bot_point& here,const bot_point& eye,
+                              const bot_point& goal,const bot_point& marker,
+                              int throw_ready,float *io) {
+    struct {bot_point goal,seat_marker; int interest,desired_seat,throw_until;} b{goal,marker,0,0,0};
+    const player_datum me{0};
+    const int parent=NONE,tick=0;
+    auto bot_get_object_datum=[](int slot){return slot!=NONE;};
+    auto unit_get_camera_position=[&](int,real_point3d *p){*p=eye;};
+    float &desired=io[0],&pitch=io[1];
+    player_action a{};
+    a.move={io[2],io[3]};
+// @source port/app/features/mp_bots.cpp|if (bot_get_object_datum(b.interest) && parent == NONE && distance(here, b.goal) < 2.f|block
+// @source port/app/features/mp_bots.cpp|if (b.interest != NONE && b.desired_seat != NONE && parent == NONE) {|block
+    io[2]=a.move.x;
+    io[3]=a.move.y;
+}
+
+static inline h3bots::Skill balanced_skill(int level) {
+    const h3bots::Skill profiles[] = {
+        {1.35f, 1.25f, 4.5f, 0.1050f},   // 0: easy
+        {0.34f, 3.60f, 16.0f, 0.0260f},  // 1: normal (default)
+        {0.20f, 5.20f, 26.0f, 0.0135f},  // 2: heroic
+        {0.12f, 7.40f, 40.0f, 0.0065f},  // 3: legendary
+        {0.055f, 10.50f, 60.0f, 0.0028f}, // 4: mythic
+    };
+    const int idx = (level >= 0 && level <= 4) ? level : 1;
+    return profiles[idx];
+}
+
+struct Request {
+    Role role;
+    int tick, slot, fresh, teams, crewed, has_driver, recruit, ally_near, human_approaching, has_passenger;
+    int close_combat, damaged, last_fired, ready, bomb_safe, difficulty;
+    unsigned seed;
+    float yaw, pitch, strafe_dir, shields, projectile_speed, gravity;
+    bot_point eye, destination, recruit_pos;
+    bot_contact enemy;
+};
+struct Response {
+    float forward, left, yaw, pitch;
+    int jump, crouch, primary, secondary, dismount, wedged;
+};
+static_assert(sizeof(Request)==188 && sizeof(Response)==40);
+
+// Inputs are borrowed for this call only. Do not retain pointers into Rust
+// vectors or the arbitrarily growing WebAssembly heap across simulation steps.
+extern "C" void h3_bot_drive(unsigned *storage,const void* mesh,const void* nav,
+                            const object_datum* views,int count,int parent,
+                            const bot_point *cands,int n_cands,const Request &r,Response &out) {
+    Scene scene{mesh,nav,views,count,parent,bool(r.has_passenger)};
+    const auto &v=views[parent];
+    const int tick=r.tick;
+    const float dt=1.f/30.f;
+    const bool driving=r.role.driver, gunner=r.role.gunner, crewed=r.crewed;
+    bool flying=v.kind==_vehicle_type_alien_fighter || v.kind==_vehicle_type_vtol;
+    bool crew=r.role.get()==h3bots::VehicleRole::crew;
+    bool crew_driver=driving && crew;
+    auto veh_arch=h3bots::classify_vehicle(v.kind,0,h3bots::heavy_tank(parent,v));
+    const auto vc=h3bots::vehicle_combat_profile(veh_arch);
+    player_datum me{r.slot};
+    player_action a{};
+    bot_point here=v.position, eye=r.eye;
+    bot_contact enemy=r.enemy;
+    const bool fight=enemy.unit!=NONE;
+    Brain b{};
+    if (!r.fresh) __builtin_memcpy(&b,storage,sizeof(b));
+    else {
+        b.rng=r.seed;
+        b.vehicle_grit_seed=scene.random_choice(b);
+        h3bots::reset_vehicle_tour(b.vehicle_tour);
+        b.vehicle_tour.reckless=((b.vehicle_grit_seed>>8)%100u)<42u;
+        b.goal=r.destination;
+        b.check_position=b.anchor_pos=here;
+        b.check_tick=tick+36;
+        b.anchor_tick=b.vehicle_entered_tick=tick;
+        b.invite_since=b.invitee=NONE;
+    }
+    b.stats.vehicle_type=v.kind;
+    b.stats.slot=r.slot;
+    b.vehicle_has_gunner_seat=crew;
+    b.riding_transport=h3bots::transport_only(r.role.get(),r.teams);
+    b.yaw=r.yaw;
+    b.pitch=r.pitch;
+    b.strafe_dir=r.strafe_dir;
+    b.last_shields=r.shields; // Shield fraction of the visible opponent.
+    b.last_fired=r.last_fired;
+    if (r.damaged) b.damage_cue_until=tick+1;
+    int recruit=r.recruit;
+    bool vehicle_under_fire=r.damaged || v.body_damage>=.15f;
+    bool inviting=false, was_inviting=b.invitee!=NONE;
+    b.invitee=NONE;
+    float invite_age=0;
+    if (crew_driver && !crewed) {
+        if (recruit==NONE) b.invite_since=NONE;
+        else if (b.invite_since==NONE) b.invite_since=tick;
+        invite_age=(tick-b.invite_since)*dt;
+        bool urgent=vehicle_under_fire || b.still_windows>0 || tick<b.reverse_until;
+        inviting=h3bots::inviting_gunner(invite_age,crewed,recruit!=NONE,urgent);
+        if (inviting) b.invitee=recruit;
+    } else b.invite_since=NONE;
+
+    if (driving && !inviting && !b.riding_transport) {
+        bool plan=was_inviting || tick>=b.next_plan;
+        if (!plan && b.vehicle_tour.stop_count>0) {
+            float radius=flying ? 18.f : (b.vehicle_tour.kind==h3bots::VehiclePlanKind::armor_overwatch ? 8.5f : 11.f);
+            plan=h3bots::advance_vehicle_tour(b.vehicle_tour,here,radius);
+        }
+        if (plan) scene.set_goal(b,parent,me,here,veh_arch,crewed,flying,tick,cands,n_cands,fight,enemy.feet);
+    }
+    bool holding_artillery=driving && !flying && fight && (tick-b.last_fired)<90 && h3bots::heavy_tank(parent,v);
+    scene.recover(b,me,parent,here,driving,flying,inviting||holding_artillery,tick);
+    bot_point step=inviting ? r.recruit_pos : b.goal;
+    float drive_turn_ahead=0.f;
+    if (driving && !flying && !inviting && b.waypoint<b.count)
+        scene.compute_vehicle_pure_pursuit(b,parent,me.unit_index,crew_driver,here,step,drive_turn_ahead);
+    float heading=atan2f(step.y-here.y,step.x-here.x);
+    bool aiming_at_enemy=fight && !crew_driver && !(driving && b.riding_transport)
+                         && (!driving || flying || enemy.range<=vc.engage_max);
+    const int difficulty = (r.difficulty >= 0 && r.difficulty <= 4) ? r.difficulty : 1;
+    const auto profile = balanced_skill(difficulty);
+    float target_yaw=heading,target_pitch=0;
+    if (aiming_at_enemy) {
+        float x=enemy.target.x-eye.x,y=enemy.target.y-eye.y;
+        target_yaw=atan2f(y,x);
+        target_pitch=atan2f(enemy.target.z-eye.z,sqrtf(x*x+y*y));
+        if (vc.use_ballistic_arc && r.gravity>0 && r.projectile_speed>0)
+            h3bots::solve_ballistic_arc(eye,enemy.target,r.projectile_speed,r.gravity,false,target_pitch,nullptr);
+        {
+            const bool precision = false;
+            const bool mythic = difficulty >= 4;
+// @source port/app/features/mp_bots.cpp|float range_sway =|desired = atan2f(y, x)
+            target_yaw += b.aim_noise.yaw_offset;
+            target_pitch += b.aim_noise.pitch_offset;
+        }
+    }
+    float desired=target_yaw,pitch=target_pitch,fly_ground_clear=1.f;
+    bool jump=false;
+    Scene::GroundDrivePlan gdp={1.f,0.f,heading,false,{}};
+    if (driving && !flying) {
+        gdp=scene.compute_ground_vehicle_steering(b,me,parent,here,step,drive_turn_ahead,crew_driver,
+                                                   aiming_at_enemy,vc,tick,heading,desired);
+    } else if (driving) {
+        fly_ground_clear=scene.compute_flying_vehicle_avoidance(b,me,parent,here,fight,enemy.range,a,desired,pitch,jump);
+    }
+    constexpr bool strongsiding=false;
+// @source port/app/features/mp_bots.cpp|bool urgent_turn = (driving|if (seat && aiming_at_enemy)
+    const h3bots::TeamMind team{bool(r.human_approaching)};
+    float relative=h3bots::angle(heading-b.yaw);
+    if (driving)
+        scene.apply_vehicle_driving_controls(b,r.teams?&team:nullptr,parent,here,eye,flying,crew_driver,fight,
+                                               enemy,false,vc,gdp,fly_ground_clear,target_yaw,relative,tick,a);
+    if (inviting) {
+        a.move.x=distance(here,step)>9.f && cosf(relative)>.5f ? .32f : 0.f;
+        if (a.move.x==0.f) a.move.y=0.f;
+        if (h3bots::honk(invite_age)) a.primary=1.f;
+    }
+    const float tolerance=.105f;
+// @source port/app/features/mp_bots.cpp|bool on_target =|// Vehicle & mounted turret barrel alignment
+    if (gunner && aiming_at_enemy && on_target && r.ready && enemy.range<=vc.engage_max) {
+        if (driving && vc.has_secondary_bomb && tick>=b.grenade_tick && enemy.range>=vc.secondary_min &&
+            enemy.range<=vc.secondary_max && r.bomb_safe) {
+            b.secondary_until=tick+vc.secondary_hold_ticks;
+            b.grenade_tick=tick+vc.secondary_cooldown;
+        }
+        if (driving && vc.has_secondary_bomb && tick<b.secondary_until) a.secondary=1.f;
+        else a.primary=1.f;
+    }
+
+    // Passenger and transport exit conditions from mp_bots.cpp::think.
+    float trip=-1.f; // Slayer has no objective or ferry destination.
+    bool gunner_bail=false;
+    if (!driving && tick-b.vehicle_entered_tick>=90 &&
+        ((!r.has_driver && (!gunner || !fight || b.still_windows>=3)) || (b.still_windows>=3 && !fight))) {
+        if (!b.gunner_no_driver_since) b.gunner_no_driver_since=tick;
+        gunner_bail=tick-b.gunner_no_driver_since>=(r.ally_near?150:120);
+    } else b.gunner_no_driver_since=0;
+    bool driver_staging_flag=false,ferry_waiting_carrier=false;
+// @source port/app/features/mp_bots.cpp|int abandon_threshold = (driving|if (abandon_vehicle)
+    float speed=sqrtf(v.linear_velocity.i*v.linear_velocity.i+v.linear_velocity.j*v.linear_velocity.j);
+    bool close_ambush=r.teams ? r.close_combat && speed<2.2f && (vehicle_under_fire || (fight && enemy.range<7.5f)) : r.close_combat;
+    bool committed=r.teams && tick-b.vehicle_entered_tick<120 && (trip<0.f || trip>7.f);
+    bool dismount=(b.riding_transport || (crew_driver && !crewed && !inviting)) &&
+                  !committed && h3bots::leave_transport(trip,close_ambush);
+    auto bot_get_object_datum=[&](int idx){return views+idx;};
+// @source port/app/features/mp_bots.cpp|bool armed_vehicle_seat =|bool bail_boarded =
+    out={a.move.x,a.move.y,a.facing.yaw,a.facing.pitch,
+         jump || (a.extra_short&1) || (a.flags&2),bool(a.extra_short&2),
+         a.primary>0,a.secondary>0,abandon_vehicle || dismount || bail_doomed,abandon_vehicle};
+    __builtin_memcpy(storage,&b,sizeof(b));
+}
+
+// Infantry & shared skill-profile entrypoints compiled from port/sdk/bots/{aim.h,behavior.h}
+// and port/app/features/mp_bots.cpp.
+struct OpponentPod {
+    float range, shields;
+    int visible, hit_by_us, attacking_us;
+};
+static_assert(sizeof(OpponentPod) == 20);
+
+// port/app/features/mp_bots.cpp, opponent visibility. These are the two
+// aliased player fields written by equipment.cpp::equipment_update (case 6).
+// Do not use the renderer's continuously changing refraction strength here.
+extern "C" bool h3_bot_camo(int start, float duration, int tick, float dt, float trigger, int stun, float range) {
+    struct { int invisibility_time; float invisibility_duration; } timed{start,duration};
+    const auto *p = &timed;
+    struct { struct { float primary_trigger; } unit; struct { int shield_stun_ticks; } object; }
+        candidate{{trigger},{stun}};
+    const auto *other = &candidate;
+// @source port/app/features/mp_bots.cpp|bool camo = p->invisibility_time > 0|;
+    return camo;
+}
+extern "C" void h3_bot_skill(int level, float *out4) {
+    const auto s = balanced_skill(level);
+    out4[0] = s.reaction;
+    out4[1] = s.speed;
+    out4[2] = s.acceleration;
+    out4[3] = s.error;
+}
+
+extern "C" int h3_bot_react_ticks(int difficulty, int already_hunting_in, float dt) {
+    const auto profile = balanced_skill(difficulty);
+    const bool already_hunting = already_hunting_in != 0;
+    const int tick = 0;
+    struct { int react_tick; } b{0};
+// @source port/app/features/mp_bots.cpp|const float react_s =|    }
+    return b.react_tick;
+}
+
+extern "C" int h3_bot_choose_opponent(const OpponentPod *opponents_in, int count, int current,
+                                      float engaged, float unseen, int difficulty) {
+    h3bots::Opponent ops[16];
+    const int n = count < 0 ? 0 : (count > 16 ? 16 : count);
+    for (int i = 0; i < n; ++i) {
+        ops[i] = {opponents_in[i].range, opponents_in[i].shields,
+                  opponents_in[i].visible != 0, opponents_in[i].hit_by_us != 0,
+                  opponents_in[i].attacking_us != 0};
+    }
+    return h3bots::choose_opponent(ops, n, current, engaged, unseen, difficulty >= 4);
+}
+
+extern "C" void h3_bot_smooth_target_velocity(int difficulty, const real_vector3d *measured,
+                                              real_vector3d *smoothed) {
+    struct { real_vector3d velocity; } enemy{*measured};
+    struct { real_vector3d target_velocity; } b{*smoothed};
+// @source port/app/features/mp_bots.cpp|const float vel_alpha =|        }
+    *smoothed = b.target_velocity;
+}
+
+struct InfantryAimIn {
+    int difficulty;
+    int aiming_at_enemy;
+    int precision;
+    int weapon_kind;
+    int damage_cue_active;
+    float range;
+    float lead;
+    float dt;
+    bot_point eye;
+    bot_point target;
+    real_vector3d velocity;
+    float fallback_yaw;
+    float fallback_pitch;
+};
+struct InfantryAimState {
+    float yaw;
+    float pitch;
+    float yaw_rate;
+    float pitch_rate;
+    float noise_yaw;
+    float noise_pitch;
+    unsigned rng;
+    int on_target;
+};
+static_assert(sizeof(InfantryAimIn) == 76 && sizeof(InfantryAimState) == 32);
+
+extern "C" void h3_bot_aim_step(const InfantryAimIn &in, InfantryAimState &st) {
+    using h3bots::WeaponKind;
+    const int difficulty = (in.difficulty >= 0 && in.difficulty <= 4) ? in.difficulty : 1;
+    const auto profile = balanced_skill(difficulty);
+    const float dt = in.dt;
+    const bool aiming_at_enemy = in.aiming_at_enemy != 0;
+    const bool precision = in.precision != 0;
+    const bool mythic = difficulty >= 4;
+    const bool driving = false, flying = false, strongsiding = false;
+    const int tick = 0;
+    struct {
+        float yaw, pitch, yaw_rate, pitch_rate;
+        h3bots::AimNoiseState aim_noise;
+        unsigned rng;
+        int reverse_until, damage_cue_until;
+    } b{st.yaw, st.pitch, st.yaw_rate, st.pitch_rate,
+        {st.noise_yaw, st.noise_pitch}, st.rng, -1, in.damage_cue_active ? 1 : -1};
+    struct { float nose_clear; } gdp{1.f};
+    struct { bot_point target; real_vector3d velocity; float range; } enemy{in.target, in.velocity, in.range};
+    const bot_point eye = in.eye;
+    const float lead = in.lead;
+    float desired = in.fallback_yaw;
+    float pitch = in.fallback_pitch;
+    float target_yaw = desired;
+    float target_pitch = pitch;
+    if (aiming_at_enemy) {
+        {
+// @source port/app/features/mp_bots.cpp|float x = enemy.target.x - eye.x|if (info && (unsigned)barrel
+// @source port/app/features/mp_bots.cpp|float range_sway =|}
+        target_yaw = desired;
+        target_pitch = pitch;
+    }
+    player_action a{};
+// @source port/app/features/mp_bots.cpp|bool urgent_turn = (driving|if (seat && aiming_at_enemy)
+    const auto kind = static_cast<WeaponKind>(in.weapon_kind);
+// @source port/app/features/mp_bots.cpp|float tolerance = kind == WeaponKind::sniper|// Vehicle & mounted turret barrel alignment
+    st.yaw = b.yaw;
+    st.pitch = h3bots::limit(b.pitch, 1.49f);
+    st.yaw_rate = b.yaw_rate;
+    st.pitch_rate = b.pitch_rate;
+    st.noise_yaw = b.aim_noise.yaw_offset;
+    st.noise_pitch = b.aim_noise.pitch_offset;
+    st.rng = b.rng;
+    st.on_target = aiming_at_enemy && on_target ? 1 : 0;
+}
+
+extern "C" void h3_bot_trigger_cadence(int weapon_kind, int reporting_type, float range, float rrr,
+                                       int difficulty, int *out_hold, int *out_gap) {
+    int hold_t = 4, gap_t = 0;
+    h3bots::weapon_trigger_cadence(static_cast<h3bots::WeaponKind>(weapon_kind), reporting_type,
+                                   range, rrr, hold_t, gap_t, difficulty);
+    *out_hold = hold_t;
+    *out_gap = gap_t;
+}
+
+extern "C" int h3_bot_duel_crouch(int difficulty, int fight_in, int precision_in, float my_shields,
+                                  float range, int tick, int slot, int *crouch_until, int *next_dip,
+                                  unsigned *rng_in, float dt) {
+    const bool fight = fight_in != 0;
+    const bool precision = precision_in != 0;
+    bool crouch = h3bots::should_duel_crouch_dip(difficulty, fight, precision, range, tick, slot);
+    if (fight && range > 7.f && range < 32.f && tick >= *next_dip) {
+        struct { unsigned rng; } b{*rng_in};
+        auto random_choice = [](auto &br) -> unsigned {
+            br.rng = 1664525u * br.rng + 1013904223u;
+            return br.rng >> 8;
+        };
+        *crouch_until = tick + (int)ceilf(.25f / dt);
+// @source port/app/features/mp_bots.cpp|const float dip_delay =|b.next_dip
+        *next_dip = tick + (int)ceilf(dip_delay / dt);
+        *rng_in = b.rng;
+    }
+    if (fight && h3bots::duel_crouch(my_shields, range, tick < *crouch_until))
+        crouch = true;
+    return crouch ? 1 : 0;
+}
+} // namespace mp_adapter

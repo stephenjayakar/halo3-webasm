@@ -1,0 +1,695 @@
+// Direct source port of Halo 3 vehicle seat entry and boarding gates:
+//   source/units/units.cpp::unit_can_use_seat_entry_marker
+//   source/units/units.cpp::unit_test_seat_entrance_markers
+//   source/units/units.cpp::unit_seat_is_being_boarded
+//   source/units/units.cpp::unit_get_all_seats_internal
+//   source/units/units.cpp::unit_get_best_seat_entrance_animation
+//   source/units/units.cpp::unit_can_enter_seat
+//   source/units/units.cpp::unit_consider_nearby_seats
+//   source/math/real_math.cpp::angle_between_normals3d
+//   source/game/game_engine_default.cpp::c_game_engine::team_is_enemy
+
+namespace vehicle_entry {
+struct unit_seat_source;
+}
+static void unit_get_all_seats_internal(long object_index, vehicle_entry::unit_seat_source *seats, short *count,
+                                        short max, unsigned char force);
+
+namespace vehicle_entry {
+
+#define FLAG_TEST(field, bit) ((bool)(((field) >> (bit)) & 1))
+#if !defined(_MSC_VER)
+#define H3_ENTRY_LOCAL_ASSUME 1
+#define __assume(x) ((void)0)
+#endif
+
+static constexpr long NONE = -1;
+static constexpr long _game_team_none = -1;
+static constexpr int _action_phase = 0;
+static constexpr int _action_vehicle_exit = 1;
+static constexpr long g_unit_entering_state_names[5] = {0, 1, 2, 3, 4};
+
+static inline double acos(double x) { return (double)h3_acos((float)x); }
+static __forceinline bool flag_test(unsigned long field, long bit) { return ((field >> bit) & 1u) != 0; }
+static __forceinline long datum_index_to_absolute_index(long index) { return index; }
+
+union real_vector3d {
+    struct { float i, j, k; };
+    struct { float x, y, z; };
+    unsigned int words[3];
+};
+using real_point3d = real_vector3d;
+static_assert(sizeof(real_vector3d) == 12);
+
+struct real_matrix4x3 {
+    float scale;
+    real_vector3d forward;
+    real_vector3d left;
+    real_vector3d up;
+    real_point3d position;
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+
+static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b,
+                                                         real_vector3d *r) {
+    r->i = b->x - a->x;
+    r->j = b->y - a->y;
+    r->k = b->z - a->z;
+    return r;
+}
+
+static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,
+                                                       real_vector3d *r) {
+    r->i = a->i - b->i;
+    r->j = a->j - b->j;
+    r->k = a->k - b->k;
+    return r;
+}
+
+static __forceinline float magnitude3d(const real_vector3d *v) {
+    return sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
+}
+
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+
+static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = b->x - a->x;
+    float dy = b->y - a->y;
+    float dz = b->z - a->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// Scalar equivalent of source/math/matrix_math.cpp::matrix4x3_compute_product (VMX).
+static void matrix4x3_compute_product(const real_matrix4x3 *m1, const real_matrix4x3 *m2, real_matrix4x3 *r) {
+    auto rot = [&](const real_vector3d &v) -> real_vector3d {
+        return {
+            m1->forward.i * v.i + m1->left.i * v.j + m1->up.i * v.k,
+            m1->forward.j * v.i + m1->left.j * v.j + m1->up.j * v.k,
+            m1->forward.k * v.i + m1->left.k * v.j + m1->up.k * v.k,
+        };
+    };
+    r->scale = m1->scale * m2->scale;
+    r->forward = rot(m2->forward);
+    r->left = rot(m2->left);
+    r->up = rot(m2->up);
+    real_vector3d p = rot(m2->position);
+    r->position = {
+        m1->position.x + p.i * m1->scale,
+        m1->position.y + p.j * m1->scale,
+        m1->position.z + p.k * m1->scale,
+    };
+}
+
+// @source source/math/real_math.cpp|static __forceinline float real_math_arccosine_clamped(float x)|}
+// @source source/math/real_math.cpp|float angle_between_normals3d(const real_vector3d *a, const real_vector3d *b)|}
+
+struct FfiMarker {
+    real_point3d pos;
+    real_vector3d forward;
+};
+
+struct FfiSeat {
+    int component;
+    int tag_seat;
+    int linked_tag_seat;
+    unsigned int flags;
+    unsigned int has_mode;
+    float radius;
+    float marker_angle;
+    float unit_angle;
+    float max_velocity;
+    real_point3d seat_pos;
+    real_vector3d seat_forward;
+    real_vector3d seat_left;
+    real_vector3d seat_up;
+    int marker_count;
+    FfiMarker markers[4];
+    int entrance_count;
+    real_point3d entrances[5];
+};
+
+struct FfiOccupant {
+    int component;
+    int tag_seat;
+    int team;
+    unsigned int driver;
+    unsigned int exiting;
+};
+
+using LosCallback = bool (*)(const void *ctx, const real_point3d *origin, const real_vector3d *delta,
+                             unsigned int collision_flags);
+
+struct FfiQuery {
+    real_point3d actor_camera;
+    real_vector3d actor_aim;
+    real_vector3d actor_velocity;
+    real_point3d actor_center;
+    real_point3d actor_bounding_center;
+    int actor_team;
+    real_point3d vehicle_center;
+    real_vector3d vehicle_velocity;
+    unsigned int vehicle_unit_flags;
+    int component_count;
+    int seat_count;
+    int occupant_count;
+    const FfiSeat *seats;
+    const FfiOccupant *occupants;
+    const void *los_ctx;
+    LosCallback los_blocked;
+    real_point3d candidate_centers[8];
+    real_point3d previous_center;
+    int previous_interaction;
+    int flipped;
+};
+
+struct FfiResult {
+    unsigned int found;
+    int seat_list_index;
+    int priority;
+    float distance;
+    int entrance;
+    int interaction;
+    real_point3d center;
+};
+
+struct unit_seat {
+    unsigned long flags;
+    long label;
+    long marker_name;
+    long entry_marker_name;
+    unsigned short linked_seat;
+    unsigned short _pad0;
+    float entry_radius;
+    float entry_marker_angle;
+    float entry_unit_angle;
+    float entry_max_velocity;
+    unsigned char _pad1[228 - 4 * sizeof(long) - 4 - 4 * sizeof(float)];
+};
+static_assert(sizeof(unit_seat) == 228);
+
+struct unit_seat_block {
+    long m_count;
+    unit_seat *m_data;
+    long count() const { return m_count; }
+    unit_seat *begin() const { return m_data; }
+    unit_seat &operator[](long index) const { return m_data[index]; }
+};
+
+struct unit_definition {
+    unit_seat_block seats;
+};
+
+struct unit_seat_source {
+    long unit_index;
+    short seat_index;
+    const unit_seat *definition;
+};
+
+struct unit_datum {
+    struct {
+        long definition_index;
+        long parent_object_index;
+        long first_child_object_index;
+        long next_object_index;
+        unsigned long object_flags;
+        unsigned long damage_flags;
+        float shield_vitality;
+        signed char object_type;
+        real_point3d bounding_center;
+    } object;
+    struct {
+        long player_index;
+        long actor_index;
+        long driver_object_index;
+        long team;
+        short parent_seat_index;
+        unsigned long unit_flags;
+        real_vector3d aiming_vector;
+    } unit;
+};
+
+struct s_object_header {
+    void *datum;
+    signed char object_type;
+};
+
+struct s_object_header_data {
+    s_object_header *data;
+};
+
+struct s_game_globals {
+    struct {
+        long game_mode;
+    } options;
+};
+
+struct player_datum {
+    struct {
+        struct {
+            unsigned char m_vehicle_usage;
+        } m_movement_traits;
+    } traits;
+    long unit_index;
+    unsigned flags;
+};
+
+struct s_player_data {
+    char *data;
+};
+
+struct s_collision_test_flags {
+    unsigned int collision_flags;
+    unsigned int object_flags;
+};
+
+struct collision_result {
+    struct {
+        long m_index;
+    } global_material;
+};
+
+// source/physics/collisions.cpp:2666
+static constexpr s_collision_test_flags k_unit_enter_seat_collision_flags{0x809u, 0x101u};
+
+struct Context {
+    static constexpr int MAX_COMPONENTS = 8;
+    static constexpr int MAX_SEATS = 64;
+    static constexpr int MAX_OCCUPANTS = 64;
+    static constexpr int MAX_UNITS = MAX_COMPONENTS + 1 + MAX_OCCUPANTS;
+
+    const FfiQuery *query;
+    long actor_obj_index;
+    long first_occ_obj_index;
+    unit_datum units[MAX_UNITS+1];
+    FfiResult *out;
+    s_object_header headers[MAX_UNITS];
+    s_object_header_data header_table;
+    unit_definition defs[MAX_COMPONENTS];
+    unit_seat seat_storage[MAX_SEATS];
+    int seat_map[MAX_COMPONENTS][MAX_SEATS];
+    s_game_globals globals;
+    player_datum player;
+    s_player_data player_table;
+};
+
+#ifdef __wasm__
+static Context *g_ctx = nullptr;
+#else
+static thread_local Context *g_ctx = nullptr;
+#endif
+
+static __forceinline unit_datum *unit_get(long index) { return &g_ctx->units[index]; }
+static __forceinline s_object_header *object_header_get(long index) { return &g_ctx->headers[index]; }
+static __forceinline void *tag_get(long, long def_index) { return &g_ctx->defs[def_index]; }
+
+#define object_header_data (&g_ctx->header_table)
+#define game_globals (&g_ctx->globals)
+#define player_data (&g_ctx->player_table)
+
+static __forceinline long inl_object_get_ultimate_parent(long index) {
+    while (index != NONE && g_ctx->units[index].object.parent_object_index != NONE)
+        index = g_ctx->units[index].object.parent_object_index;
+    return index;
+}
+
+static bool game_team_is_enemy(long team, long other_team) {
+// @source source/game/game_engine_default.cpp|bool enemy = team == _game_team_none|return enemy;
+    return enemy;
+}
+
+static void unit_get_camera_position(long, real_point3d *position) {
+    *position = g_ctx->query->actor_camera;
+}
+
+static void object_get_velocities(long object_index, real_vector3d *linear, real_vector3d *angular) {
+    if (linear) {
+        *linear = (object_index == g_ctx->actor_obj_index) ? g_ctx->query->actor_velocity
+                                                           : g_ctx->query->vehicle_velocity;
+    }
+    if (angular) *angular = {0.0f, 0.0f, 0.0f};
+}
+
+static void object_get_center_of_mass(long object_index, real_point3d *center) {
+    *center = (object_index == g_ctx->actor_obj_index) ? g_ctx->query->actor_center
+                                                       : g_ctx->query->vehicle_center;
+}
+
+static bool action_executing(long unit, int action) {
+    long k=unit-g_ctx->first_occ_obj_index;
+    return action==_action_vehicle_exit&&k>=0&&k<g_ctx->query->occupant_count&&g_ctx->query->occupants[k].exiting;
+}
+static bool ai_try_vehicle_eviction(long, long, bool) { return false; }
+
+static bool motor_animation_test_mode(long, long label) {
+    long idx = label - 1;
+    if (idx < 0 || idx >= g_ctx->query->seat_count) return false;
+    return g_ctx->query->seats[idx].has_mode != 0;
+}
+
+static long internal_object_get_markers_by_string_id(long target_index, long marker_name, object_marker *markers,
+                                                     short max_count, bool) {
+    if (target_index < 0 || target_index >= g_ctx->query->component_count || max_count <= 0) return 0;
+    long tag_seat = marker_name >> 1;
+    bool is_entry = (marker_name & 1) != 0;
+    if (tag_seat < 0 || tag_seat >= Context::MAX_SEATS) return 0;
+    int list_idx = g_ctx->seat_map[target_index][tag_seat];
+    if (list_idx < 0 || list_idx >= g_ctx->query->seat_count) return 0;
+    const FfiSeat &seat = g_ctx->query->seats[list_idx];
+    if (!is_entry) {
+        if (!seat.has_mode) return 0;
+        markers[0].matrix.scale = 1.0f;
+        markers[0].matrix.forward = seat.seat_forward;
+        markers[0].matrix.left = seat.seat_left;
+        markers[0].matrix.up = seat.seat_up;
+        markers[0].matrix.position = seat.seat_pos;
+        return 1;
+    }
+    int count = seat.marker_count;
+    if (count > max_count) count = max_count;
+    if (count > 4) count = 4;
+    for (int i = 0; i < count; i++) {
+        markers[i].matrix.scale = 1.0f;
+        markers[i].matrix.forward = seat.markers[i].forward;
+        markers[i].matrix.left = {0.0f, 1.0f, 0.0f};
+        markers[i].matrix.up = {0.0f, 0.0f, 1.0f};
+        markers[i].matrix.position = seat.markers[i].pos;
+    }
+    return count;
+}
+
+static bool unit_animation_build_root_matrix_by_seat_and_state(long, long seat_label, long state_id, bool, long,
+                                                               real_matrix4x3 *matrix) {
+    long idx = seat_label - 1;
+    if (idx < 0 || idx >= g_ctx->query->seat_count) return false;
+    const FfiSeat &seat = g_ctx->query->seats[idx];
+    if (state_id < 0 || state_id >= seat.entrance_count || state_id >= 5) return false;
+    matrix->scale = 1.0f;
+    matrix->forward = {1.0f, 0.0f, 0.0f};
+    matrix->left = {0.0f, 1.0f, 0.0f};
+    matrix->up = {0.0f, 0.0f, 1.0f};
+    matrix->position = seat.entrances[state_id];
+    return true;
+}
+
+static bool collision_test_vector(s_collision_test_flags flags, bool, const real_point3d *origin,
+                                  const real_vector3d *direction, long, long, long, collision_result *) {
+    return g_ctx->query->los_blocked(g_ctx->query->los_ctx, origin, direction, flags.collision_flags);
+}
+
+struct c_multi_unit_passenger_iterator {
+    long m_passenger_index;
+    short m_seat_index;
+    long m_parent_index;
+    int m_cursor;
+
+    void begin(long) { m_cursor = 0; }
+    bool next() {
+        if (m_cursor >= g_ctx->query->occupant_count) return false;
+        const FfiOccupant &occ = g_ctx->query->occupants[m_cursor];
+        m_passenger_index = g_ctx->first_occ_obj_index + m_cursor;
+        m_seat_index = (short)occ.tag_seat;
+        m_parent_index = occ.component;
+        m_cursor++;
+        return true;
+    }
+};
+
+// @source source/units/units.cpp|static __forceinline unit_seat *units_seat_element_get(unit_definition *definition, short seat_index)|}
+// @source source/units/units.cpp|bool unit_can_use_seat_entry_marker(long unit_index, long target_index, short seat_index, const real_point3d *position,|}
+// @source source/units/units.cpp|bool unit_test_seat_entrance_markers(long unit_index, long target_index, short seat_index)|}
+// @source source/units/units.cpp|bool unit_seat_is_being_boarded(long unit_index, short seat_index)|}
+// @source source/units/units.cpp|void unit_get_all_seats_internal(long object_index, unit_seat_source *seats, short *count, short max,|}
+// @source source/units/units.cpp|long unit_get_best_seat_entrance_animation(long actor_unit_index, long unit_index, short seat_index,|}
+// @source source/units/units.cpp|bool unit_can_enter_seat(long unit_index, long parent_index, short seat_index, long *occupant_index, bool *boarding,|}
+// @source source/units/units.cpp|static const float units_seat_maximum_distance =|;
+// @source source/units/units.cpp|void unit_consider_nearby_seats(long unit_index, long target_index, long *out_unit, short *out_seat_a,|}
+
+#undef object_header_data
+#undef game_globals
+#undef player_data
+
+// players.cpp uses this context for all candidate objects. Keep the prior
+// winning object in a separate object-table slot when the host supplies the
+// next vehicle. A comparison must use its object bounds, not its door marker.
+// @source source/game/player_interaction.h|struct s_player_interaction|static_assert(sizeof(s_player_interaction)
+static_assert(sizeof(s_player_interaction)==8 && sizeof(s_player_action_context)==12);
+static __forceinline auto *object_get(long index) {return &unit_get(index)->object;}
+static __forceinline int object_get_type(long index) {return object_get(index)->object_type;}
+static __forceinline player_datum *player_get(long) {return &g_ctx->player;}
+static __forceinline bool vehicle_is_flipped(long) {return g_ctx->query->flipped != 0;}
+static __forceinline float real_constant_pool_one(){return k_real_one;}
+// Local simulation has no network prediction requests.
+static bool simulation_query_local_predictive_control(long,int){return false;}
+static void simulation_request_projectile_supercombine(long){}
+static void *memset(void *p,int v,__SIZE_TYPE__ n){return __builtin_memset(p,v,n);}
+// @source source/game/players.cpp|static __forceinline void clear_interaction(s_player_interaction *interaction)|}
+// @source source/game/players.cpp|static __forceinline void clear_action_context(s_player_action_context *context)|}
+// @source source/game/players.cpp|static __forceinline real_point3d players_aim_camera_value(long unit_index)|}
+// @source source/game/players.cpp|float player_compute_aim_score(long p0, long p1)|}
+// @source source/game/players.cpp|extern "C" bool player_consider_interaction(long player_index, const s_player_interaction *interaction,|}
+// Keep the score and distance for diagnostics. Selection happens exclusively
+// in the two imported functions, including driver bias within one chassis.
+static void query_seats(long index,long target,long *unit,short *seat,short *type,float *distance,bool *flag){
+    unit_consider_nearby_seats(index,target,unit,seat,type,distance,flag);
+    g_ctx->out->priority=*type;
+    g_ctx->out->distance=*distance;
+}
+#pragma push_macro("TEST_BIT")
+#undef TEST_BIT
+#define TEST_BIT FLAG_TEST
+#define unit_consider_nearby_seats query_seats
+// @source source/game/players.cpp|extern "C" bool player_consider_vehicle_seat(long player_index, long object_index, s_player_action_context *context)|}
+#undef unit_consider_nearby_seats
+#pragma pop_macro("TEST_BIT")
+
+extern "C" void h3_vehicle_entry_choose(const FfiQuery *query, FfiResult *out) {
+    out->found = 0;
+    out->seat_list_index = -1;
+    out->priority = 0;
+    out->distance = units_seat_maximum_distance;
+    if (!query || query->component_count <= 0 || query->component_count > Context::MAX_COMPONENTS ||
+        query->seat_count <= 0 || query->seat_count > Context::MAX_SEATS ||
+        query->occupant_count < 0 || query->occupant_count > Context::MAX_OCCUPANTS) {
+        return;
+    }
+
+    Context ctx{};
+    ctx.query = query;
+    ctx.out = out;
+    ctx.actor_obj_index = query->component_count;
+    ctx.first_occ_obj_index = query->component_count + 1;
+    ctx.player.unit_index = ctx.actor_obj_index;
+    ctx.header_table.data = ctx.headers;
+    ctx.globals.options.game_mode = 2; // multiplayer
+    ctx.player.traits.m_movement_traits.m_vehicle_usage = 0;
+    ctx.player_table.data = reinterpret_cast<char *>(&ctx.player);
+
+    for (int c = 0; c < query->component_count; c++) {
+        for (int s = 0; s < Context::MAX_SEATS; s++) ctx.seat_map[c][s] = -1;
+        unit_datum &u = ctx.units[c];
+        u.object.definition_index = c;
+        u.object.bounding_center = query->candidate_centers[c];
+        u.object.parent_object_index = (c == 0) ? NONE : 0;
+        u.object.first_child_object_index = (c == 0 && query->component_count > 1) ? 1 : NONE;
+        u.object.next_object_index = (c > 0 && c + 1 < query->component_count) ? (c + 1) : NONE;
+        u.object.object_flags = (c == 0) ? 0u : (1u << 26);
+        u.object.damage_flags = 0u;
+        u.object.shield_vitality = 0.0f;
+        u.object.object_type = 1; // _object_type_vehicle
+        u.unit.player_index = NONE;
+        u.unit.actor_index = NONE;
+        u.unit.driver_object_index = NONE;
+        u.unit.team = _game_team_none;
+        u.unit.parent_seat_index = NONE;
+        u.unit.unit_flags = (c == 0) ? query->vehicle_unit_flags : 0u;
+        ctx.headers[c] = {&u, 1};
+        ctx.defs[c].seats = {0, nullptr};
+    }
+
+    // Partition seat_storage per component (input seats are ordered by component, tag_seat).
+    int cursor = 0;
+    for (int c = 0; c < query->component_count; c++) {
+        ctx.defs[c].seats.m_data = &ctx.seat_storage[cursor];
+        int count = 0;
+        for (int i = 0; i < query->seat_count; i++) {
+            const FfiSeat &src = query->seats[i];
+            if (src.component != c) continue;
+            unit_seat &dst = ctx.seat_storage[cursor++];
+            dst = {};
+            dst.flags = src.flags;
+            dst.label = i + 1;
+            dst.marker_name = (src.tag_seat << 1) | 0;
+            dst.entry_marker_name = (src.tag_seat << 1) | 1;
+            dst.linked_seat = (src.linked_tag_seat >= 0) ? (unsigned short)src.linked_tag_seat : 0xffffu;
+            dst.entry_radius = src.radius;
+            dst.entry_marker_angle = src.marker_angle;
+            dst.entry_unit_angle = src.unit_angle;
+            dst.entry_max_velocity = src.max_velocity;
+            ctx.seat_map[c][src.tag_seat] = i;
+            count++;
+        }
+        ctx.defs[c].seats.m_count = count;
+    }
+
+    unit_datum &actor = ctx.units[ctx.actor_obj_index];
+    actor.object.definition_index = NONE;
+    actor.object.parent_object_index = NONE;
+    actor.object.first_child_object_index = NONE;
+    actor.object.next_object_index = NONE;
+    actor.object.object_flags = 0u;
+    actor.object.damage_flags = 0u;
+    actor.object.shield_vitality = 0.0f;
+    actor.object.object_type = 0; // _object_type_biped
+    actor.object.bounding_center = query->actor_bounding_center;
+    actor.unit.player_index = 0;
+    actor.unit.actor_index = NONE;
+    actor.unit.driver_object_index = NONE;
+    actor.unit.team = query->actor_team;
+    actor.unit.parent_seat_index = NONE;
+    actor.unit.unit_flags = 0u;
+    actor.unit.aiming_vector = query->actor_aim;
+    ctx.headers[ctx.actor_obj_index] = {&actor, 0};
+
+    for (int k = 0; k < query->occupant_count; k++) {
+        const FfiOccupant &occ = query->occupants[k];
+        long idx = ctx.first_occ_obj_index + k;
+        unit_datum &u = ctx.units[idx];
+        u.object.definition_index = NONE;
+        u.object.parent_object_index = occ.component;
+        u.object.first_child_object_index = NONE;
+        u.object.next_object_index = NONE;
+        u.object.object_flags = 0u;
+        u.object.damage_flags = 0u;
+        u.object.shield_vitality = 0.0f;
+        u.object.object_type = 0;
+        u.unit.player_index = 0;
+        u.unit.actor_index = NONE;
+        u.unit.driver_object_index = NONE;
+        u.unit.team = occ.team;
+        u.unit.parent_seat_index = (short)occ.tag_seat;
+        u.unit.unit_flags = 0u;
+        ctx.headers[idx] = {&u, 0};
+        if (occ.driver != 0 && occ.component >= 0 && occ.component < query->component_count) {
+            ctx.units[occ.component].unit.driver_object_index = idx;
+        }
+    }
+
+    Context *prev = g_ctx;
+    g_ctx = &ctx;
+
+    s_player_action_context action;
+    clear_action_context(&action);
+    if (query->previous_interaction) {
+        ctx.units[Context::MAX_UNITS].object.bounding_center=query->previous_center;
+        action.interaction.object_index=Context::MAX_UNITS;
+        action.interaction.type=(unsigned short)query->previous_interaction;
+    }
+    if(!player_consider_vehicle_seat(0,0,&action)){g_ctx=prev;return;}
+    const long out_unit=action.interaction.object_index;
+    const short out_seat_a=action.interaction.seat_index;
+    const int out_seat_b=out->priority;
+    out->interaction=(int)action.interaction.type;
+    out->center=unit_get(out_unit)->object.bounding_center;
+
+    // motor_animation.cpp::motor_task_enter_seat_internal uses the same
+    // selector to choose which of the alternate entrance clips to play.
+    out->entrance=out_seat_b!=0 && out_unit>=0 && out_seat_a>=0 ?
+       (int)unit_get_best_seat_entrance_animation(ctx.actor_obj_index,out_unit,out_seat_a,nullptr,nullptr) : -1;
+    g_ctx = prev;
+
+    if (out_seat_b != 0 && out_unit >= 0 && out_unit < query->component_count && out_seat_a >= 0 &&
+        out_seat_a < Context::MAX_SEATS) {
+        int list_idx = ctx.seat_map[out_unit][out_seat_a];
+        if (list_idx >= 0) {
+            out->found = 1;
+            out->seat_list_index = list_idx;
+        }
+    }
+}
+
+#undef FLAG_TEST
+#ifdef H3_ENTRY_LOCAL_ASSUME
+#undef __assume
+#undef H3_ENTRY_LOCAL_ASSUME
+#endif
+
+} // namespace vehicle_entry
+
+static void unit_get_all_seats_internal(long object_index, vehicle_entry::unit_seat_source *seats, short *count,
+                                        short max, unsigned char force) {
+    vehicle_entry::unit_get_all_seats_internal(object_index, seats, count, max, force);
+}
+
+// The seat motor sets both aim angles from the parent's facing, not the
+// rider's marker look. The local browser has one input user, no replication.
+namespace seat_facing {
+using melee::real_euler_angles2d;
+using melee::euler_angles2d_from_vector3d;
+static constexpr long NONE=-1;
+struct s_player_control_user_state {
+    struct {real_euler_angles2d look;} action;
+    long unit_index;
+};
+using s_player_control_state=s_player_control_user_state;
+struct s_player_control_globals {
+    s_player_control_user_state users[1];
+    s_player_control_state states[4];
+};
+struct player_datum {long unit_index;};
+struct unit_datum {
+    struct {
+        real_vector3d desired_facing_vector, desired_aiming_vector, desired_looking_vector, facing_vector;
+        long player_index;
+    } unit;
+};
+struct State {
+    s_player_control_globals controls;
+    struct {long player_input_user_mapping[1];} mapping;
+    player_datum player;
+    unit_datum actor;
+};
+#ifdef __wasm__
+static State *current;
+#else
+static thread_local State *current;
+#endif
+struct game_simulation {static bool game_is_predicted(){return false;}};
+static player_datum *player_get(long){return &current->player;}
+static unit_datum *object_get(long){return &current->actor;}
+static long datum_index_to_absolute_index(long id){return id;}
+static void *memcpy(void *dst,const void*src,__SIZE_TYPE__ n){return __builtin_memcpy(dst,src,n);}
+#define player_control_globals (&current->controls)
+#define player_mapping_globals (&current->mapping)
+// @source source/game/player_control.cpp|extern "C" void player_control_update_state_actions(long user_index)|}
+// @source source/game/players.cpp|void player_control_set_facing(long player_index, const real_vector3d *facing)|}
+// @source source/game/players.cpp|void player_set_facing(long player_index, const real_vector3d *facing)|}
+#undef player_mapping_globals
+#undef player_control_globals
+
+enum { _unit_seat_driver_bit=2 };
+struct Seat {
+    unsigned flags;
+    bool test_flag(int bit)const{return (flags&(1u<<bit))!=0;}
+};
+extern "C" void h3_enter_seat_facing(const real_vector3d *forward,unsigned flags,real_euler_angles2d *out) {
+    State ctx{};
+    auto previous=current;
+    current=&ctx;
+    ctx.controls.users[0].action.look=*out;
+    unit_datum vehicle{};
+    unit_datum *unit=&ctx.actor, *parent=&vehicle;
+    parent->unit.facing_vector=*forward;
+    Seat driver{flags};
+    auto *seat=&driver;
+// @source source/motor/motor_animation.cpp|if (unit->unit.player_index != NONE && seat->test_flag(_unit_seat_driver_bit))|result = true;
+    *out=ctx.controls.users[0].action.look;
+    current=previous;
+}
+} // namespace seat_facing

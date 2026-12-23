@@ -1,0 +1,35 @@
+// source/game/game_time.cpp::game_time_update, active network game branch.
+// The browser provides elapsed time and the world's update allowance. Replace
+// the function-local PLL statics with per-match storage so multiple instances
+// (and consecutive rematches) never share another client's timing history.
+namespace network_time {
+struct Globals {
+    long time, ticks_per_second;
+    float tick_length, rate_scale, leftover_ticks;
+    long last;
+    float smooth, target;
+};
+
+static bool advance(Globals *game_time_globals, bool match_remote_time, long game_ticks_limit,
+    float world_seconds_elapsed, long *game_ticks_elapsed_out)
+{
+    float *game_seconds_elapsed_out = nullptr;
+    bool result = false;
+    float game_seconds_elapsed = 0.0f, game_ticks = 0.0f, game_ticks_leftover = 0.0f;
+    long game_ticks_target = 0, game_ticks_elapsed = 0;
+    bool clamped = false;
+    {
+        auto *globals = game_time_globals;
+        bool unrestricted_time = false;
+// @source source/game/game_time.cpp|if (!match_remote_time && !unrestricted_time)|static long s_pll_last_time
+        long& s_pll_last_time = globals->last;
+        float& s_pll_smooth_buf = globals->smooth;
+        float& s_pll_target_buf = globals->target;
+// @source source/game/game_time.cpp|const float raw_ticks = game_seconds_elapsed * (float)globals->ticks_per_second;|}
+extern "C" int h3_network_time(Globals *g, int client, int limit, float seconds) {
+    long ticks = 0;
+    advance(g, client != 0, limit, seconds, &ticks);
+    g->time += ticks;
+    return ticks;
+}
+}

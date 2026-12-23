@@ -1,0 +1,187 @@
+// Mounted weapon fire. Compile after seat_camera.cpp.in and seat_root.cpp.in
+// so the authoritative ray uses the same camera splines and joint transforms
+// as the observer and the renderer, even for a remote gunner.
+namespace seat_camera::turret_aim {
+#pragma push_macro("PIN")
+#pragma push_macro("MAX")
+#undef PIN
+#undef MAX
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#define PIN(x,a,b) ((x)<(a)?(a):((x)>(b)?(b):(x)))
+#define ANIMATION_COMPUTE_ORIENTATIONS_MIN(a,b) ((a)<(b)?(a):(b))
+#define ANIMATION_COMPUTE_ORIENTATIONS_MAX(a,b) MAX(a,b)
+using real = float;
+struct Bounds {
+    float right_yaw_per_frame,left_yaw_per_frame;
+    int right_frame_count,left_frame_count;
+    float down_pitch_per_frame,up_pitch_per_frame;
+    int down_pitch_frame_count,up_pitch_frame_count;
+};
+struct Blend { float frame0,frame1,frac; };
+inline float floor(float x){return __builtin_floorf(x);}
+inline float ceil(float x){return __builtin_ceilf(x);}
+// @source source/units/unit_animation.cpp|static __forceinline void unit_animation_rotate_components(const real_matrix4x3 *matrix,|}
+
+extern "C" void h3_mount_frames(const Bounds *bounds, const real_matrix4x3 *component,
+                                const real_vector3d *dir, Blend *blend) {
+    real_matrix4x3 matrix=*component;
+    real_vector3d input=*dir;
+    real_euler_angles2d aim_angles;
+    real_vector3d local;
+    unit_animation_rotate_components(&matrix,input.i,input.j,input.k,&local);
+    euler_angles2d_from_vector3d(&aim_angles,&local);
+    float yaw=aim_angles.yaw,pitch=aim_angles.pitch;
+// @source source/animations/animation_compute_orientations.cpp|long yaw_frame_count = bounds->left_frame_count + bounds->right_frame_count + 1;|if (floor_fraction < k_real_epsilon)
+    *blend={frame0,frame1,floor_fraction};
+}
+#undef ANIMATION_COMPUTE_ORIENTATIONS_MIN
+#undef ANIMATION_COMPUTE_ORIENTATIONS_MAX
+
+namespace joints {
+using namespace seat_root_bridge;
+using Mat=seat_root_bridge::real_matrix4x3;
+using Key=seat_root_bridge::real_orientation;
+// The decoder expands the sparse overlay tracks in node-local space once.
+// Only nodes on the camera or trigger chain need evaluation during fire.
+static Key sample(const Key *keys,int count,float index) {
+    int i=static_cast<int>(index);
+    if(i<=0 && index<=0.0f)return keys[0];
+    if(i>=count-1)return keys[count-1];
+    Key a;
+    orientation_interpolate(keys+i,keys+i+1,index-i,&a);
+    return a;
+}
+extern "C" void h3_mount_joint(const Mat *bind,const Mat *parent,const Key *keys,int count,
+                                const Blend *blend,Mat *delta) {
+    if (count<1) return;
+    Key k=sample(keys,count,blend->frame0);
+    if(1.0f-blend->frac<seat_root_bridge::k_real_epsilon) k=sample(keys,count,blend->frame1);
+    else if(blend->frac>=seat_root_bridge::k_real_epsilon) {
+        Key next=sample(keys,count,blend->frame1),r;
+        orientation_interpolate(&k,&next,blend->frac,&r);
+        k=r;
+    }
+    Mat offset,posed,inverse,local;
+    matrix4x3_from_orientation(&offset,&k);
+    matrix4x3_compute_product(bind,&offset,&posed);
+    // s_animation_overlay translations are expressed in the parent basis.
+    const auto &p=parent->rotation;
+    const auto &t=k.translation;
+    posed.position.x=bind->position.x+p.forward.i*t.x+p.left.i*t.y+p.up.i*t.z;
+    posed.position.y=bind->position.y+p.forward.j*t.x+p.left.j*t.y+p.up.j*t.z;
+    posed.position.z=bind->position.z+p.forward.k*t.x+p.left.k*t.y+p.up.k*t.z;
+    matrix4x3_inverse(bind,&inverse);
+    matrix4x3_compute_product(&posed,&inverse,&local);
+    matrix4x3_compute_product(delta,&local,delta);
+}
+}
+
+// The deterministic gameplay camera is independent of frame interpolation,
+// display refresh, local observer collision, and camera shake.
+constexpr float k_real_constants_minus_one[]={-1.0f};
+inline double asin(double x) {
+    float v=(float)x;
+    return h3_atan2(v,__builtin_sqrtf(MAX(0.0f,1.0f-v*v)));
+}
+// @source source/effects/particle_emitter.cpp|static __forceinline float particle_emitter_arcsine(float value, float upper)|}
+// @source source/effects/particle_emitter.cpp|static __forceinline float normalize2d_unless_degenerate(real_vector2d *v, float one)|}
+extern "C" void h3_mount_camera(const s_track_point *track,int count,
+                                real_point3d *position,const real_vector3d *direction) {
+    s_seat_camera_context ctx{};
+    auto *prev=g_ctx;
+    g_ctx=&ctx;
+    ctx.track_def.control_points={track,count};
+    ctx.track_ref.track.index=3;
+    s_unit_camera track_camera{};
+    track_camera.camera_tracks={&ctx.track_ref,1};
+    const auto *camera=&track_camera;
+    bool tight=false;
+    float one=1.0f;
+// @source source/effects/particle_emitter.cpp|float t = compute_t_from_pitch(camera, particle_emitter_arcsine|position->k += track_offset.k;
+    position->k += track_offset.k;
+    g_ctx=prev;
+}
+
+
+// weapons.cpp weapon_barrel_fire advances shot_count before
+// weapons_fire_barrels consumes the pending shot and its effect marker.
+struct Barrel { unsigned shot_count; unsigned flags; float firing_error_fraction; };
+struct BarrelDef {
+    unsigned flags;
+    float error_minimum,error_lower,error_upper;
+    float dual_error_minimum,dual_error_lower,dual_error_upper;
+    short distribution_function;
+    float spread_angle;
+};
+inline bool bit_test(unsigned flags, int bit){return (flags & (1u << bit))!=0;}
+extern "C" unsigned h3_mount_marker_mask(unsigned flags, unsigned previous, short marker_count) {
+    Barrel b{previous,0,0}; Barrel *barrel=&b;
+    BarrelDef def{flags}; BarrelDef *barrel_definition=&def;
+// @source source/items/weapons.cpp|barrel->shot_count++;|;
+// @source source/items/weapons.cpp|if (marker_count == 0)|real_point3d center;
+    unsigned mask=0;
+    for(short marker_index=0;marker_index<marker_count;marker_index++) {
+// @source source/items/weapons.cpp|bool fire = true;|if (fire)
+        if (fire) mask|=(1u<<marker_index);
+    }
+    return mask;
+}
+
+struct s_collision_test_flags { unsigned collision_flags; };
+constexpr s_collision_test_flags k_projectiles_collision_test_flags{};
+struct collision_result {
+    real_point3d point;
+    struct { struct { unsigned char bsp_index; } cluster_reference; } location;
+};
+using WorldLine = bool(*)(const void *,const real_point3d*,const real_point3d*,real_point3d*);
+struct FirePoint {
+    const void *world;
+    WorldLine line;
+    static constexpr float k_real_hundredth_storage=0.01f;
+    inline bool collision_test_line(s_collision_test_flags,const real_point3d *a,const real_point3d *b,
+                                   long,long,collision_result *hit) {
+        hit->location.cluster_reference.bsp_index=0;
+        return line(world,a,b,&hit->point);
+    }
+// @source source/physics/collisions.cpp|bool collision_find_good_projectile_point(const real_point3d *known_point,|}
+};
+extern "C" void h3_mount_origin(const void *world,WorldLine line,
+        const real_point3d *camera,const real_point3d *tip,real_point3d *out) {
+    FirePoint q{world,line};
+    *out=*tip;
+    q.collision_find_good_projectile_point(camera,tip,out,-1,-1);
+}
+
+// weapons.cpp weapon_barrel_create_projectiles. The mount classes use
+// a single pellet per selected marker and have no dual-wield paths.
+// @source source/math/random_math.cpp|const real_vector3d k_random_direction_table[1026] =|;
+static const real_vector3d *const global_random_directions = k_random_direction_table;
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(|}
+// @source source/math/random_math_range.h|static __forceinline unsigned short _random(|}
+// @source source/math/random_math_range.h|static __forceinline short _random_range(|}
+// @source source/math/random_math_range.h|static __forceinline real_vector3d *_random_direction3d(|}
+// @source source/math/random_math_range.h|static __forceinline float _real_random_range(unsigned long *seed, const char *file,|}
+// @source source/math/random_math.cpp|union real_vector3d *_random_vector_in_cone3d(|}
+// @source source/math/real_math.cpp|real_vector3d *perpendicular3d(const real_vector3d *vector, real_vector3d *result)|}
+// @source source/items/weapons.cpp|void projectile_distribute(real_vector3d *vector,|}
+static inline real_vector3d *weapons_create_perpendicular3d(const real_vector3d *d,real_vector3d *r){return perpendicular3d(d,r);}
+static inline void weapons_create_normalize3d(real_vector3d *v){normalize3d(v);}
+#pragma push_macro("TLS_RANDOM_SEED")
+#undef TLS_RANDOM_SEED
+#define TLS_RANDOM_SEED seed
+extern "C" void h3_mount_scatter(unsigned long *seed, const BarrelDef *barrel_definition,
+        float fraction, real_vector3d *out) {
+    Barrel b{0,0,fraction}; Barrel *barrel=&b;
+    struct {real_vector3d forward,up;} placement{*out,{}};
+    struct {unsigned control_flags;} instance{0}; auto *weapon=&instance;
+    float error=0.0f,dual_error=0.0f;
+    short projectile_number=0,projectile_count=1;
+    real_vector3d first_projectile_direction{};
+// @source source/items/weapons.cpp|if (error == 0.0f)|scale_vector3d(&placement.forward, forward_velocity,
+    *out=placement.forward;
+}
+#pragma pop_macro("TLS_RANDOM_SEED")
+
+#pragma pop_macro("MAX")
+#pragma pop_macro("PIN")
+}

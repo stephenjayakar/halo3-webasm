@@ -1,0 +1,144 @@
+// Browser vertex stream sink for the engine's implicit geometry draw calls.
+// DrawPrimitiveUP is transient. Expand the PC implicit_hill vertex inputs
+// into the caller's float buffer before its temporary box strip expires.
+#pragma push_macro("MAX")
+#pragma push_macro("PIN")
+#pragma push_macro("NONE")
+#pragma push_macro("NULL")
+#pragma push_macro("fabs")
+#pragma push_macro("floor")
+#pragma push_macro("sin")
+#pragma push_macro("cos")
+#pragma push_macro("tag_get")
+#undef MAX
+#undef PIN
+#undef NONE
+#undef NULL
+#undef fabs
+#undef floor
+#undef sin
+#undef cos
+#undef tag_get
+#define NULL nullptr
+#define NONE (-1)
+#define MAX(a,b) (((a)>(b))?(a):(b))
+#define PIN(x,a,b) ((x)<(a)?(a):((x)>(b)?(b):(x)))
+#define fabs __builtin_fabs
+#define floor __builtin_floor
+namespace match_boundaries {
+using scenario_bridge::real_matrix4x3;
+using scenario_bridge::s_multiplayer_object_properties;
+using scenario_bridge::s_multiplayer_object_boundary_geometry_data;
+using vip_s_implicit_geometry_shape=s_multiplayer_object_boundary_geometry_data;
+struct real_argb_color {float alpha,red,green,blue;};
+struct real_vector4d {float x,y,z,w;};
+// @source source/rasterizer/rasterizer_implicit_geometry_types.h|struct s_circle_strip_vertex|static_assert(sizeof(s_implicit_geometry_primitive)
+static_assert(sizeof(s_implicit_geometry_globals)==0x2104);
+enum {
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|_implicit_geometry_cylinder = 0,|};
+};
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+#define sin(x) h3_sin(x)
+#define cos(x) h3_cos(x)
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|static __forceinline float circle_sine(float angle)|}
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|static __forceinline float circle_cosine(float angle)|}
+#undef sin
+#undef cos
+using BOOL=int;
+using DWORD=unsigned;
+struct object_datum { int multiplayer_data_offset; s_multiplayer_object_properties properties; };
+struct D3DDevice {
+    int tick;
+    object_datum object;
+    s_implicit_geometry_globals geometry;
+    real_vector4d constants[7];
+    bool zscale;
+    int calls;
+    float *out;
+    void SetIndices(void*) {}
+    void SetVertexShaderConstantF(int first, const float *floats,int count){
+        __builtin_memcpy(&constants[first-20],floats,count*sizeof(real_vector4d));
+    }
+    void DrawPrimitiveUP(int,int triangles,const s_circle_strip_vertex* vertices,int){
+        int n=triangles+2;
+        if ((n!=128 && n!=10) || calls>=32) return;
+        auto *dst=out+24+calls*n*5;
+        // implicit_hill.hlsl::default_vs. Execute the position instructions
+        // here so all 32 sphere bands share one WebGL stream and material.
+        auto shape=constants[3];
+        for(int i=0;i<n;i++){
+            const auto &v=vertices[i];
+            float x=v.x,y=v.y,z=v.z;
+            if(zscale){
+                float scale=shape.y+v.z*shape.w;
+                x*=scale;y*=scale;z=shape.x+v.z*shape.z;
+            }
+            for(int k=0;k<3;k++){
+                auto r=constants[4+k];
+                *dst++=x*r.x+y*r.y+z*r.z+r.w;
+            }
+            *dst++=v.u; *dst++=v.v;
+        }
+        out[0]=(float)++calls;
+        out[1]=(float)n;
+        __builtin_memcpy(&out[4],constants,sizeof(real_vector4d)*2);
+    }
+};
+#if defined(__wasm__)
+static D3DDevice *g_rasterizer_device;
+#else
+static thread_local D3DDevice *g_rasterizer_device;
+#endif
+#define g_rasterizer_implicit_geometry_data (&g_rasterizer_device->geometry)
+enum { _vertex_type_implicit, _transfer_vector_vertex_none, _entry_point_default, _entry_point_static_sh,
+       D3DPT_TRIANGLESTRIP, D3DCULL_NONE };
+static void D3DDevice_SetVertexShaderConstantB(D3DDevice *d,int,const BOOL *v,int){d->zscale=*v!=0;}
+static DWORD D3DDevice_GetRenderState_CullMode(D3DDevice*){return 0;}
+static void D3DDevice_SetRenderState_CullMode(D3DDevice*,DWORD){}
+struct c_rasterizer {
+    static bool set_explicit_shaders(int,int,int,int){return true;}
+    static void set_vertex_shader_constant(int first,int count,const real_vector4d *x){
+        g_rasterizer_device->SetVertexShaderConstantF(first,&x->x,count);
+    }
+};
+struct c_render_method {};
+static const void* tag_get(int,int){return nullptr;}
+static void render_method_submit(int index,const c_render_method*,int,int,int,bool){g_rasterizer_device->out[2]=(float)index;}
+static long game_time_get(){return g_rasterizer_device->tick;}
+static float game_ticks_to_seconds(float t){return t*(1.f/30.f);}
+static object_datum* object_get(long){return &g_rasterizer_device->object;}
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|void *implicit_geometry_new_primitive(int object_index, const void *color, const void *transform)|}
+// @source source/game/game_engine_vip.cpp|extern "C" void multiplayer_object_build_boundary_primitive(const vip_s_implicit_geometry_shape *shape_view,|}
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|void initialize_circle_strip()|}
+// @source source/rasterizer/rasterizer_implicit_geometry.cpp|extern "C" void implicit_geometry_render_primitive(const void *context, long user)|}
+extern "C" void h3_implicit_draw(const match_io::Zone *z,int flags,int tick,int shader,const float *rgb,float *out){
+    out[0]=out[1]=0.f;
+    if(z->shape<=0 || z->shape>3 || shader<0)return;
+    D3DDevice d{};
+    g_rasterizer_device=&d; d.out=out;
+    d.tick=tick;
+    d.object.multiplayer_data_offset=__builtin_offsetof(object_datum,properties);
+    d.object.properties={flags,z->shape,shader,0,z->width,z->length,z->positive_height,z->negative_height};
+    auto f=scenario_bridge::vec(z->forward),u=scenario_bridge::vec(z->up);
+    scenario_bridge::matrix4x3_rotation_from_vectors(&scenario_bridge::frame_matrix,&f,&u);
+    scenario_bridge::frame_matrix.position=scenario_bridge::point(z->pos);
+    s_multiplayer_object_boundary_geometry_data shape{};
+    scenario_bridge::multiplayer_object_calculate_boundary_geometry_from_properties(0,&d.object.properties,&shape,false);
+    real_argb_color color{1.f,rgb[0],rgb[1],rgb[2]};
+    initialize_circle_strip();
+    multiplayer_object_build_boundary_primitive(&shape,&color,0);
+    if(d.geometry.count)implicit_geometry_render_primitive(d.geometry.primitives,0);
+    g_rasterizer_device=nullptr;
+}
+#undef g_rasterizer_implicit_geometry_data
+} // namespace match_boundaries
+#pragma pop_macro("tag_get")
+#pragma pop_macro("cos")
+#pragma pop_macro("sin")
+#pragma pop_macro("floor")
+#pragma pop_macro("fabs")
+#pragma pop_macro("NULL")
+#pragma pop_macro("NONE")
+#pragma pop_macro("PIN")
+#pragma pop_macro("MAX")

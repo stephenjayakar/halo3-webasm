@@ -1,0 +1,958 @@
+// Halo 3 Infection objective engine (engine_type 10) compiled directly from
+// the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/math/random_math.h: random_seed_next
+// - source/math/random_math_range.h: random_range
+// - source/game/area_cycle_options_types.h: e_area_cycle_options
+// - source/game/statborg_entry_types.h: e_statborg_entry
+// - source/game/game_engine_area_set.cpp:
+//   c_area::{set_selected, is_selected}, game_engine_area_set_key_byte,
+//   c_area_set_compare_by_order_index
+// - source/game/game_engine_juggernaut.cpp:
+//   c_area_set::{initialize, select_area, find_selected_area, update_areas}
+// - source/game/game_results.cpp:
+//   game_results_medal_increment
+// - source/game/game_engine_infection.cpp:
+//   c_infection_engine::{get_type, initialize_for_new_map, get_player_team_designator,
+//   dispose_from_old_map, team_is_enemy, test_flag, stats_reset_for_round_switch,
+//   is_multiplayer_object_type_allowed, player_added, emit_game_start_event,
+//   player_left, player_changed_indices, player_about_to_spawn,
+//   apply_game_engine_traits_for_player, player_update, prepare_for_new_state,
+//   player_killed_player, update, initialize_for_new_round},
+//   get_round_seconds_elapsed, player_is_zombie, player_is_human,
+//   compute_zombie_team_bitvector, human_count, get_last_human_player_index,
+//   get_initial_zombie_count, get_winner_player_index, compare_by_infection_time,
+//   choose_new_zombies, player_set_zombie_status, infection_handle_player_infection,
+//   end_round
+
+#pragma push_macro("NONE")
+#pragma push_macro("_rotl")
+#pragma push_macro("__assume")
+#pragma push_macro("game_engine_handle_time_messages")
+#pragma push_macro("simulation_action_game_engine_player_update")
+#undef NONE
+#undef _rotl
+#undef __assume
+#undef game_engine_handle_time_messages
+#undef simulation_action_game_engine_player_update
+
+#define NONE (-1)
+#define _rotl(v, s) objective_infection::rotl32((unsigned long)(v), (s))
+#define __assume(cond) do { if (!(cond)) __builtin_unreachable(); } while (0)
+#define game_engine_handle_time_messages objective_infection::time_message
+#define simulation_action_game_engine_player_update objective_infection::notify_player
+
+namespace objective_infection {
+
+static __forceinline unsigned long rotl32(unsigned long v, int shift) {
+    unsigned int s = (unsigned int)(shift & 31);
+    return s == 0 ? v : ((v << s) | (v >> (32u - s)));
+}
+
+static __forceinline void *memset(void *dst, int val, __SIZE_TYPE__ n) {
+    return __builtin_memset(dst, val, n);
+}
+
+static void qsort(void *base, __SIZE_TYPE__ nmemb, __SIZE_TYPE__ size,
+                  int (*compar)(const void *, const void *)) {
+    unsigned char *bytes = (unsigned char *)base;
+    unsigned char tmp[16];
+    if (size == 0 || size > sizeof(tmp) || nmemb < 2)
+        return;
+    for (__SIZE_TYPE__ i = 1; i < nmemb; ++i) {
+        __builtin_memcpy(tmp, bytes + i * size, size);
+        __SIZE_TYPE__ j = i;
+        while (j > 0 && compar(bytes + (j - 1) * size, tmp) > 0) {
+            __builtin_memcpy(bytes + j * size, bytes + (j - 1) * size, size);
+            --j;
+        }
+        __builtin_memcpy(bytes + j * size, tmp, size);
+    }
+}
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next(unsigned long *seed)|}
+// @source source/math/random_math_range.h|static __forceinline short random_range(unsigned long *seed, short minimum, short maximum)|}
+
+// @source source/game/area_cycle_options_types.h|enum e_area_cycle_options|;
+// @source source/game/statborg_entry_types.h|enum e_statborg_entry|;
+
+enum e_game_engine_type : long {
+    _game_engine_infection = 10,
+};
+
+enum e_game_team : long {
+    _game_team_none = -1,
+    _infection_team_none = -1,
+};
+
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_defender = 0,
+    _multiplayer_team_designator_attacker = 1,
+    _multiplayer_team_designator_none = 8,
+};
+
+enum e_multiplayer_object_data_flags : long {
+    _multiplayer_object_data_flag_selected = 8,
+};
+
+enum e_game_engine_kill_flags : long {
+    _game_engine_kill_flag_none = 0,
+};
+
+enum e_game_results_statistic : long {
+    _game_results_statistic_infection_time_as_human = 0,
+    _game_results_statistic_infection_infections = 1,
+    _game_results_statistic_infection_zombie_kills = 2,
+};
+
+enum e_game_engine_end_condition : long {
+    game_engine_end_condition_infection = 10,
+};
+
+template <typename t_enum, typename t_storage, long k_count>
+class c_flags {
+public:
+    t_storage m_storage;
+    __forceinline c_flags() : m_storage(0) {}
+    __forceinline t_storage get() const { return m_storage; }
+    __forceinline void set(t_enum bit, bool value) {
+        if (value)
+            m_storage = (t_storage)(m_storage | ((t_storage)1 << (long)bit));
+        else
+            m_storage = (t_storage)(m_storage & ~((t_storage)1 << (long)bit));
+    }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long type;
+};
+
+struct vip_s_implicit_geometry_shape {};
+struct real_argb_color { float a, r, g, b; };
+
+struct c_player_traits {
+    int trait_id;
+    int mask;
+    __forceinline void set(const c_player_traits *src, bool) {
+        if (src && src->trait_id >= 0)
+            mask |= (1 << src->trait_id);
+    }
+};
+
+struct c_game_engine_miscellaneous_options {
+    long round_time_limit_minutes;
+    __forceinline long get_round_time_limit_minutes() const { return round_time_limit_minutes; }
+};
+
+class c_game_engine_infection_variant {
+public:
+    c_game_engine_miscellaneous_options m_misc;
+    unsigned char m_flags_byte;
+    signed char m_safe_havens;
+    signed char m_next_zombie;
+    signed char m_initial_zombie_count;
+    unsigned short m_safe_haven_movement_time;
+    signed char m_points_signed_bytes[2]; // [0]=zombie_kill, [1]=infection
+    signed char m_limit_signed_bytes[2];  // [0]=safe_haven_arrival, [1]=suicide
+    signed char m_time_signed_bytes[2];   // [0]=betrayal, [1]=last_man_bonus
+    c_player_traits m_traits;
+    c_player_traits m_first_zombie_traits;
+    c_player_traits m_safe_haven_defender_traits;
+    c_player_traits m_last_human_traits;
+
+    __forceinline const c_game_engine_miscellaneous_options *get_miscellaneous_options() const {
+        return &m_misc;
+    }
+    __forceinline bool can_be_cast_to(e_game_engine_type engine_type, const void **variant) const {
+        if (engine_type == _game_engine_infection) {
+            *variant = this;
+            return true;
+        }
+        return false;
+    }
+};
+
+struct s_multiplayer_object_properties {
+    c_flags<e_multiplayer_object_data_flags, short, 12> flags;
+    long team_designator;
+    signed char spawn_sequence;
+};
+
+struct object_datum {
+    s_multiplayer_object_properties multiplayer_properties;
+    long scenario_datum_index;
+    long map_variant_index;
+};
+
+struct s_object_header {
+    unsigned short flags;
+};
+
+static __forceinline const void *object_header_block_get(const object_datum *,
+                                                         const s_multiplayer_object_properties *prop) {
+    return prop;
+}
+
+class c_area {
+public:
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    real_argb_color m_color;
+    long m_object_index;
+
+    __forceinline c_area() : m_boundary_geometry{0}, m_color{1, 1, 1, 1}, m_object_index(-1) {}
+    void set_selected(bool selected);
+    bool is_selected() const;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+    __forceinline const real_argb_color *get_color() const { return &m_color; }
+    __forceinline void calculate_boundary_geometry() {}
+};
+
+template <class t_element, long k_count>
+class c_static_array {
+public:
+    t_element m_storage[k_count];
+    __forceinline t_element *begin() { return m_storage; }
+    __forceinline t_element &operator[](long index) { return m_storage[index]; }
+};
+
+template <class t_area, long k_area_count>
+class c_area_set {
+public:
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+
+    __forceinline c_area_set() : m_area_count(0), m_team_designator(8), m_area_type_flags(0), m_area_flags(0) {}
+    __forceinline t_area *begin() { return m_areas.begin(); }
+    __forceinline t_area *end() { return m_areas.begin() + m_area_count; }
+    __forceinline long get_area_count() const { return m_area_count; }
+    __forceinline t_area &operator[](long index) { return m_areas[index]; }
+    __forceinline long get_absolute_index(t_area *area) { return (long)(area - &m_areas[0]); }
+    __forceinline void update() { update_areas(); }
+    void initialize(long type_flags, long area_flags, e_multiplayer_team_designator team_designator);
+    void select_area(e_area_cycle_options cycle);
+    t_area *find_selected_area();
+protected:
+    void update_areas();
+};
+
+struct s_infection_bitvector {
+    unsigned short bits;
+    __forceinline bool test(long bit) const { return (bits & (1u << bit)) != 0; }
+    __forceinline void set(long bit, bool value) {
+        if (value)
+            bits = (unsigned short)(bits | (1u << bit));
+        else
+            bits = (unsigned short)(bits & ~(1u << bit));
+    }
+};
+
+struct game_engine_infection_state {
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+    union {
+        unsigned short zombies;
+        s_infection_bitvector zombie_flags;
+    };
+    union {
+        unsigned short starting_zombies;
+        s_infection_bitvector original_zombie_flags;
+    };
+    long haven_timer;
+    union {
+        unsigned short zombie_teams;
+        s_infection_bitvector zombie_team_flags;
+    };
+    union {
+        unsigned short haven_players;
+        s_infection_bitvector human_flags;
+    };
+    c_area_set<c_area, 12> safe_havens;
+    long infection_kills[16];
+    long zombie_kills[16];
+    bool last_human_bonus_awarded;
+};
+
+struct c_game_statborg {
+    short m_player_stats[16][11];
+    __forceinline void reset_player_stat(long player_index, long stat) {
+        if (player_index >= 0 && player_index < 16 && stat >= 0 && stat < 11)
+            m_player_stats[player_index][stat] = 0;
+    }
+    __forceinline void adjust_player_stat(long player_index, long stat, short delta, long, bool) {
+        if (player_index >= 0 && player_index < 16 && stat >= 0 && stat < 11)
+            m_player_stats[player_index][stat] = (short)(m_player_stats[player_index][stat] + delta);
+    }
+    __forceinline short get_player_stat(long player_index, long stat) const {
+        if (player_index >= 0 && player_index < 16 && stat >= 0 && stat < 11)
+            return m_player_stats[player_index][stat];
+        return 0;
+    }
+};
+
+struct s_game_engine_globals {
+    long round_start_time;
+    c_game_statborg statborg;
+};
+
+struct game_engine_infection_engine_globals {
+    long round_start_time;
+    c_game_statborg statborg;
+    game_engine_infection_state infection;
+};
+
+// Persistent per-match POD stored in the caller's 32768-byte aligned memory block.
+struct PersistentState {
+    game_engine_infection_engine_globals engine_globals;
+    unsigned int selected_zone_mask;
+    unsigned char prev_alive[16];
+    int initialized_match;
+    int prev_round;
+    int round_ended_processed;
+    int last_tick;
+};
+static_assert(sizeof(PersistentState) <= 32768, "infection state fits in 32768-byte match memory");
+
+struct player_datum {
+    struct {
+        struct {
+            long team_index;
+        } host;
+    } configuration;
+    short lives;
+    long respawn_timer;
+    long respawn_seconds;
+};
+
+struct s_data_array {
+    player_datum *data;
+    long actual_count;
+};
+
+struct s_players_globals {
+    long count;
+};
+
+struct c_game_variant {
+    c_game_engine_infection_variant *active;
+    __forceinline const c_game_engine_infection_variant *get_active_variant() const { return active; }
+};
+
+struct game_options {
+    long game_mode;
+    long game_simulation;
+    c_game_variant game_variant;
+};
+
+struct game_globals_storage {
+    game_options options;
+};
+
+struct s_game_engine_event_data {
+    long type;
+    long event;
+    long identifier;
+    long flags;
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data;
+    short data_word;
+};
+
+struct s_game_engine_score_list {
+    long player_indices[16];
+    long team_indices[8];
+    char player_ranks[16];
+    char team_ranks[8];
+    short player_count;
+    short team_count;
+};
+
+struct RuntimeContext {
+    match_io::Frame *io;
+    PersistentState *state;
+    c_game_engine_infection_variant variant;
+    game_globals_storage globals;
+    player_datum players[16];
+    s_data_array player_array;
+    s_players_globals players_globals;
+    object_datum zone_objects[32];
+    s_object_header zone_headers[32];
+    unsigned long seed;
+};
+
+// Active only for the duration of a single h3_objective_infection call; cleared before return.
+#if defined(__wasm__)
+#define INFECTION_TLS static
+#else
+#define INFECTION_TLS static thread_local
+#endif
+INFECTION_TLS RuntimeContext *g_ctx = nullptr;
+
+static __forceinline long datum_index_to_absolute_index(long index) {
+    return index < 0 ? -1 : (index & 0xFFFF);
+}
+static __forceinline game_globals_storage *tls_game_globals() { return &g_ctx->globals; }
+static __forceinline s_game_engine_globals *tls_game_engine_globals() {
+    return (s_game_engine_globals *)&g_ctx->state->engine_globals;
+}
+static __forceinline s_data_array *tls_player_data() { return &g_ctx->player_array; }
+static __forceinline s_players_globals *tls_players_globals() { return &g_ctx->players_globals; }
+static __forceinline unsigned long *tls_random_seed() { return &g_ctx->seed; }
+static __forceinline long game_time_get() { return g_ctx->io->tick; }
+static __forceinline long game_tick_rate() { return 30; }
+static __forceinline float game_ticks_to_seconds(float ticks) { return ticks / 30.0f; }
+static __forceinline long game_engine_get_round() { return g_ctx->io->round; }
+static __forceinline bool game_engine_in_round() {
+    return g_ctx->io->initialize == 0 && g_ctx->io->round_over == 0;
+}
+static __forceinline bool game_engine_limited_lives_active() { return false; }
+static __forceinline bool game_engine_player_is_out_of_lives(long) { return false; }
+static __forceinline bool juggernaut_game_is_authoritative() { return true; }
+static __forceinline void simulation_action_game_engine_globals_update(unsigned long) {}
+static __forceinline void simulation_action_object_update(long, unsigned long) {}
+static __forceinline void notify_player(short player_index, long flags) {
+    if ((flags == 11 || (flags & 0x800) != 0) && player_index >= 0 && player_index < g_ctx->io->player_count)
+        g_ctx->io->force_spawn |= 1u << player_index;
+}
+static __forceinline void multiplayer_object_build_boundary_primitive(const vip_s_implicit_geometry_shape *,
+                                                                      const real_argb_color *, long index) {g_ctx->io->draw((unsigned short)index);}
+static __forceinline void game_results_statistic_increment(long, e_game_team, e_game_results_statistic, long) {}
+
+static __forceinline void push_event(int code, int cause, int effect, int team) {
+    match_io::Frame *io = g_ctx->io;
+    if (io->event_count < 16) {
+        int idx = io->event_count++;
+        io->events[idx][0] = code;
+        io->events[idx][1] = cause;
+        io->events[idx][2] = effect;
+        io->events[idx][3] = team;
+    }
+}
+
+static __forceinline void game_engine_send_event(s_game_engine_event_data *event) {
+    if (!event)
+        return;
+    int cause = (int)event->cause_player_index;
+    if (cause == -1 && event->flags != -1)
+        cause = (int)event->flags;
+    auto *frame=g_ctx->io;
+    if (frame->event_count<16) frame->capture(frame->event_count,event);
+    push_event((int)event->event, cause, (int)event->effect_player_index, (int)event->cause_team_index);
+}
+
+static __forceinline void time_message(int code, int, long cause, long effect, int *) {
+    s_game_engine_event_data ev{};
+    ev.type = 1;
+    ev.event = code;
+    ev.identifier = -1;
+    ev.flags = -1;
+    ev.cause_player_index = cause;
+    ev.cause_team_index = (cause >= 0 && cause < g_ctx->io->player_count) ? g_ctx->io->players[cause].team : -1;
+    ev.effect_player_index = effect;
+    ev.effect_team_index = (effect >= 0 && effect < g_ctx->io->player_count) ? g_ctx->io->players[effect].team : -1;
+    ev.data = 0;
+    ev.data_word = -1;
+    game_engine_send_event(&ev);
+}
+
+static __forceinline s_multiplayer_object_properties *object_try_and_get_multiplayer(long object_index) {
+    if (object_index < 0 || object_index >= g_ctx->io->zone_count)
+        return nullptr;
+    return &g_ctx->zone_objects[object_index].multiplayer_properties;
+}
+
+static __forceinline object_datum *object_get_and_verify_type(long object_index, long) {
+    if (object_index < 0 || object_index >= g_ctx->io->zone_count)
+        return nullptr;
+    return &g_ctx->zone_objects[object_index];
+}
+
+static __forceinline s_multiplayer_object_properties *juggernaut_object_get_owner_data(long object_index) {
+    return object_try_and_get_multiplayer(object_index);
+}
+
+static __forceinline s_object_header *juggernaut_object_get_header(long object_index) {
+    return &g_ctx->zone_headers[object_index];
+}
+
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *area_ptr) {
+    if (!area_ptr || player_index < 0 || player_index >= g_ctx->io->player_count)
+        return false;
+    if (!g_ctx->io->players[player_index].alive)
+        return false;
+    const c_area *area = (const c_area *)area_ptr;
+    long z = area->get_object_index();
+    if (z < 0 || z >= g_ctx->io->zone_count)
+        return false;
+    return (g_ctx->io->zones[z].inside & (1u << player_index)) != 0;
+}
+
+template <typename t_datum>
+struct c_data_iterator {
+    s_data_array *data;
+    long absolute_index;
+    long index;
+    t_datum *m_datum;
+    __forceinline void begin(s_data_array *arr) {
+        data = arr;
+        absolute_index = -1;
+        index = -1;
+        m_datum = nullptr;
+    }
+    __forceinline bool next() {
+        long next_idx = absolute_index + 1;
+        if (!data || next_idx >= data->actual_count)
+            return false;
+        absolute_index = next_idx;
+        index = next_idx;
+        m_datum = &data->data[next_idx];
+        return true;
+    }
+    __forceinline long get_index() const { return index; }
+};
+
+struct c_player_in_game_iterator {
+    struct {
+        struct {
+            s_data_array *data;
+            long absolute_index;
+            long index;
+        } m_iterator;
+        player_datum *m_datum;
+    } m_iterator;
+
+    __forceinline bool next() {
+        long next_idx = m_iterator.m_iterator.absolute_index + 1;
+        if (!m_iterator.m_iterator.data || next_idx >= m_iterator.m_iterator.data->actual_count)
+            return false;
+        m_iterator.m_iterator.absolute_index = next_idx;
+        m_iterator.m_iterator.index = next_idx;
+        m_iterator.m_datum = &m_iterator.m_iterator.data->data[next_idx];
+        return true;
+    }
+};
+
+struct c_juggernaut_object_iterator {
+    long cursor;
+    long count;
+    __forceinline void begin(long, long, long) {
+        cursor = -1;
+        count = g_ctx->io->zone_count;
+    }
+    __forceinline bool next() {
+        while (++cursor < count) {
+            if (g_ctx->io->zones[cursor].kind == 19) // _multiplayer_object_type_infection_haven
+                return true;
+        }
+        return false;
+    }
+    __forceinline long get_index() const { return cursor; }
+};
+
+static __forceinline void game_engine_adjust_player_score(long player_index, long points) {
+    if (player_index < 0 || player_index >= g_ctx->io->player_count)
+        return;
+    g_ctx->io->players[player_index].score += (int)points;
+    c_game_statborg &sb = g_ctx->state->engine_globals.statborg;
+    sb.m_player_stats[player_index][_statborg_entry_score] = (short)g_ctx->io->players[player_index].score;
+    sb.m_player_stats[player_index][_statborg_entry_total_score] =
+        (short)(sb.m_player_stats[player_index][_statborg_entry_total_score] + (short)points);
+}
+
+static __forceinline long game_engine_get_player_kills(long player_index) {
+    return g_ctx->state->engine_globals.statborg.get_player_stat(player_index, _statborg_entry_kills);
+}
+
+static __forceinline void game_engine_scoring_build_score_list(s_game_engine_score_list *score_list, long, bool) {
+    memset(score_list, 0, sizeof(*score_list));
+    long n = g_ctx->io->player_count;
+    if (n > 16)
+        n = 16;
+    score_list->player_count = (short)n;
+    for (long i = 0; i < n; ++i)
+        score_list->player_indices[i] = i;
+    c_game_statborg &sb = g_ctx->state->engine_globals.statborg;
+    for (long i = 1; i < n; ++i) {
+        long key = score_list->player_indices[i];
+        short key_score = sb.get_player_stat(key, _statborg_entry_score);
+        long j = i;
+        while (j > 0 && sb.get_player_stat(score_list->player_indices[j - 1], _statborg_entry_score) < key_score) {
+            score_list->player_indices[j] = score_list->player_indices[j - 1];
+            --j;
+        }
+        score_list->player_indices[j] = key;
+    }
+}
+
+static __forceinline void game_engine_end_round_with_winner(long winner, bool, e_game_engine_end_condition) {
+    g_ctx->io->round_over = 1;
+    g_ctx->io->winning_team = (winner >= 0) ? (int)winner : -2;
+    g_ctx->state->round_ended_processed = 1;
+}
+
+class c_game_engine {
+public:
+    // The adapter never deletes through this interface. Keep it trivially
+    // destructible so a freestanding WASM instance needs no __cxa_atexit.
+    virtual void player_update(long) const {}
+};
+
+static __forceinline void game_engine_handle_player_killed(const c_game_engine *, long killer, long, long victim,
+                                                           bool betrayal, unsigned long, long) {
+    if (killer >= 0 && killer < g_ctx->io->player_count && killer != victim && !betrayal) {
+        g_ctx->state->engine_globals.statborg.adjust_player_stat(killer, _statborg_entry_kills, 1, -1, false);
+    }
+}
+
+class c_infection_engine : public c_game_engine {
+public:
+    long get_type() const;
+    bool initialize_for_new_map() const;
+    e_multiplayer_team_designator get_player_team_designator(long player_index) const;
+    void dispose_from_old_map() const;
+    bool team_is_enemy(e_game_team team, e_game_team other_team) const;
+    bool test_flag(long flag) const;
+    void stats_reset_for_round_switch() const;
+    bool is_multiplayer_object_type_allowed(long type) const;
+    void player_added(long player_index) const;
+    void emit_game_start_event(long player_index) const;
+    void player_left(long player_index) const;
+    void player_changed_indices(long old_index, long new_index) const;
+    void player_about_to_spawn(long player_index) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const;
+    void player_update(long player_index) const override;
+    void prepare_for_new_state(long new_state) const;
+    void player_killed_player(long killer, long assistant, long victim, bool betrayal,
+                              c_flags<e_game_engine_kill_flags, long, 24> flags, long damage) const;
+    void update() const;
+    bool initialize_for_new_round() const;
+};
+
+static c_infection_engine g_engine_instance;
+static __forceinline const c_game_engine *current_game_engine() { return &g_engine_instance; }
+static __forceinline c_game_statborg *game_engine_get_statborg() {
+    return &g_ctx->state->engine_globals.statborg;
+}
+
+INFECTION_TLS c_game_engine_infection_variant *g_infection_variant = nullptr;
+#undef INFECTION_TLS
+
+// Forward declarations matching source/game/game_engine_infection.h
+static bool player_is_zombie(long player_index);
+static bool player_is_human(long player_index);
+static long get_last_human_player_index(void);
+static void player_set_zombie_status(long player_index, bool zombie, bool starting);
+static void infection_handle_player_infection(long p0, bool p1);
+static void game_results_medal_increment(long player_index);
+
+// Original c_area and c_area_set routines from Halo 3 decomp.
+// @source source/game/game_engine_area_set.cpp|void c_area::set_selected(bool selected)|}
+// @source source/game/game_engine_area_set.cpp|bool c_area::is_selected() const|}
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_juggernaut.cpp|void c_area_set<t_area, k_area_count>::initialize(|}
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_juggernaut.cpp|void c_area_set<t_area, k_area_count>::select_area(|}
+// @source source/game/game_engine_juggernaut.cpp|template <class t_area, long k_area_count> t_area *c_area_set<t_area, k_area_count>::find_selected_area()|}
+// @source source/game/game_engine_juggernaut.cpp|template <class t_area, long k_area_count> void c_area_set<t_area, k_area_count>::update_areas()|}
+
+// Original Last Man Standing bonus / medal routine from game_results.cpp (internal linkage wrapper).
+static void game_results_medal_increment(long player_index)
+{
+// @source source/game/game_results.cpp|int medal_data[4];|}
+
+// Original Infection constants and runtime routines from game_engine_infection.cpp.
+// @source source/game/game_engine_infection.cpp|const long k_infection_kill_milestone = 10;|;
+// @source source/game/game_engine_infection.cpp|enum e_infection_initial_zombie_count_settings|;
+
+// @source source/game/game_engine_infection.cpp|long c_infection_engine::get_type() const|}
+// @source source/game/game_engine_infection.cpp|bool c_infection_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_infection.cpp|static __forceinline game_engine_infection_state *infection_globals()|}
+// @source source/game/game_engine_infection.cpp|e_multiplayer_team_designator c_infection_engine::get_player_team_designator(long player_index) const|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::dispose_from_old_map() const|}
+// @source source/game/game_engine_infection.cpp|static __forceinline long infection_game_engine_round_time_get()|}
+// @source source/game/game_engine_infection.cpp|bool c_infection_engine::team_is_enemy(e_game_team team, e_game_team other_team) const|}
+// @source source/game/game_engine_infection.cpp|bool c_infection_engine::test_flag(long flag) const|}
+// @source source/game/game_engine_infection.cpp|long get_round_seconds_elapsed()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline c_game_statborg *infection_get_statborg()|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::stats_reset_for_round_switch() const|}
+// @source source/game/game_engine_infection.cpp|bool c_infection_engine::is_multiplayer_object_type_allowed(long type) const|}
+// @source source/game/game_engine_infection.cpp|static __forceinline bool infection_is_predicted()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline bool infection_is_authoritative()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline game_engine_infection_engine_globals *infection_engine_globals()|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_added(long player_index) const|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::emit_game_start_event(long player_index) const|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_left(long player_index) const|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_changed_indices(long old_index, long new_index) const|}
+// @source source/game/game_engine_infection.cpp|static __forceinline player_datum *infection_player_get(long player_index)|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_about_to_spawn(long player_index) const|}
+// @source source/game/game_engine_infection.cpp|static __forceinline bool infection_player_is_zombie(long player_index)|}
+// @source source/game/game_engine_infection.cpp|static __forceinline bool infection_player_is_human(long player_index)|}
+static bool player_is_zombie(long player_index) { return infection_player_is_zombie(player_index); }
+// @source source/game/game_engine_infection.cpp|static __forceinline bool infection_safe_havens_enabled()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline c_game_variant *infection_game_engine_get()|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_update(long player_index) const|}
+static bool player_is_human(long player_index) { return infection_player_is_human(player_index); }
+// @source source/game/game_engine_infection.cpp|static __forceinline c_game_statborg *infection_comparison_statborg()|}
+// @source source/game/game_engine_infection.cpp|void compute_zombie_team_bitvector(void)|}
+// @source source/game/game_engine_infection.cpp|long human_count(void)|}
+// @source source/game/game_engine_infection.cpp|long get_last_human_player_index(void)|}
+// @source source/game/game_engine_infection.cpp|static __forceinline e_infection_initial_zombie_count_settings infection_initial_zombie_setting()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline long infection_total_players_in_game()|}
+// @source source/game/game_engine_infection.cpp|long get_initial_zombie_count()|}
+// @source source/game/game_engine_infection.cpp|long get_winner_player_index(void)|}
+// @source source/game/game_engine_infection.cpp|static __forceinline short infection_get_player_stat(c_game_statborg *statborg, long player, long stat)|}
+// @source source/game/game_engine_infection.cpp|int compare_by_infection_time(const void *a, const void *b)|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::prepare_for_new_state(long new_state) const|}
+// @source source/game/game_engine_infection.cpp|void choose_new_zombies(long desired)|}
+// @source source/game/game_engine_infection.cpp|void player_set_zombie_status(long player_index, bool zombie, bool starting)|}
+// @source source/game/game_engine_infection.cpp|void infection_handle_player_infection(long p0, bool p1)|}
+// @source source/game/game_engine_infection.cpp|void end_round()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline c_game_engine_infection_variant *infection_kill_variant()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline game_engine_infection_state *infection_kill_tracking()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline void infection_initialize_event(long type, long index, s_game_engine_event_data *event)|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::player_killed_player(|}
+// @source source/game/game_engine_infection.cpp|static __forceinline game_engine_infection_state *game_engine_infection_round_state()|}
+// @source source/game/game_engine_infection.cpp|static __forceinline long game_engine_infection_seconds_to_ticks(long seconds)|}
+// @source source/game/game_engine_infection.cpp|static __forceinline void game_engine_infection_award_last_human_bonus(long player_index)|}
+// @source source/game/game_engine_infection.cpp|static __forceinline void game_engine_infection_announce_last_human(long player_index)|}
+// @source source/game/game_engine_infection.cpp|void c_infection_engine::update() const|}
+// @source source/game/game_engine_infection.cpp|bool c_infection_engine::initialize_for_new_round() const|}
+
+static void sync_outputs(match_io::Frame *io, PersistentState *st) {
+    long count = io->player_count;
+    if (count > 16)
+        count = 16;
+    long last_human = get_last_human_player_index();
+    for (long i = 0; i < count; ++i) {
+        match_io::Player &p = io->players[i];
+        bool zombie = player_is_zombie(i);
+        bool starting = (st->engine_globals.infection.starting_zombies & (1u << i)) != 0;
+        p.force_team = (int)g_engine_instance.get_player_team_designator(i);
+        if (zombie)
+            p.role = starting ? 6 : 4;
+        else
+            p.role = (i == last_human) ? 5 : 0;
+
+        c_player_traits traits_out{-1, 0};
+        g_engine_instance.apply_game_engine_traits_for_player(i, &traits_out);
+        p.traits = traits_out.mask;
+
+        int enemy_mask = 0;
+        for (long j = 0; j < count; ++j) {
+            if (j != i && g_engine_instance.team_is_enemy((e_game_team)i, (e_game_team)j))
+                enemy_mask |= (1 << j);
+        }
+        p.enemies = enemy_mask;
+    }
+
+    long zcount = io->zone_count;
+    if (zcount > 32)
+        zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        io->zones[z].active = 0;
+        io->zones[z].owner = -1;
+        io->zones[z].progress = 0.0f;
+    }
+    if (infection_safe_havens_enabled()) {
+        c_area *sel = st->engine_globals.infection.safe_havens.find_selected_area();
+        if (sel != nullptr) {
+            long z = sel->get_object_index();
+            if (z >= 0 && z < zcount) {
+                io->zones[z].active = 1;
+                io->zones[z].owner = -1;
+                short move_sec = (short)g_infection_variant->m_safe_haven_movement_time;
+                if (move_sec > 0) {
+                    float total = (float)(move_sec * 30);
+                    float rem = (float)(st->engine_globals.infection.haven_timer > 0
+                                            ? st->engine_globals.infection.haven_timer
+                                            : 0);
+                    float prog = 1.0f - (rem / total);
+                    if (prog < 0.0f)
+                        prog = 0.0f;
+                    if (prog > 1.0f)
+                        prog = 1.0f;
+                    io->zones[z].progress = prog;
+                }
+            }
+        }
+    }
+}
+
+static void step(match_io::Frame *io, void *memory) {
+    if (!io || !memory)
+        return;
+    PersistentState *st = (PersistentState *)memory;
+    RuntimeContext ctx{};
+    ctx.io = io;
+    ctx.state = st;
+    ctx.seed = io->seed;
+
+    // Decode variant options into c_game_engine_infection_variant.
+    ctx.variant.m_misc.round_time_limit_minutes = io->seconds > 0 ? (io->seconds / 60) : 0;
+    ctx.variant.m_flags_byte = (unsigned char)(io->options[0] ? 1 : 0);
+    ctx.variant.m_safe_havens = (signed char)io->options[1];
+    ctx.variant.m_next_zombie = (signed char)io->options[2];
+    ctx.variant.m_initial_zombie_count = (signed char)io->options[3];
+    ctx.variant.m_safe_haven_movement_time = (unsigned short)io->options[4];
+    ctx.variant.m_points_signed_bytes[0] = (signed char)io->options[5];
+    ctx.variant.m_points_signed_bytes[1] = (signed char)io->options[6];
+    ctx.variant.m_limit_signed_bytes[0] = (signed char)io->options[7];
+    ctx.variant.m_limit_signed_bytes[1] = (signed char)io->options[8];
+    ctx.variant.m_time_signed_bytes[0] = (signed char)io->options[9];
+    ctx.variant.m_time_signed_bytes[1] = (signed char)io->options[10];
+    ctx.variant.m_traits = {0, 0};
+    ctx.variant.m_first_zombie_traits = {1, 0};
+    ctx.variant.m_last_human_traits = {2, 0};
+    ctx.variant.m_safe_haven_defender_traits = {3, 0};
+
+    ctx.globals.options.game_mode = 2;
+    ctx.globals.options.game_simulation = 2;
+    ctx.globals.options.game_variant.active = &ctx.variant;
+
+    long pcount = io->player_count;
+    if (pcount < 0)
+        pcount = 0;
+    if (pcount > 16)
+        pcount = 16;
+    for (long i = 0; i < pcount; ++i) {
+        ctx.players[i].configuration.host.team_index = i;
+        ctx.players[i].lives = 1;
+        ctx.players[i].respawn_timer = io->players[i].alive ? 0 : 1;
+        ctx.players[i].respawn_seconds = io->players[i].alive ? 0 : 1;
+    }
+    ctx.player_array.data = ctx.players;
+    ctx.player_array.actual_count = pcount;
+    ctx.players_globals.count = pcount;
+
+    long zcount = io->zone_count;
+    if (zcount < 0)
+        zcount = 0;
+    if (zcount > 32)
+        zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        ctx.zone_objects[z].multiplayer_properties.flags.m_storage =
+            (short)((st->selected_zone_mask & (1u << z)) ? (1 << _multiplayer_object_data_flag_selected) : 0);
+        ctx.zone_objects[z].multiplayer_properties.team_designator = io->zones[z].team;
+        ctx.zone_objects[z].multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+        ctx.zone_objects[z].scenario_datum_index = z;
+        ctx.zone_objects[z].map_variant_index = z;
+        ctx.zone_headers[z].flags = 0;
+    }
+
+    g_ctx = &ctx;
+    g_infection_variant = &ctx.variant;
+
+    if (!st->initialized_match) {
+        g_engine_instance.initialize_for_new_map();
+        st->initialized_match = 1;
+        st->prev_round = -1;
+    }
+
+    if (io->initialize) {
+        if (io->round > 0 && st->prev_round != io->round) {
+            if (!st->round_ended_processed) {
+                short elapsed = (short)(st->last_tick / 30);
+                for (long i = 0; i < pcount; ++i) {
+                    if (player_is_human(i)) {
+                        st->engine_globals.statborg.adjust_player_stat(
+                            i, _statborg_entry_infection_time_as_human, elapsed, -1, false);
+                    }
+                }
+            }
+            g_engine_instance.prepare_for_new_state(3);
+            g_engine_instance.stats_reset_for_round_switch();
+            for (long i = 0; i < pcount; ++i) {
+                st->engine_globals.statborg.reset_player_stat(i, _statborg_entry_score);
+                st->engine_globals.statborg.reset_player_stat(i, _statborg_entry_kills);
+            }
+        }
+        st->selected_zone_mask = 0;
+        for (long z = 0; z < zcount; ++z)
+            ctx.zone_objects[z].multiplayer_properties.flags.m_storage = 0;
+        for (long i = 0; i < 16; ++i)
+            st->prev_alive[i] = 0;
+        st->engine_globals.round_start_time = 0;
+        st->round_ended_processed = 0;
+        st->last_tick = 0;
+        st->prev_round = io->round;
+        io->round_over = 0;
+        io->overtime = 0;
+        io->winning_team = -1;
+        io->custom_team_score = 0;
+
+        g_engine_instance.initialize_for_new_round();
+    } else {
+        st->last_tick = io->tick;
+        for (long i = 0; i < pcount; ++i) {
+            st->engine_globals.statborg.m_player_stats[i][_statborg_entry_score] = (short)io->players[i].score;
+        }
+        // Spawn transitions first so newly spawned zombies update zombie_team_flags.
+        for (long i = 0; i < pcount; ++i) {
+            if (io->players[i].alive && !st->prev_alive[i]) {
+                g_engine_instance.player_about_to_spawn(i);
+            }
+        }
+        // Process deaths occurring on this tick.
+        for (long v = 0; v < pcount; ++v) {
+            long killer = io->players[v].killed_by;
+            if (killer != -2) {
+                bool betrayal = (killer >= 0 && killer < pcount && killer != v &&
+                                 !g_engine_instance.team_is_enemy((e_game_team)killer, (e_game_team)v));
+                c_flags<e_game_engine_kill_flags, long, 24> flags{};
+                g_engine_instance.player_killed_player(killer, -1, v, betrayal, flags, 0);
+                if (io->players[v].alive) {
+                    g_engine_instance.player_about_to_spawn(v);
+                }
+            }
+        }
+        // Per-player safe haven checks and scoring.
+        for (long i = 0; i < pcount; ++i) {
+            g_engine_instance.player_update(i);
+        }
+        // Engine tick update (haven timer, last human announce, round end checks).
+        g_engine_instance.update();
+
+        for (long i = 0; i < pcount; ++i) {
+            st->prev_alive[i] = (unsigned char)(io->players[i].alive ? 1 : 0);
+        }
+    }
+
+    // Persist selected zone bitmask back to match memory.
+    unsigned int new_mask = 0;
+    for (long z = 0; z < zcount; ++z) {
+        if (ctx.zone_objects[z].multiplayer_properties.flags.m_storage &
+            (1 << _multiplayer_object_data_flag_selected)) {
+            new_mask |= (1u << z);
+        }
+    }
+    st->selected_zone_mask = new_mask;
+
+    sync_outputs(io, st);
+
+    io->seed = (unsigned int)ctx.seed;
+    g_infection_variant = nullptr;
+    g_ctx = nullptr;
+}
+
+} // namespace objective_infection
+
+extern "C" void h3_objective_infection(match_io::Frame *io, void *memory) {
+    objective_infection::step(io, memory);
+}
+
+#pragma pop_macro("simulation_action_game_engine_player_update")
+#pragma pop_macro("game_engine_handle_time_messages")
+#pragma pop_macro("__assume")
+#pragma pop_macro("_rotl")
+#pragma pop_macro("NONE")

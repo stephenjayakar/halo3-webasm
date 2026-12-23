@@ -1,0 +1,959 @@
+// Source slices are expanded into OUT_DIR by build.rs. The shims supply
+// platform types and the TLS fields read by those slices, with no XDK headers.
+#define fabsf __builtin_fabsf
+#define NULL nullptr
+#define fabs __builtin_fabs
+#define sqrtf __builtin_sqrtf
+#define __fsel(test, positive, negative) ((test) >= 0 ? (positive) : (negative))
+// @source source/cseries/cseries.h|#define MIN(a, b)|
+// @source source/cseries/cseries.h|#define MAX(a, b)|
+// @source source/cseries/cseries.h|#define PIN(v, lo, hi)|
+// @source source/math/real_math.h|const float k_real_epsilon =|;
+// @source source/math/real_math.h|const float k_real_zero =|;
+// @source source/math/real_math.h|const float k_real_one =|;
+struct real_vector2d { float i,j; };
+union real_vector3d { struct { struct { float i,j,k; }; }; float n[3]; real_vector2d xy; };
+// Shared by item_toss and match_cloth.
+// @source source/math/random_math.cpp|const real_vector3d k_random_direction_table[1026] =|;
+extern "C" bool h3_collision_surface(unsigned surface_flags, unsigned query_flags) {
+    struct flags_t { unsigned flags; } s{surface_flags},q{query_flags};
+    auto surface=&s, data=&q;
+// @source source/physics/collision_bsp.cpp|if ((!(surface->flags & 2) || !(data->flags & 8))|
+        return true;
+    return false;
+}
+// objects/damage.cpp::damage_handle_acceleration, normal multiplayer rules.
+// @source source/objects/damage.cpp|float g_damage_acceleration_threshold =|;
+// @source source/objects/damage.cpp|float g_damage_acceleration_threshold_biped =|;
+extern "C" float h3_damage_velocity(float instantaneous, float object_scale, bool biped) {
+    if (object_scale<=0.001f) return 0;
+    float acceleration_scale=instantaneous*object_scale;
+    long object_type_mask=biped?1:1<<2;
+    if ((object_type_mask & 0x1cdf)!=0) {
+// @source source/objects/damage.cpp|float threshold = (object_type_mask & 1) ? g_damage_acceleration_threshold_biped|if (acceleration_scale <= threshold)
+        if (acceleration_scale<=threshold) return 0;
+    }
+    return acceleration_scale;
+}
+// @source source/math/real_math.cpp|float normalize3d(real_vector3d *vector)|}
+// @source source/physics/character_physics.cpp|static const float k_character_physics_ground_zero =|;
+// @source source/physics/character_physics.cpp|static __forceinline float character_physics_snap_movement(|}
+extern "C" float h3_snap(float x) { return character_physics_snap_movement(x); }
+
+// A local clock replaces the game's TLS pointer, including in threaded tests.
+struct game_time_t { float tick_length; };
+static constexpr game_time_t tick_time{1.0f / 30.0f};
+static constexpr auto game_time_globals = &tick_time;
+extern "C" int h3_corpse_ticks(bool player) {
+    int ticks=0, unit_index=0;
+    auto unit_died_seconds_to_ticks=[](int seconds){return int(seconds/tick_time.tick_length+0.5f);};
+    auto object_set_garbage=[&](int,bool,int time){ticks=time;};
+    if (player)
+// @source source/units/units.cpp|object_set_garbage(unit_index, true, unit_died_seconds_to_ticks(35));|if (unit->unit.player_index != -1)
+    return ticks;
+}
+namespace phantom_bridge {
+static constexpr float k_real_max=__FLT_MAX__,k_real_min=-__FLT_MAX__;
+static float game_tick_length() {return game_time_globals->tick_length;}
+extern "C" double h3_phantom_pow(double x, double y);
+static double pow(double x,double y) {return h3_phantom_pow(x,y);}
+// @source source/physics/havok_utilities.cpp|#define HAVOK_UTILITIES_SIGN(x)|
+// @source source/physics/havok_utilities.cpp|static __forceinline float havok_utilities_power(|}
+// @source source/physics/havok_utilities.cpp|static __forceinline float havok_utilities_braking_velocity(|}
+extern "C" {
+// @source source/physics/havok_utilities.cpp|float calculate_acceleration_magnitude(|}
+}
+}
+// @source source/physics/character_physics_mode_ground.cpp|extern "C" bool character_physics_mode_ground_clamp_velocity_change(|}
+namespace ground_bridge {
+struct s_character_physics_update_input_datum { int flags; float ground_adhesion; };
+static float magnitude3d(const real_vector3d* v) {return sqrtf(v->i*v->i+v->j*v->j+v->k*v->k);}
+// @source source/physics/character_physics_mode_ground.cpp|static __forceinline float character_physics_mode_ground_adhesion(|}
+extern "C" float h3_adhesion(const real_vector3d* v, float scale) {
+    s_character_physics_update_input_datum input{0,scale};
+    return character_physics_mode_ground_adhesion(&input,v);
+}
+}
+
+// multiplayer_definitions.cpp reads the weighted list in tag order. Supply
+// the packed selection rows and the match RNG sample without engine TLS.
+namespace selection_bridge {
+struct s_multiplayer_weapon_selection { float weight; struct { int index; } weapon; };
+struct s_universal { int weapon_selection_count; s_multiplayer_weapon_selection* weapon_selections; };
+extern "C" int h3_random_weapon(const s_multiplayer_weapon_selection* rows, int count, float sample) {
+    s_universal stored{count,const_cast<s_multiplayer_weapon_selection*>(rows)};
+    int result=-1;
+    s_universal* globals=&stored;
+    auto tls_random_seed = [&]() {return sample;};
+    auto real_random_range_from_seed = [](float value,float start,float end){return start+(end-start)*value;};
+// @source source/game/multiplayer_definitions.cpp|float total = 0.0f;|return result;
+    return result;
+}
+}
+
+// update_internal's ordinary walkable plane branch. The browser supplies world
+// space desired motion, so the forward basis is the identity. The six slope
+// values are the runtime sines and velocity scales from the biped definition.
+extern "C" void h3_walk(real_vector3d* motion, const real_vector3d* normal, const float* slopes) {
+    struct ground_params { float downhill_k0, downhill_k1, downhill_velocity_scale,
+        uphill_k0, uphill_k1, uphill_velocity_scale; };
+    struct definition_t { ground_params ground; } definition{{slopes[0],slopes[1],slopes[2],slopes[3],slopes[4],slopes[5]}};
+    struct input_t { definition_t* definition; real_vector3d acceleration, desired_velocity, ground_plane; }
+        state{&definition, *motion, {1,0,0}, *normal};
+    const input_t* input = &state;
+    float ground_i, ground_j;
+    float magnitude = sqrtf(motion->i * motion->i + motion->j * motion->j);
+    real_vector3d direction{};
+    if (input->ground_plane.k <= 0.001f) return;
+// @source source/physics/character_physics_mode_ground.cpp|else if (input->ground_plane.k > 0.001f)|float angle = input->definition->ground.climb_inflection_angle;
+        return;
+    }
+    {
+// @source source/physics/character_physics_mode_ground.cpp|if (direction.k <= input->definition->ground.downhill_k0)|magnitude *= input->scale;
+    *motion = {direction.i * magnitude, direction.j * magnitude, direction.k * magnitude};
+}
+extern "C" {
+// @source port/app/features/high_hz_interpolation.cpp|float tick_blend_fraction(long previous_tick, long tick, float leftover)|}
+}
+// @source source/camera/dead_camera.cpp|const float k_dead_camera_target_pitch =|;
+extern "C" float h3_dead_pitch() { return k_dead_camera_target_pitch; }
+
+// The reload branch of the first-person ammunition channel reads only these
+// magazine fields. A channel can have fewer frames than the magazine capacity.
+extern "C" int h3_ammunition_reload(short frame, short ticks, short total, short capacity) {
+    struct s_weapon_magazine_definition { short rounds_loaded_maximum; } def{capacity};
+    const auto* magazine = &def;
+    int weapon_index=0;
+    auto first_person_weapons_get_rounds_total = [total](int, int){return total;};
+    if (ticks >= 44) {
+// @source source/interface/first_person_weapons.cpp|float scale = MIN((float)(ticks - 44)|channel.set_frame_position((float)frame);
+    return frame;
+}
+
+// projectile_translate, between projectile->age++ and the timer advance.
+// Only reads these five flags. The adapter avoids importing Xbox object layouts.
+enum timer_flag {
+    _projectile_grounded_bit, _projectile_stopped_bit, _projectile_collided_bit,
+    _projectile_timer_started_bit, _projectile_perception_attached_bit
+};
+struct timer_flags {
+    unsigned bits;
+    bool test(timer_flag f) const { return bits & (1u << f); }
+};
+struct timer_projectile { timer_flags flags; };
+struct timer_definition { int timer_start; };
+// @source source/items/projectiles.cpp|static const float projectiles_translate_minimum_ground_normal =|;
+extern "C" bool h3_timer_started(int start, bool grounded, bool stopped, bool hit, bool started, bool attached) {
+    timer_projectile value{{unsigned(grounded) | (stopped << 1) | (hit << 2) | (started << 3) | (attached << 4)}};
+    timer_definition def{start};
+    auto projectile = &value;
+    auto definition = &def;
+// @source source/items/projectiles.cpp|bool timer_started;|if (timer_started)
+    return timer_started;
+}
+extern "C" bool h3_ground_contact(float normal_z) {
+    return normal_z > projectiles_translate_minimum_ground_normal;
+}
+// @source source/items/projectiles.cpp|static const float k_projectiles_collision_resting_normal =|;
+// @source source/items/projectiles.cpp|static __forceinline void projectiles_collision_reflect(|
+// @source source/items/projectiles.cpp|float perpendicular_i, float perpendicular_j,|}
+extern "C" bool h3_projectile_reflect(real_vector3d *v, const real_vector3d *n,
+        float parallel_friction, float perpendicular_friction, int hits) {
+    const float factor = v->i*n->i+v->j*n->j+v->k*n->k;
+    real_vector3d m{factor*n->i,factor*n->j,factor*n->k};
+    projectiles_collision_reflect(m.i,m.j,m.k, v->i-m.i,v->j-m.j,v->k-m.k,
+        1.0f-perpendicular_friction,1.0f-parallel_friction,v);
+    struct collision_shim { struct {real_vector3d n;} plane; } value{{*n}};
+    struct projectile_shim { int collision_count; } p{hits};
+    const auto *collision=&value;
+    const auto *projectile=&p;
+    float velocity_squared = v->i*v->i+v->j*v->j+v->k*v->k;
+// @source source/items/projectiles.cpp|if (velocity_squared < 0.09f &&|{
+    { *v = {0,0,0}; return true; }
+    return false;
+}
+
+// observer_handle_camera_collision, including its four edge probes and
+// sub-pixel refinement. The read-only world replaces the per-user TLS lookup.
+using real_point3d = real_vector3d;
+// @source source/math/real_math.h|static __forceinline real_vector3d *cross_product3d(|}
+static void vector_from_points3d(const real_point3d* a, const real_point3d* b, real_vector3d* r) {
+    *r = {b->i-a->i,b->j-a->j,b->k-a->k};
+}
+// @source source/math/real_math.h|static __forceinline real_vector3d *point_from_line3d(const real_vector3d *point,|}
+extern "C" void h3_adjust_ray(const real_point3d* eye, real_point3d* origin, const real_vector3d* forward,
+        const real_point3d* local, bool snap_to_aim_line) {
+    struct xyz {float x,y,z;} offsets{local->i,local->j,local->k};
+    const xyz *offset = &offsets;
+    const real_point3d aim_origin = *eye;
+    constexpr real_vector3d up_axis{0,0,1}, left_axis{0,1,0};
+    const auto *global_up3d=&up_axis, *global_left3d=&left_axis;
+// @source source/units/units.cpp|if (snap_to_aim_line)|real_point3d good_point;
+}
+extern "C" bool h3_world_line(const void*,const real_point3d*,const real_point3d*,float*);
+static bool observer_collision_test_offset(const void* world, const real_point3d* point,
+        const real_point3d* origin, const real_vector3d* offset, float t, long, long,
+        float* fraction, bool) {
+    real_point3d end{origin->i+offset->i*t, origin->j+offset->j*t, origin->k+offset->k*t};
+    return h3_world_line(world,point,&end,fraction);
+}
+extern "C" float h3_observer_collision(const void* user_index, const real_point3d* point,
+        const real_vector3d* direction, const real_vector3d* up, float desired) {
+    real_point3d position{point->i - direction->i*desired, point->j - direction->j*desired, point->k - direction->k*desired};
+    float* distance = &desired;
+    float fraction = 1.0f;
+    bool underwater = false;
+    long first_ignore_object_index = -1, second_ignore_object_index = -1;
+    h3_world_line(user_index,point,&position,&fraction);
+// @source source/camera/observer.cpp|float best_fraction = fraction;|if (start)
+    return desired;
+}
+
+// Evaluate one observer parameter from rest (observer_update_polynomial
+// and observer_update_interpolation). The parameter here is focus distance.
+extern "C" float h3_observer_step(float time, float elapsed) {
+    if (elapsed >= time) return 1.0f;
+    if (elapsed <= 0.0f) return 0.0f;
+    float displacements[1]={1.0f}, velocities[1]={}, accelerations[1]={};
+    float coefficients_a[1], coefficients_b[1], coefficients_c[1];
+    float coefficients_d[1], coefficients_e[1], coefficients_f[1];
+    const int component_index=0;
+    {
+// @source source/camera/observer.cpp|float t1 = 1.0f / time;|if (k_observer_parameter_motion_counts
+// @source source/camera/observer.cpp|coefficients_a[component_index] = displacements|if (parameter_index == 0
+    }
+    float t = time - elapsed, t2=t*t, t3=t2*t, t4=t3*t, t5=t4*t;
+    return PIN(coefficients_a[0]*t5 + coefficients_b[0]*t4 + coefficients_c[0]*t3 +
+        coefficients_d[0]*t2 + coefficients_e[0]*t + coefficients_f[0], 0.0f, 1.0f);
+}
+
+// Scalar implementation of the VMX intrinsics used by the two Havok
+// distance queries. Keep the parallel and degenerate segment branches.
+#undef fabs
+static inline float fabs(float v){ return __builtin_fabsf(v); }
+namespace phys_math { using ::fabs; }
+using phys_simd_scalar = float;
+#define __fsqrts __builtin_sqrtf
+enum phys_result { PHYS_SUCCESS, PHYS_FAILURE };
+struct phys_vec4 {
+    float v[4];
+    float operator()(int i) const { return v[i]; }
+    float &operator()(int i) { return v[i]; }
+    void set_zero4(){ *this={}; }
+    void set_sub4(const phys_vec4 &a,const phys_vec4 &b){ for(int i=0;i<4;i++) v[i]=a(i)-b(i); }
+    void set_neg4(const phys_vec4 &a){ for(int i=0;i<4;i++) v[i]=-a(i); }
+    void set_add_mul4(const phys_vec4 &a,const phys_vec4 &b,float t){ for(int i=0;i<4;i++) v[i]=a(i)+b(i)*t; }
+    void set_cross(const phys_vec4 &a,const phys_vec4 &b) {
+        *this={{a(1)*b(2)-a(2)*b(1),a(2)*b(0)-a(0)*b(2),a(0)*b(1)-a(1)*b(0),0}};
+    }
+    float dot3(const phys_vec4 &a) const { return v[0]*a(0)+v[1]*a(1)+v[2]*a(2); }
+    float length_sq_3d() const { return dot3(*this); }
+    void normalize_xyz() { float inv=1.0f/__fsqrts(length_sq_3d()); for(int i=0;i<3;i++)v[i]*=inv; }
+};
+struct phys_contact_point {
+    phys_vec4 normal,position;
+    phys_vec4& get_separating_normal(){return normal;}
+    phys_vec4& get_contact_position(){return position;}
+    const phys_vec4& get_contact_normal() const {return normal;}
+    void contact_set_distance(float d){normal(3)=d;}
+};
+struct phys_collide_triangle_util {
+    struct segment_segment_result {
+        phys_vec4 m_closest_point_a,m_closest_a_minus_b;
+        float m_dist_sq;
+    };
+    static int closest_segment_pair(const phys_vec4&,const phys_vec4&,const phys_vec4&,
+                                    const phys_vec4&,segment_segment_result&);
+};
+// @source third_party/havok/hkinternal/hkCollideTriangleUtil.cpp|int phys_collide_triangle_util::closest_segment_pair(|}
+// @source third_party/havok/hkinternal/hkCollideCapsuleUtil.cpp|extern "C" phys_result phys_capsule_util_closest_caps_vs_caps(|}
+
+// game_engine_should_spawn_player. The host has one local sound listener.
+extern "C" int h3_respawn_event(int ticks) {
+    struct player_data { int respawn_timer; } local{ticks};
+    auto *player = &local;
+    int output=0, player_index=0;
+    struct s_game_engine_event_data { int cause_player_index, flags, id; };
+    auto game_engine_spawning_seconds_to_ticks=[](int s){return s*30;};
+    auto game_engine_spawning_initialize_event=[](int, int id, s_game_engine_event_data *event){event->id=id;};
+    auto game_engine_send_event=[&](s_game_engine_event_data *event){output=event->id;};
+// @source source/game/game_engine_spawning.cpp|if (player->respawn_timer == game_engine_spawning_seconds_to_ticks(3)|game_engine_player_set_respawn_timer(player_index, player->respawn_timer - 1);
+    return output;
+}
+
+// Keep engine state, the torque curves, clutch timing, reverse and shift
+// decisions on the same code path as the local reference. Convert the tag
+// block into a borrowed linear-memory view instead of a tag-system address.
+extern "C" double h3_pow(double x, double exponent);
+namespace vehicle {
+static float game_tick_length() {return game_time_globals->tick_length;}
+static double pow(double x,double exponent) { return h3_pow(x,exponent); }
+static float game_ticks_to_seconds(float t) {return t * game_tick_length();}
+static int game_tick_rate() {return 30;}
+struct s_tag_block {int count; const void *address;};
+struct s_tag_reference {int index;};
+// @source source/units/vehicle_engine.h|struct s_toruqe_curve_definition|#if !defined(_WIN64)
+// @source source/units/vehicle_engine.h|// The leading words hold throttle|static_assert
+enum {
+// @source source/units/vehicle_engine.cpp|_vehicle_gear_none = -2|};
+};
+// @source source/units/bipeds.cpp|float global_lean_pivot_offset =|;
+static const void *global_origin3d=nullptr,*global_forward3d=nullptr;
+static void object_impulse_sound_new(long,int,int,const void*,const void*,float) {}
+// @source source/units/vehicle_engine.cpp|#define real_abs(x)|void vehicle_engine_update(
+// @source source/units/vehicle_engine.cpp|void vehicle_engine_update(|}
+// @source source/units/vehicle_type_human_jeep.cpp|static __forceinline float human_jeep_gear_ratio(|static __forceinline float human_jeep_normalize3d(
+static_assert(sizeof(s_vehicle_engine)==20);
+static_assert(sizeof(s_vehicle_gear_definition)==68);
+extern "C" float h3_drive(s_vehicle_engine *state, const s_vehicle_gear_definition *gears,
+                           int n,float moment,float maximum,float throttle,bool braking,bool airborne) {
+    const s_vehicle_engine_definition engine{moment,maximum,{n,gears},{-1}};
+    auto desired=vehicle_engine_get_desired_gear(state,&engine,throttle,braking,airborne,false);
+    vehicle_engine_update(-1,state,&engine,fabsf(throttle),desired,braking);
+    return braking ? 0.0f : human_jeep_wheel_ground_speed(state,&engine);
+}
+}
+#undef real_abs
+
+extern "C" float h3_atan2(float y,float x);
+namespace common_vectors {
+static float dot_product3d(const real_vector3d *u,const real_vector3d *v){
+    return u->i*v->i+u->j*v->j+u->k*v->k;
+}
+// @source source/math/real_math.h|static __forceinline real_vector3d *set_real_vector3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(|}
+}
+
+namespace collision_damage {
+// @source source/physics/havok_collision_damage.cpp|static const float k_havok_collision_damage_full_damage_bonus =|;
+// @source source/physics/havok_collision_damage.cpp|static const float k_havok_collision_damage_slow_speed =|;
+struct definition_t {float v[10];};
+extern "C" float h3_collision_damage(const definition_t *collision_damage,const definition_t *other_collision_damage,
+                                    float speed,float velocity_magnitude,float relative_speed,bool allies,
+                                    float effect_upper_bound,float victim_vitality,bool *nonlethal_out) {
+    if (nonlethal_out) *nonlethal_out = false;
+    int object_index=0,other_object_index=1;
+    auto havok_collision_damage_objects_are_allies=[&](int,int){return allies;};
+// @source source/physics/havok_collision_damage.cpp|float maximum_velocity_magnitude = MAX(speed, velocity_magnitude);|bool was_dead = havok_collision_damage_test_physics_flag
+            float minimum_damage=collision_damage->v[4],maximum_damage=collision_damage->v[5];
+            float damage_range=maximum_damage-minimum_damage;
+            struct {float amount;} damage{};
+// @source source/physics/havok_collision_damage.cpp|damage.amount = (impact_speed - collision_damage->v[2])|damage_compute_damage_owner_from_object_index
+            float scale = effect_upper_bound;
+            float vitality = victim_vitality;
+            float result = 1.0f;
+            bool full = damage.amount >= 1.0f;
+            if (nonlethal_out) *nonlethal_out = !full;
+            if (scale > 0.001f) {
+                result = vitality / scale + k_real_epsilon;
+                if (!(result > 0.0f)) result = 0.0f;
+            }
+            if (full) result += k_havok_collision_damage_full_damage_bonus;
+            return damage.amount * result;
+        }
+    }
+    return 0.0f;
+}
+}
+
+// Four-point unit camera path. The packed orientation already contains the
+// transformed X axis. Camera data lives in contiguous linear memory.
+// @source source/scenario/wind.cpp|static __forceinline float wind_interpolate_component(|}
+// @source source/scenario/wind.cpp|extern "C" void wind_interpolate_vector(|}
+namespace follow {
+union real_vector3d {struct {float i,j,k;}; float n[3];};
+using real_point3d=real_vector3d;
+using real_quaternion=real_vector3d;
+struct real_euler_angles2d {float yaw,pitch;};
+struct point {real_quaternion orientation;real_point3d position;};
+struct point_block {
+    const point *data;int size;
+    int count() const {return size;}
+    const point& operator[](int i) const {return data[i];}
+};
+struct s_unit_camera {point_block control_points;};
+static void quaternion_transform_point(const real_quaternion *axis,const real_point3d *,real_point3d *out) {
+    *out=*axis;
+}
+static double atan2(double y,double x){return h3_atan2((float)y,(float)x);}
+static void camera_track_splut(const s_unit_camera *camera,float time,real_vector3d *forward,real_vector3d *position,bool){
+    const auto *track=camera;
+// @source source/camera/following_camera.cpp|if (track && track->control_points.count() >= 4)|    else
+}
+// @source source/camera/following_camera.cpp|float compute_t_from_pitch(const s_unit_camera *camera, float pitch, bool tight)|}
+extern "C" void h3_follow(const point *points,int count,float pitch,real_vector3d *out) {
+    s_unit_camera camera{{points,count}};
+    float t=compute_t_from_pitch(&camera,pitch,false);
+    camera_track_splut(&camera,t,nullptr,out,false);
+}
+}
+
+// Forge. The caller supplies the map quotas and monitor's orthonormal
+// axes. There is no film playback or network-local TLS in the web host.
+namespace editor {
+// @source source/physics/havok_utilities.cpp|const real_vector3d k_fixed_position_search_directions[27] =|;
+extern "C" const real_vector3d *h3_editor_search() {
+    return k_fixed_position_search_directions;
+}
+static constexpr float k_real_zero_storage=0.0f;
+struct options_view { struct { int game_simulation; } options; };
+static constexpr options_view local_options{{0}};
+static constexpr auto game_globals=&local_options;
+struct s_variant_quota {
+    float price;
+    unsigned char maximum_count, placed_on_map, maximum_allowed, minimum_count;
+};
+struct c_map_variant {
+    s_variant_quota *quotas;
+    int quota_count;
+    float budget_limit,budget_spent;
+};
+// @source source/game/game_engine_sandbox.cpp|static __forceinline unsigned char game_engine_sandbox_quota_maximum(|}
+// @source source/game/game_engine_sandbox.cpp|float g_sandbox_default_edit_distance =|;
+// The function uses non-const quota pointers, but only reads the rows.
+// @source source/game/game_engine_sandbox.cpp|void game_engine_sandbox_compute_budget_total(c_map_variant *state)|}
+extern "C" float h3_editor_cost(s_variant_quota *quotas, int count, float limit) {
+    c_map_variant state{quotas,count,limit,0};
+    game_engine_sandbox_compute_budget_total(&state);
+    return state.budget_spent;
+}
+extern "C" float h3_editor_distance(float distance,float wheel) {
+    if (distance<=0) distance=g_sandbox_default_edit_distance;
+    // c_sandbox_engine::update, edit_times / editor_distance
+    return PIN(distance+wheel*0.3f,2.0f,10.0f);
+}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector, float scale, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+static float game_tick_length() {return game_time_globals->tick_length;}
+extern "C" void h3_fly(real_vector3d *velocity,const real_vector3d *axes,const real_vector3d *movement,
+                        float acceleration,unsigned flags) {
+    struct {real_vector3d up;} identity{{0,0,1}};
+    const auto *global_identity4x3=&identity;
+    struct flying_definition {struct {unsigned flags;} flying;} definition{{flags}};
+    struct {
+        real_vector3d forward,external_velocity;
+        float speed;
+        const flying_definition *definition;
+        struct {real_vector3d throttle;float acceleration;} flying;
+    } data{axes[0],*velocity,1,&definition,{*movement,acceleration}};
+    const auto *input=&data;
+    struct {real_vector3d velocity;} result;
+    auto *output=&result;
+    real_vector3d left=axes[1], up=axes[2];
+// @source source/physics/character_physics_mode_flying.cpp|real_vector3d throttle;|m_turning_disabled_counter =
+    *velocity=result.velocity;
+}
+// @source source/game/game_engine_sandbox.cpp|static const float game_engine_sandbox_maximum_speed =|;
+extern "C" void h3_editor_pull(real_vector3d *out,const real_vector3d *difference,const real_vector3d *linear) {
+    real_vector3d linear_velocity=*linear,offset=*difference;
+    real_vector3d direction=offset;
+    float distance=normalize3d(&direction),new_speed=0;
+// @source source/game/game_engine_sandbox.cpp|const float &desired_speed = (distance + 1.0f) * distance;|;
+// @source source/game/game_engine_sandbox.cpp|float speed_x = linear_velocity.i;|object_set_velocities(object_index, &offset, &angular_velocity);
+    *out=offset;
+}
+}
+
+// biped_calculate_melee_target_parameters. Use the live camera and
+// capsule ends provided by the simulation instead of the unit datum table.
+namespace melee {
+struct real_point3d {float x,y,z;};
+struct real_euler_angles2d {float yaw,pitch;};
+struct real_plane3d {real_vector3d normal;float distance;};
+struct real_matrix3x3 {real_vector3d forward,left,up;};
+struct s_biped_melee_target_parameters {
+    float distance;
+    bool airborne;
+    real_euler_angles2d ground_angles,target_angles;
+};
+static constexpr struct {real_matrix3x3 matrix;} k_real_math_identity_matrix_storage{
+    {{1,0,0},{0,1,0},{0,0,1}}
+};
+static float arctangent(float y,float x){return h3_atan2(y,x);}
+static void set_real_point3d(real_point3d*p,float x,float y,float z){*p={x,y,z};}
+static void vector_from_points3d(const real_point3d*a,const real_point3d*b,real_vector3d*r) {
+    *r={b->x-a->x,b->y-a->y,b->z-a->z};
+}
+static float dot(const real_vector3d&a,const real_vector3d&b){return a.i*b.i+a.j*b.j+a.k*b.k;}
+static void matrix3x3_inverse_transform_vector(const real_matrix3x3*m,const real_vector3d*v,real_vector3d*r) {
+    *r={dot(m->forward,*v),dot(m->left,*v),dot(m->up,*v)};
+}
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_7_depth_bias =|;
+// @source source/math/real_math.cpp|real_vector3d *generate_up_vector3d(const real_vector3d *forward, real_vector3d *up)|}
+// @source source/math/real_math.cpp|real_euler_angles2d *euler_angles2d_from_vector3d(real_euler_angles2d *angles, const real_vector3d *vector)|}
+// @source source/units/bipeds.cpp|static __forceinline float bipeds_melee_plane_distance(|void biped_calculate_melee_target_parameters(
+// @source source/units/bipeds.cpp|bool biped_is_melee_target_in_range(const s_biped_melee_target_parameters *movement, bool sprinting, bool unarmed)|}
+extern "C" bool h3_lunge(const real_vector3d* eye, const real_vector3d *aiming_vector,
+                          const real_vector3d *feet, float target_radius, float target_height, float combined_radius,
+                          bool airborne, float ground_pitch, bool sword, real_vector3d *point,float *info) {
+    s_biped_melee_target_parameters params{};
+    params.airborne=airborne;
+    params.ground_angles.pitch=ground_pitch;
+    auto* parameters=&params;
+    real_point3d camera_position{eye->i,eye->j,eye->k};
+    real_point3d target_position{feet->i,feet->j,feet->k+target_radius};
+// @source source/units/bipeds.cpp|real_matrix3x3 aiming_rotation;|parameters->distance = MAX(parameters->distance - combined_radius, 0.0f);
+// @source source/units/bipeds.cpp|parameters->distance = MAX(parameters->distance - combined_radius, 0.0f);|;
+    *point={target_point.x,target_point.y,target_point.z};
+    info[0]=params.distance;
+    info[1]=params.target_angles.yaw;
+    return biped_is_melee_target_in_range(&params,sword,false);
+}
+extern "C" bool h3_prefer_lunge(float distance_a,float yaw_a,float distance_b,float yaw_b) {
+    s_biped_melee_target_parameters parameters_a{},parameters_b{};
+    parameters_a.distance=distance_a;
+    parameters_a.target_angles.yaw=yaw_a;
+    parameters_b.distance=distance_b;
+    parameters_b.target_angles.yaw=yaw_b;
+    const int target_index=1,current_target=0;
+    int result=0;
+    {
+// @source source/units/bipeds.cpp|if (parameters_a.distance < 0.525f && parameters_b.distance < 0.525f)|else if (in_range_a && !in_range_b)
+    return result!=0;
+}
+}
+
+// HUD targeting reads the same marker/capsule shapes and zoom-adjusted
+// scores as game/aim_assist.cpp. Only the point/vector ABI differs here.
+extern "C" float h3_acos(float cosine);
+static float arccosine(float x) {return h3_acos(x);}
+namespace crosshair {
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(const real_vector3d *vector, float scale, real_vector3d *result)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real_vector3d *result)|}
+static float reciprocal_square_root(float v) { return 1.0f/sqrtf(v); }
+// @source source/game/aim_assist.cpp|static __forceinline bool limit3d(real_vector3d *v, float limit)|}
+// The shared game types are aliases in this ABI. Omit redundant elaborated
+// union keywords on pill_compute_autoaim_target's parameter types.
+#define union
+// @source source/game/aim_assist.cpp|void pill_compute_autoaim_target(union real_point3d const *pill_base,|}
+#undef union
+// @source source/game/aim_assist.cpp|static __forceinline void sphere_compute_autoaim_target(|}
+// @source source/game/aim_assist.cpp|static __forceinline float aim_assist_compute_attenuation(|}
+// @source source/game/aim_assist.cpp|inline float compute_composite_attenuation(|}
+// sandbox.rs::AimAssistDef. Deviation is consumed by the firing path but
+// must occupy its ABI slot here too, for both the main and off-hand sight.
+struct definition_t {
+    float deviation_angle;
+    float autoaim_angle,autoaim_range,autoaim_falloff_range;
+    float magnetism_angle,magnetism_range,magnetism_falloff_range;
+    unsigned secondary_flags;
+};
+static_assert(sizeof(definition_t)==32 && __builtin_offsetof(definition_t, autoaim_angle)==4 &&
+              __builtin_offsetof(definition_t, secondary_flags)==28);
+struct aim_assist_parameters : definition_t {
+    float secondary_autoaim_angle, secondary_autoaim_range, secondary_autoaim_falloff_range;
+    float tracking_range;
+    unsigned weapon_flags;
+};
+struct s_aim_assist_target {
+    real_vector3d position,direction,forward;
+    float primary_score,secondary_score,tertiary_score,distance,angle;
+    float cone_angle,tracking_distance;
+    int object_index,flags,friendly;
+};
+static_assert(sizeof(s_aim_assist_target) == 19 * sizeof(float));
+// @source source/game/aim_assist.cpp|bool aim_assist_evaluate_target(const aim_assist_parameters *parameters,|}
+
+struct Rank {
+    const aim_assist_parameters *g_aim_assist_parameters;
+// @source source/game/aim_assist.cpp|int compare_targets(const void *first, const void *second)|}
+};
+
+extern "C" bool h3_hud_target(const definition_t* definition, const definition_t* secondary_definition,
+        float magnification, const real_point3d* point, const real_vector3d* vector,
+        const real_point3d* center, const real_vector3d* axis, float radius, float strength,
+        unsigned weapon_flags, s_aim_assist_target* target, const s_aim_assist_target* previous) {
+    aim_assist_parameters values{};
+    auto* parameters=&values;
+// @source source/game/aim_assist.cpp|float autoaim_angle = definition->autoaim_angle;|float deviation_angle = definition->deviation_angle;
+    if (secondary_definition) {
+        float secondary_magnification = magnification;
+// @source source/game/aim_assist.cpp|float secondary_inverse_magnification = 1.0f / secondary_magnification;|if (flags_test(secondary_definition->flags, 31))
+    }
+    parameters->weapon_flags=weapon_flags;
+    parameters->tracking_range=parameters->autoaim_range;
+    if (axis)
+        pill_compute_autoaim_target(center,axis,radius,point,vector,&target->position);
+    else
+        sphere_compute_autoaim_target(center,radius,point,vector,&target->position);
+    vector_from_points3d(point,&target->position,&target->direction);
+    target->distance=normalize3d(&target->direction);
+    target->angle=arccosine(PIN(dot_product3d(&target->direction, vector),-1.0f,1.0f));
+    if (!aim_assist_evaluate_target(parameters,strength,target)) return false;
+    return !previous || Rank{parameters}.compare_targets(target,previous) < 0;
+}
+}
+
+// This local match has no simulation peer to notify. The state is read at the
+// end of each tick by H3RF and the audio event dispatcher.
+static void simulation_action_object_update(long, unsigned) {}
+namespace camouflage {
+static float game_tick_length(){return game_time_globals->tick_length;}
+enum { _unit_flag_active_camouflage=3, _unit_flag_active_camouflage_hold=4 };
+struct Flags {
+    unsigned word;
+    void set(unsigned bit, bool value) {
+        if(value) word|=1u<<bit;
+        else word&=~(1u<<bit);
+    }
+};
+struct State {
+    float active_camouflage;
+    float active_camouflage_target;
+    float active_camouflage_regrowth;
+    float active_camouflage_secondary_fade;
+    union { unsigned unit_flags; Flags m_unit_flags; };
+};
+struct unit_datum {
+    State unit;
+    unit_datum* unit_get(long){return this;}
+#define FLAG_TEST(value,bit) (((value) & (1u<<(bit)))!=0)
+// @source source/units/units.cpp|void unit_active_camouflage_enable(long unit_index, float transition_time, bool hold)|}
+// @source source/units/units.cpp|void unit_active_camouflage_disable(long unit_index, float transition_time)|}
+// @source source/units/units.cpp|void unit_active_camouflage_ding(long unit_index, float amount, float regrowth_seconds)|}
+// @source source/units/units.cpp|void unit_update_active_camouflage_fade(long unit_index)|}
+#undef FLAG_TEST
+};
+static_assert(sizeof(unit_datum)==20);
+extern "C" void h3_camo_transition(unit_datum* u, bool active) {
+    // players.cpp::player_update_invisibility, multiplayer invisibility trait.
+    if (active) {
+        u->unit_active_camouflage_enable(0,4.0f,true);
+        u->unit.active_camouflage_target=1.0f;
+    } else u->unit_active_camouflage_disable(0,4.0f);
+}
+extern "C" void h3_camo_ding(unit_datum* u, float amount, float seconds) {
+    u->unit_active_camouflage_ding(0,amount,seconds);
+}
+// These impacts are motor actions, independent of the weapon firing ding.
+extern "C" void h3_camo_action(unit_datum* u, bool grenade) {
+#define unit_active_camouflage_ding(id,amount,duration) camouflage::h3_camo_ding(u,amount,duration)
+    if(grenade) {
+// @source source/motor/weapon_actions.cpp|::unit_active_camouflage_ding(unit_index, 0.6f, 0.0f);|;
+    } else {
+// @source source/motor/actions.cpp|::unit_active_camouflage_ding(unit_index, 0.6f, 0.0f);|;
+    }
+#undef unit_active_camouflage_ding
+}
+// Preserve the byte quantization of render_visibility_compute_object_state.
+// k_ps_active_camo_factor.yz are unity for an ordinary (untiled) view.
+// @source source/render/render_visibility_collection.cpp|static const float k_visibility_zero =|;
+// @source source/render/render_visibility_collection.cpp|static const float k_visibility_one =|;
+extern "C" float h3_camo_render_fraction(const unit_datum* u) {
+    struct Header { int object_type; } biped{0}, *header=&biped;
+    struct Shader { unsigned char camouflage; } shader{};
+    struct Info { Shader* shader_extern_info; } record{&shader}, *info=&record;
+    const auto* object=u;
+// @source source/render/render_visibility_collection.cpp|if (((1 << header->object_type) & 0x1003) != 0)|float shield_fraction =
+    }
+    const long active_camo_value=shader.camouflage;
+    struct { float x; } constants;
+// @source source/render/render_objects.cpp|constants.x = (float)active_camo_value / 255.0f;|;
+    return constants.x;
+}
+extern "C" void h3_camo_step(unit_datum* u) {
+    u->unit_update_active_camouflage_fade(0);
+}
+}
+
+// Supply the first-person channel controller with the local unit throttle,
+// look angles and tag parameters. All state is per simulation, never TLS.
+namespace fp_motion {
+// @source source/math/real_math.cpp|#define real_math_pin_range(x, lo, hi)|
+// @source source/math/real_math.cpp|extern "C" bool real_update_smooth_value(|}
+// @source source/game/player_control.cpp|float k_player_control_full_turn =|;
+// @source source/game/player_control.cpp|float k_player_control_half_turn =|;
+// @source source/units/biped_globals.h|static __forceinline float biped_full_turn_angle()|}
+// @source source/units/biped_globals.h|static __forceinline float biped_half_turn_angle()|}
+// @source source/interface/first_person_weapons.cpp|static __forceinline float first_person_weapons_signed_angular_difference(|}
+struct clock_t {float tick_length; int ticks_per_second;};
+static constexpr clock_t clock{1.f/30.f,30};
+static constexpr const clock_t* game_time_globals=&clock;
+static float game_tick_length(){return game_time_globals->tick_length;}
+// @source source/interface/first_person_weapons.cpp|static __forceinline long first_person_weapons_seconds_to_ticks_round(|}
+// weapon_get_deterministic_first_person_animation_duration_ticks. Resolve
+// the tag index on load, then run the source switch and tick rounding.
+struct animation_t {
+    short frames,primary,secondary,end;
+    long get_frame_count() const{return frames;}
+    long get_primary_key_frame_index() const{return primary;}
+    long find_first_key_of_type(long) const{return end;}
+};
+extern "C" short h3_fp_ticks(const animation_t* model_animation,short mode) {
+    short duration_ticks=0;
+    if (model_animation) {
+// @source source/interface/first_person_weapons.cpp|long frame_count = model_animation->get_frame_count();|}
+// @source source/interface/first_person_weapons.cpp|static __forceinline float first_person_weapons_tick_length()|}
+struct c_interpolator_control {
+    float m_time, m_duration;
+    unsigned short m_interpolation_type,m_flags;
+    bool enabled() const{return m_duration!=0;}
+    bool finished() const{return (m_flags&2)!=0;}
+    bool update();
+    float get_ratio() const;
+    void set_status(bool on,float duration);
+};
+// @source source/animations/animation_interpolation.cpp|const float k_standard_interpolation_time =|static __forceinline bool interpolator_interpolating_on(
+// @source source/animations/animation_interpolation.cpp|static __forceinline bool interpolator_interpolating_on(|void c_interpolator_control::set_status(
+// @source source/animations/animation_interpolation.cpp|void c_interpolator_control::set_status(|}
+struct angles {float yaw,pitch;};
+struct fp_control {
+    float movement_yaw,movement_yaw_velocity,movement_pitch,movement_pitch_velocity;
+    float turn_yaw,turn_yaw_velocity,turn_pitch,turn_pitch_velocity;
+    angles facing_angles,facing_delta;
+    unsigned flags;
+};
+struct fire_track {float fire_overlay_weight,firing_time;};
+struct fp_state {
+    fp_control view;
+    c_interpolator_control move;
+    float elapsed;
+    fire_track hands[2];
+};
+static_assert(sizeof(fp_state)==84);
+struct dynamics {
+    float movement_acceleration,movement_deceleration,turning_acceleration,turning_deceleration;
+};
+struct actor {struct {real_vector3d throttle;} unit;};
+
+extern "C" void h3_fp_control(fp_state* state,const dynamics *definition, float forward,float left,
+                              float yaw_in,float pitch_in,bool airborne,unsigned shots, float *out) {
+    auto *first_person=&state->view;
+    const actor input{{{forward,left,0.f}}};
+    const actor* unit=&input;
+    const angles facing{yaw_in,pitch_in};
+    const auto* player_facing=&facing;
+    const angles zero{};
+    const auto* global_zero_angles2d=&zero;
+// @source source/interface/first_person_weapons.cpp|float movement_acceleration = 72.0f;|fpw_weapon *primary_weapon = fpw_weapon_get(first_person, 0);
+    {
+// @source source/interface/first_person_weapons.cpp|if (definition->movement_acceleration != 0.0f)|const long &object_type_bit = _rotl(1, 0);
+    // The block above closes the definition lookup scope in the source.
+// @source source/interface/first_person_weapons.cpp|if (((first_person->flags >> (0)) & 1))|        first_person->flags
+    first_person->flags |= 1;
+    const float speed=ground_bridge::magnitude3d(&unit->unit.throttle);
+// @source source/interface/first_person_weapons.cpp|bool moving = speed > 0.1f;|
+    if (airborne) moving=false;
+    // Advance an active channel, then blend the entering/leaving pose for
+    // the same interval as first_person_weapon_start_interpolation.
+    const bool already_moving=state->move.enabled() && (state->move.m_flags&1);
+    if (moving && !already_moving && state->move.get_ratio()==0.f) state->elapsed=0.f;
+    else if (moving || already_moving) {
+// @source source/interface/first_person_weapons.cpp|float playback_speed = PIN(speed, 0.5f, 1.0f);|
+        state->elapsed+=game_tick_length()*playback_speed;
+    }
+    if (moving || state->move.enabled()) {
+        state->move.update();
+        state->move.set_status(moving,moving?0.13333334f:k_standard_interpolation_time);
+    }
+    out[0]=first_person->movement_yaw;
+    out[1]=first_person->movement_pitch;
+    out[2]=first_person->turn_yaw;
+    out[3]=first_person->facing_angles.pitch;
+    out[4]=first_person->turn_pitch;
+    out[5]=state->elapsed;
+    out[6]=state->move.get_ratio();
+    for (unsigned i=0;i<2;++i) {
+        auto* weapon=&state->hands[i];
+        if ((shots>>i)&1) {
+// @source source/interface/first_person_weapons.cpp|weapon->firing_time += 0.05f;|
+        }
+// @source source/interface/first_person_weapons.cpp|float firing_acceleration = 9.0f;|first_person_weapons_update_interpolators((fpw_manager *)manager);
+        out[7+i]=weapon->fire_overlay_weight;
+    }
+}
+}
+
+// Convert the two motor callbacks into events for Rust's object store. We
+// borrow the update switches without globals or table lookups. A cancelled
+// throw still has to retire the object attached on its initiation tick.
+namespace throw_bridge {
+struct event_sink { int event; bool playing; };
+static bool motor_animation_running(event_sink* s,int) {return s->playing;}
+static void unit_throw_grenade_initiate(event_sink* s,bool) {s->event=1;}
+static void unit_throw_grenade_release(event_sink* s,bool finish,int,int) {s->event=finish?3:2;}
+static void player_update_equipment_use(event_sink* s,int) {s->event=1;}
+static void player_throw_equipment(event_sink* s,int finish,int,bool) {s->event=finish?3:2;}
+extern "C" int h3_throw_update(bool equipment,int phase,int elapsed,int release,bool playing) {
+    event_sink sink{0,playing};
+    bool result=true;
+    if (equipment) {
+        struct gear {int active, released, threshold;} input{phase,elapsed,release};
+        auto* teleport=&input;
+        auto* p0=&sink;
+// @source source/game/players.cpp|char state = teleport->active;|return result;
+    } else {
+        struct action {int grenade_throw_state,throw_ticks,release_ticks;} input{phase,elapsed,release};
+        auto* block=&input;
+        auto* unit_index=&sink;
+// @source source/motor/weapon_actions.cpp|block->throw_ticks++;|return result;
+    }
+    return result?sink.event:3;
+}
+extern "C" void h3_grenade_origin(const real_point3d* eye, const real_vector3d* dir,
+                                  const real_vector3d* offset, real_point3d* out) {
+    struct distances {float forward_distance,side_distance,up_distance;} offsets{offset->i,offset->j,offset->k};
+    const auto* options=&offsets;
+    constexpr real_vector3d vertical{0,0,1};
+    const auto* global_up3d=&vertical;
+    auto aiming_origin=*eye, aiming_vector=*dir;
+// @source source/motor/weapon_actions.cpp|real_vector3d forward = aiming_vector;|player_origin = spawn_position;
+    *out=spawn_position;
+}
+using common_vectors::dot_product3d;
+using common_vectors::scale_vector3d;
+static void subtract_vectors3d(const real_vector3d*a,const real_vector3d*b,real_vector3d*r) {
+    *r={a->i-b->i,a->j-b->j,a->k-b->k};
+}
+extern "C" void h3_throw_inherited(const real_vector3d* vel,const real_vector3d* ground,
+                                  const real_vector3d* direction,real_vector3d* result) {
+    auto velocity=*vel;
+    if (ground) {
+        real_vector3d perpendicular;
+// @source source/motor/weapon_actions.cpp|scale_vector3d(ground, dot_product3d(ground, &velocity), &perpendicular);|        }
+    }
+// @source source/motor/weapon_actions.cpp|scale_vector3d(direction, dot_product3d(direction, &velocity), result);|
+}
+}
+
+// Work in the aiming frame so the observer's local rotation can be applied
+// after mouse input on every displayed frame, including beyond the zenith.
+namespace observer_projection {
+using common_vectors::dot_product3d;
+using common_vectors::scale_vector3d;
+using throw_bridge::subtract_vectors3d;
+using ground_bridge::magnitude3d;
+union real_matrix3x3 {
+    struct { real_vector3d forward, left, up; };
+    float m[3][3];
+};
+constexpr real_matrix3x3 k_real_math_identity_matrix_storage = {{{1,0,0},{0,1,0},{0,0,1}}};
+struct s_observer_result {
+    real_vector3d position, forward, up;
+    float horizontal_field_of_view, vertical_field_of_view, aspect_ratio;
+    float field_of_view_scale, direction_error;
+    struct {float horizontal, vertical;} view_offset;
+};
+extern "C" float h3_sin(float);
+extern "C" float h3_cos(float);
+extern "C" float h3_tan(float);
+static float sine(float x) { return h3_sin(x); }
+static float cosine(float x) { return h3_cos(x); }
+static float arctangent(float y,float x) { return h3_atan2(y,x); }
+static float observer_tangent(float x) { return h3_tan(x); }
+static float observer_arctan(float x) { return h3_atan2(x,1); }
+// @source source/game/game_allegiance.cpp|const float k_observer_default_aspect_ratio =|;
+// @source source/camera/observer.cpp|float g_observer_default_field_of_view =|;
+// @source source/math/matrix_math.cpp|real_vector3d *matrix3x3_transform_vector(const real_matrix3x3 *matrix,|}
+// @source source/math/matrix_math.cpp|real_matrix3x3 *matrix3x3_from_axis_and_angle(real_matrix3x3 *matrix,|}
+// @source source/camera/observer.cpp|void observer_result_compute_parameters(s_observer_result *result)|}
+struct c_first_person_view {static float m_fov_scale;};
+// @source source/render/views/render_player_view.cpp|float c_first_person_view::m_fov_scale =|;
+extern "C" void h3_projection(float fov, float vertical_offset, float* out) {
+    s_observer_result result{}, render{};
+    result.forward = k_real_math_identity_matrix_storage.forward;
+    result.up = k_real_math_identity_matrix_storage.up;
+    result.horizontal_field_of_view = fov;
+    result.aspect_ratio = k_observer_default_aspect_ratio;
+    result.view_offset.vertical = vertical_offset;
+    observer_result_compute_parameters(&result);
+    auto* observer = &result;
+    auto* camera = &render;
+// @source source/render/views/render_view.cpp|float field_of_view_scale = 0.785f;|camera->field_of_view_scale *= field_of_view_scale;
+    out[0] = camera->vertical_field_of_view;
+    out[1] = camera->vertical_field_of_view * c_first_person_view::m_fov_scale;
+    out[2] = h3_atan2(camera->forward.k,camera->forward.i);
+    out[3] = observer->direction_error;
+}
+}
+
+namespace object_layers {
+// One row of the symmetric layer table. The browser's Havok API accepts
+// two bitfields per shape in place of the original C++ group filter.
+struct GroupFilter {
+    unsigned bit,mask;
+    void enable_collisions_by_mask(unsigned a,unsigned b) {
+        if(bit&a)mask|=b;
+        if(bit&b)mask|=a;
+    }
+    void disable_layer_bits(unsigned a,unsigned b) {
+        if(bit&a)mask&=~b;
+        if(bit&b)mask&=~a;
+    }
+    void disable_layer_pair(unsigned a,unsigned b) {
+        disable_layer_bits(1u<<a,1u<<b);
+    }
+    void enable_collisions_between(unsigned a,unsigned b) {
+        enable_collisions_by_mask(1u<<a,1u<<b);
+    }
+};
+extern "C" unsigned h3_collision_mask(unsigned layer) {
+    if(layer>=32)return 0;
+    GroupFilter row{1u<<layer,0};
+    auto *filter=&row;
+// @source source/physics/havok_collision_filter.cpp|filter->enable_collisions_by_mask(~0u, ~0u);|return filter;
+    return row.mask;
+}
+}
+
+namespace object_compass {
+using fp_motion::biped_full_turn_angle;
+using fp_motion::biped_half_turn_angle;
+using real=float;
+static float arctangent(float y,float x) {return h3_atan2(y,x);}
+// @source source/objects/objects.cpp|static __forceinline float objects_signed_angular_difference(|}
+// @source source/objects/objects.cpp|const real k_objects_function_value_maximum =|;
+// @source source/objects/objects.cpp|const real k_objects_function_value_two_pi =|;
+extern "C" float h3_compass(float north,float x,float y,float z) {
+    struct {float local_north;} scenario{north};
+    struct {real_vector3d forward;} root{{x,y,z}};
+    auto *global_scenario=&scenario;
+    auto *matrix=&root;
+    float function_value=0;
+    switch(0) {case 0: {
+// @source source/objects/objects.cpp|if (fabsf(matrix->forward.k) < 0.995f)|case _string_id_variant:
+    }
+    return function_value;
+}
+}
+
+namespace placement_rotation {
+// objects/object_placement.cpp & scenario/scenario_map_variant.cpp convert
+// scenario real_euler_angles3d via vectors3d_from_euler_angles3d ->
+// matrix4x3_rotation_from_angles (extrinsic z, y, x order).
+using observer_projection::h3_sin;
+using observer_projection::h3_cos;
+static float sine(float x) { return h3_sin(x); }
+static float cosine(float x) { return h3_cos(x); }
+struct real_euler_angles3d { float yaw, pitch, roll; };
+struct real_point3d { float x, y, z; };
+union real_matrix3x3 {
+    struct { real_vector3d forward, left, up; };
+    float m[3][3];
+};
+struct real_matrix4x3 {
+    float scale;
+    union {
+        struct { real_vector3d forward, left, up; };
+        real_matrix3x3 rotation;
+    };
+    real_point3d position;
+};
+static void real_math_matrix4x3_forward_and_up(const real_matrix4x3 *matrix, real_vector3d *forward, real_vector3d *up) {
+    *forward = matrix->forward;
+    *up = matrix->up;
+}
+// @source source/math/matrix_math.cpp|void matrix4x3_rotation_from_angles(real_matrix4x3 *matrix, float x_angle, float y_angle, float z_angle)|}
+// @source source/math/real_math.cpp|void vectors3d_from_euler_angles3d(real_vector3d *forward, real_vector3d *up, const real_euler_angles3d *angles)|}
+extern "C" void h3_placement_basis(const real_euler_angles3d *angles, real_vector3d *out_basis) {
+    real_vector3d forward{}, up{}, left{};
+    vectors3d_from_euler_angles3d(&forward, &up, angles);
+    cross_product3d(&up, &forward, &left);
+    out_basis[0] = forward;
+    out_basis[1] = left;
+    out_basis[2] = up;
+}
+}

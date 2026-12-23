@@ -1,0 +1,2039 @@
+// Direct @source port of Halo 3's weapon pickup, swap, put-away, ready, drop,
+// dual-wield, and motor interruption rules:
+//   - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+//   - source/items/weapon_definition_flags.h: e_weapon_definition_flags
+//   - source/units/weapon_addition_method_types.h: e_weapon_addition_method
+//   - source/units/unit_weapon_pickup_result.h: unit_weapon_pickup_result
+//   - source/motor/action_system.cpp: g_action_usage_definitions
+//   - source/motor/motor_animation.cpp: motor_animation_action_allow_interruption,
+//     motor_animation_get_interruption_context, motor_interrupability,
+//     motor_animation_task_busy, motor_task_allow, motor_task_interrupt
+//   - source/motor/motor_system.cpp: motor_system_interrupted, motor_system_finished
+//   - source/interface/first_person_weapons.cpp:
+//     weapon_get_deterministic_first_person_animation_duration_ticks
+//   - source/items/weapons.cpp: weapon_ready, weapon_put_away
+//   - source/units/units.cpp: unit_get_current_backpack_weapon,
+//     unit_test_pickup_with_mode, unit_put_away_weapon, unit_weapon_next_index,
+//     unit_inventory_drop_weapon, unit_can_pickup_weapon,
+//     unit_add_weapon_to_inventory
+//   - source/game/players.cpp: player_approve_pickup_weapon,
+//     player_try_to_drop_weapon, player_try_to_swap_weapons,
+//     player_suppress_action
+//   - source/motor/weapon_actions.cpp: unit_action_weapon_put_away_end,
+//     unit_action_weapon_switch_submit, unit_action_weapon_switch_interrupt,
+//     unit_action_weapon_switch_finished, unit_action_weapon_put_away_submit,
+//     unit_action_weapon_drop_submit, unit_action_weapon_pickup_submit,
+//     unit_action_weapon_ready
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("FLAG_TEST")
+#pragma push_macro("SET_BIT")
+#pragma push_macro("NUMBEROF")
+#pragma push_macro("__assume")
+#undef NULL
+#undef NONE
+#undef MIN
+#undef MAX
+#undef FLAG
+#undef TEST_BIT
+#undef FLAG_TEST
+#undef SET_BIT
+#undef NUMBEROF
+#undef __assume
+
+#define NULL nullptr
+#define NONE (-1)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define FLAG(bit) (1u << (bit))
+#define TEST_BIT(field, bit) (((field) & FLAG(bit)) != 0)
+#define FLAG_TEST(field, bit) (((field) & FLAG(bit)) != 0)
+#define SET_BIT(field, bit, val) ((val) ? ((field) |= FLAG(bit)) : ((field) &= ~FLAG(bit)))
+#define NUMBEROF(arr) ((long)(sizeof(arr) / sizeof((arr)[0])))
+#define __assume(cond) ((void)(cond))
+
+namespace pickup_swap_bridge {
+struct unit_weapon_pickup_result;
+struct action_request;
+enum e_weapon_addition_method : int;
+enum e_chud_message_context : int;
+} // namespace pickup_swap_bridge
+
+static bool unit_can_use_weapon_in_seat(long unit_index, long seat_label, long weapon_index);
+static bool unit_can_pickup_weapon(long unit_index, long weapon_index,
+                                   pickup_swap_bridge::e_weapon_addition_method mode,
+                                   pickup_swap_bridge::unit_weapon_pickup_result *__restrict result);
+static bool unit_test_pickup_with_mode(long unit_index,
+                                       pickup_swap_bridge::unit_weapon_pickup_result const *pickup_result,
+                                       pickup_swap_bridge::e_weapon_addition_method mode,
+                                       short *motor_resource_mask);
+static bool unit_add_weapon_to_inventory(long unit_index, long object_index,
+                                         pickup_swap_bridge::e_weapon_addition_method addition_method);
+static void unit_unzoom(long unit_index, bool immediate);
+static bool action_submit(long index, const pickup_swap_bridge::action_request *request);
+static void chud_messaging_post(long controller_index, long message,
+                                pickup_swap_bridge::e_chud_message_context context);
+
+namespace pickup_swap_bridge {
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/items/weapon_definition_flags.h|enum e_weapon_definition_flags|#endif
+
+enum e_weapon_addition_method : int {
+    _weapon_addition_method_none = -1,
+    _weapon_addition_method_normal = 0,
+    _weapon_addition_method_silent = 1,
+    _weapon_addition_method_one_weapon = 2,
+    _weapon_addition_method_two_weapon = 3,
+    _weapon_addition_method_swap_for_primary_weapon = 4,
+    _weapon_addition_method_dual_wield = 5,
+    _weapon_addition_method_swap_for_dual_wield_weapon = 6,
+    _weapon_addition_method_silent_dual_wield = 7,
+    k_weapon_addition_method_count
+};
+
+// @source source/units/unit_weapon_pickup_result.h|struct unit_weapon_pickup_result|#endif
+
+enum e_action : int {
+    _action_none = -1,
+    _action_death_ping = 0,
+    _action_custom_animation = 1,
+    _action_stop_custom_animation = 2,
+    _action_hard_ping = 6,
+    _action_posture = 11,
+    _action_vehicle_exit = 13,
+    _action_vehicle_exit_and_detach = 14,
+    _action_vehicle_ejection = 15,
+    _action_vehicle_board = 16,
+    _action_vehicle_enter = 17,
+    _action_vehicle_flip = 21,
+    _action_weapon_pickup = 44,
+    _action_weapon_trade = 45,
+    _action_primary_weapon_drop = 46,
+    _action_secondary_weapon_drop = 47,
+    _action_stow = 50,
+    _action_draw = 51,
+    _action_primary_weapon_switch = 54,
+    _action_secondary_weapon_switch = 55,
+    _action_grenade = 56,
+    _action_equipment = 57,
+    _action_melee_player = 60,
+    _action_primary_weapon_primary_reload = 61,
+    _action_primary_weapon_secondary_reload = 62,
+    _action_secondary_weapon_primary_reload = 63,
+    _action_secondary_weapon_secondary_reload = 64,
+    k_action_count = 84
+};
+
+enum e_motor_resource : int {
+    _motor_resource_0 = 0,
+    _motor_resource_1 = 1,
+    _motor_resource_2 = 2,
+    _motor_resource_3 = 3
+};
+
+enum e_motor_task : int {
+    _motor_task_none = -1,
+    _motor_task_default = 0,
+    _motor_task_weapon_animation = 27
+};
+
+enum e_motor_program : int {
+    _motor_program_ground = 0
+};
+
+enum e_motor_result : int {
+    _motor_result_failed = 0,
+    _motor_result_pending = 1,
+    _motor_result_success = 2
+};
+
+enum e_unit_hand : int {
+    _unit_hand_right = 0,
+    _unit_hand_left = 1
+};
+
+// @source source/units/unit_inventory_types.h|enum e_unit_drop_type|;
+
+enum e_chud_message_context : int {
+    _chud_message_context_none = 0
+};
+
+enum e_unit_messages : int {
+    _unit_message_ready_primary = 18,
+    _unit_message_ready_secondary = 19,
+    _unit_message_put_away_primary = 20,
+    _unit_message_put_away_secondary = 21,
+    _unit_message_ready_overheated_primary = 22,
+    _unit_message_ready_overheated_secondary = 23,
+    _unit_message_put_away_end_primary = 24,
+    _unit_message_put_away_end_secondary = 25
+};
+
+enum e_weapon_state : int {
+    _weapon_state_idle = 0,
+    _weapon_state_ready = 9,
+    _weapon_state_put_away = 10
+};
+
+enum e_animation_frame_event_types : int {
+    _animation_frame_event_type_primary_keyframe = 0,
+    _animation_frame_event_type_4 = 4
+};
+
+enum e_action_interruption_context : int {
+    _action_interruption_primary_event_bit = 0,
+    _action_interruption_keyframe_event_bit = 1
+};
+
+enum {
+    _units_pickup_object_mask_unit = 0x2003,
+    _units_pickup_object_mask_weapon = 4,
+    _units_pickup_weapon_tag = 0x77656170,
+    _string_id_put_away = 39
+};
+
+static constexpr float k_standard_interpolation_time = 0.26666668f;
+
+struct s_action_usage {
+    const char *name;
+    long priority;
+    unsigned long flags;
+};
+
+// @source source/motor/action_system.cpp|s_action_usage g_action_usage_definitions[k_action_count] = {|;
+
+struct s_player_interaction {
+    long type;
+    long object_index;
+    unsigned char weapon_flags;
+    unsigned char _pad[3];
+};
+
+struct action_request {
+    union {
+        long action;
+        long type;
+    };
+    union {
+        struct {
+            union {
+                long weapon;
+                struct {
+                    bool immediate;
+                    bool simulated;
+                    bool force;
+                };
+                struct {
+                    unsigned char flag;
+                    unsigned char value;
+                } evict;
+            };
+            long mode;
+        };
+        char payload[0x30];
+    };
+};
+
+using s_weapon_swap_request = action_request;
+
+struct s_action_definition {
+    bool (*submit)(long, const action_request *);
+    bool (*update)(long, e_action);
+    void (*animation_event)(long, e_action, long);
+    void (*finished)(long, e_action);
+    void (*interrupted)(long, e_action);
+};
+
+struct c_motor_task {
+    e_motor_task task;
+    e_action action;
+    e_motor_program program;
+    unsigned char interrupted;
+    unsigned char _pad;
+    short resources;
+
+    bool valid() const { return task != _motor_task_none; }
+    bool program_default() const { return valid() && task == _motor_task_default; }
+    bool conflicts(short mask) const { return (resources & mask) != 0; }
+    void clear() {
+        task = _motor_task_none;
+        action = _action_none;
+        program = _motor_program_ground;
+        interrupted = 0;
+        resources = 0;
+    }
+    void set(e_motor_task t, e_action a, e_motor_program p, short r) {
+        task = t;
+        action = a;
+        program = p;
+        interrupted = 0;
+        resources = r;
+    }
+};
+
+static __forceinline bool motor_task_valid(const c_motor_task *task) {
+    return task && task->valid();
+}
+
+struct s_motor_task_block {
+    c_motor_task tasks[4];
+};
+
+struct c_animation_channel {
+    long m_definition_index;
+    short m_frame;
+    short m_frame_count;
+    unsigned short m_past_event_flags;
+    unsigned short m_state_flags;
+
+    bool valid() const { return m_frame_count > 0; }
+    void reset() {
+        m_definition_index = NONE;
+        m_frame = 0;
+        m_frame_count = 0;
+        m_past_event_flags = 0;
+        m_state_flags = 0;
+    }
+    void set_playback_complete() { m_state_flags |= 2; }
+    c_flags_no_init<e_animation_frame_event_types, unsigned short, 13> get_past_event_flags() const {
+        c_flags_no_init<e_animation_frame_event_types, unsigned short, 13> f;
+        f.set_unsafe(m_past_event_flags);
+        return f;
+    }
+};
+
+struct s_motor_task_definition {
+    e_motor_task task;
+    bool (*finished)(long, c_motor_task *);
+    bool (*interrupted)(long, c_motor_task *);
+};
+
+struct c_motor_program_definition {
+    s_motor_task_definition *find_task_definition(e_motor_task) { return nullptr; }
+};
+
+struct c_motor_request {
+    e_action action;
+    e_motor_task m_task;
+    bool m_force;
+    bool m_valid;
+    long animation;
+    long config;
+    float interpolation;
+
+    c_motor_request()
+        : action(_action_none), m_task(_motor_task_none), m_force(false), m_valid(false),
+          animation(NONE), config(0), interpolation(0.0f) {}
+
+    void setup_weapon_animation(e_action a, long anim, long cfg, float interp) {
+        action = a;
+        m_task = _motor_task_weapon_animation;
+        animation = anim;
+        config = cfg;
+        interpolation = interp;
+        m_valid = true;
+    }
+    void set_force(bool f) { m_force = f; }
+};
+
+struct s_weapon_magazine_definition {
+    short rounds_total_maximum;
+    short rounds_inventory_maximum,rounds_loaded_maximum;
+};
+
+struct s_tag_block {
+    long count;
+    void *address;
+};
+struct counted_block : s_tag_block {long count() const {return s_tag_block::count;}};
+struct s_weapon_barrel_definition {float amount_a, amount_b, heat_recovery_threshold;};
+
+struct s_item_definition {
+    long picked_up_message;
+};
+
+struct weapon_definition {
+    s_item_definition item;
+    union {
+        unsigned long flags;
+        c_flags_no_init<e_weapon_definition_flags, unsigned long, 32> m_flags;
+    };
+    long ammunition_weapon_definition_index;
+    long animation_weapon_class;
+    long animation_weapon_type;
+    float ready_duration;
+    float ready_duration_b;
+    long ready_effect;
+    long ready_damage_effect;
+    long trigger_count;
+    long barrel_count;
+    short reload_interrupt_mode;
+    s_weapon_barrel_definition barrels[2];
+    counted_block magazines;
+    s_weapon_magazine_definition mag0;
+};
+
+struct s_weapon_magazine {
+    short rounds_loaded;
+    short rounds_inventory;
+};
+
+struct s_aim_assist_targeting_result {
+    long target_object_index;
+    long model_target;
+    long target_player_index;
+};
+
+struct s_weapon_action_block {
+    unsigned long flags;
+};
+
+struct s_object_header {
+    unsigned char object_type;
+    void *datum;
+    void *object;
+};
+
+struct s_game_time_globals {
+    long time;
+    short ticks_per_second;
+};
+
+struct s_game_options {
+    long game_mode, game_simulation;
+};
+
+struct s_game_globals {
+    s_game_options options;
+};
+
+struct s_player_control_action_weapons {
+    short set_identifier;
+};
+
+struct s_player_control_action {
+    s_player_control_action_weapons weapons;
+};
+
+struct s_player_control_user_state {
+    bool switch_weapon_held;
+    bool switch_weapon_consumed;
+    s_player_control_action action;
+};
+
+struct s_player_control_globals {
+    s_player_control_user_state users[4];
+};
+
+struct s_user_globals {
+    long local_player_count;
+    long player_input_user_mapping[16];
+};
+
+struct s_players_globals {
+    bool input_flag;
+};
+
+struct player_datum {
+    long unit_index;
+    unsigned long flags;
+    unsigned long suppressed_buttons;
+    unsigned short previous_triggers;
+};
+
+struct s_player_unit_index {
+    long value;
+};
+
+struct player_iterator {
+    long player_index;
+    long controller_index;
+};
+
+struct s_unit_seat {
+    unsigned long flags;
+};
+
+struct unit_definition {
+    counted_block seats;
+};
+
+// unit_get and weapon_get also read this header from item objects.
+struct InventoryObject {
+    long definition_index;
+    long parent_object_index;
+    unsigned long object_flags;
+    unsigned char object_type;
+    unsigned short physics_flags;
+};
+static_assert(sizeof(InventoryObject)==16);
+static_assert(__builtin_offsetof(InventoryObject,object_type)==12);
+
+// Unified object/item/weapon/unit datum so object_get(idx) works for both the
+// single player unit (object index 5) and weapon slots 0..4.
+struct weapon_datum {
+    InventoryObject object;
+    long definition_index;
+    union {long unit_object_index; struct {long unit_object_index;} item;};
+    long owner_relation;
+    unsigned short flags;
+    unsigned long control_flags;
+    c_flags<int, unsigned long, 16> weapon_flags;
+    short ready_ticks;
+    unsigned char turn_on_timer;
+    unsigned char ready_for_use_timer;
+    short weapon_state;
+    float age;
+    s_weapon_magazine magazines[1];
+    long actor_index;
+    long slot_index;
+    struct {short value;} barrels[2];
+};
+
+struct item_datum {
+    InventoryObject object;
+    long definition_index;
+    union {long unit_object_index; struct {long unit_object_index;} item;};
+    long owner_relation;
+    unsigned short flags;
+    unsigned long control_flags;
+    c_flags<int, unsigned long, 16> weapon_flags;
+    short ready_ticks;
+    unsigned char turn_on_timer;
+    unsigned char ready_for_use_timer;
+    short weapon_state;
+    float age;
+    s_weapon_magazine magazines[1];
+    long actor_index;
+    long slot_index;
+    struct {short value;} barrels[2];
+};
+
+struct unit_datum {
+    InventoryObject object;
+    struct {
+        long player_index;
+        long actor_index;
+        long actor;
+        short parent_seat_index;
+        unsigned long unit_flags;
+        union {
+            struct {
+                signed char current_weapon_index;
+                signed char desired_weapon_index;
+            };
+            signed char current_weapon_indices[2];
+            struct { signed char weapon_indices[2]; } current_weapon_set;
+        };
+        signed char desired_weapon_indices[2];
+        long weapon_object_indices[4];
+        long weapon_ages[4];
+        long equipment_object_index, equipment_pickup_time;
+        int grenade_counts[4], weapon_change_ticks;
+        s_aim_assist_targeting_result targeting;
+        long action_offset;
+        struct {
+            long offset;
+        } motor_tasks;
+    } unit;
+    s_weapon_action_block action_block;
+    s_motor_task_block task_block;
+};
+
+struct c_model_animation {
+    short frame_count;
+    short kf4;
+    short primary_kf;
+
+    long get_frame_count() const { return frame_count; }
+    long find_first_key_of_type(long type) const { return type == 4 ? kf4 : -1; }
+    long get_primary_key_frame_index() const { return primary_kf; }
+};
+
+// Public C ABI structs shared with Rust (crates/h3-sim/src/pickup_swap.rs).
+struct PickupWeaponSlot {
+    int valid;
+    int definition_id;
+    unsigned int weapon_flags;
+    int ammo_definition_id;
+    int has_magazine;
+    int mag_total_max;
+    int rounds_loaded;
+    int rounds_inventory;
+    float age;
+    short ready_ticks;
+    unsigned char turn_on_timer;
+    unsigned char ready_for_use_timer;
+    unsigned short runtime_flags;
+    short weapon_state;
+    float ready_duration_s;
+    float ready_duration_b_s;
+    short fp_ready_frames;
+    short fp_ready_kf4;
+    short fp_dual_ready_frames;
+    short fp_dual_ready_kf4;
+    short fp_put_away_frames;
+    short fp_put_away_kf4;
+    short fp_dual_put_away_frames;
+    short fp_dual_put_away_kf4;
+    short tp_put_away_frames;
+    short tp_dual_put_away_frames;
+    short tp_ready_frames;
+    short tp_dual_ready_frames;
+    int owner_relation;
+    int parent_unit;
+    int weapon_age_tick;
+    int can_use_in_seat;
+    int mag_inventory_max;
+    float barrel_age;
+    short weapon_type,active_shots;
+    float barrel_heat;
+};
+
+struct PickupMotorTask {
+    int valid;
+    int task_type;
+    int action;
+    short resources;
+    unsigned char interrupted;
+    unsigned char _pad0;
+    int anim_id;
+    short frame;
+    short frame_count;
+    unsigned short past_event_flags;
+    unsigned short _pad1;
+};
+
+struct PickupSwapState {
+    int game_time;
+    int is_multiplayer;
+    int is_predicted;
+    int infinite_ammo;
+    int weapon_pickup_allowed;
+    int in_vehicle;
+    int unit_accel_prevents_action;
+    int switch_weapon_held;
+    int switch_weapon_consumed;
+    unsigned int player_flags;
+    signed char current_weapon[2];
+    signed char desired_weapon[2];
+    PickupWeaponSlot slots[5];
+    PickupMotorTask tasks[4];
+};
+
+struct PickupSwapResult {
+    int succeeded;
+    int pickup_method;
+    int pickup_resource_mask;
+    int blocked_by_motor;
+    int suppressed_action_mask;
+    int unzoomed;
+    int chud_picked_up;
+    int dropped_count;
+    int dropped_def_ids[3];
+    int dropped_drop_types[3];
+    int dropped_thrown[3];
+    int dropped_rounds_loaded[3];
+    int dropped_rounds_inventory[3];
+    float dropped_age[3];
+    int stole_goodies;
+    int fp_message_count;
+    int fp_messages[8];
+    int fp_message_hands[8];
+    int interrupted_actions_mask;
+    int switch_finished_count;
+    int tp_anim_submitted_hand[2];
+    int tp_anim_action_hand[2];
+    // Object handles are distinct from item tags. Keep the exact objects
+    // across a transfer, even when both hands hold the same definition.
+    int slot_sources[4];
+    int dropped_sources[3];
+};
+
+static_assert(sizeof(PickupWeaponSlot) == 108, "PickupWeaponSlot size");
+static_assert(sizeof(PickupMotorTask) == 28, "PickupMotorTask size");
+static_assert(sizeof(PickupSwapState) == 696, "PickupSwapState size");
+static_assert(sizeof(PickupSwapResult) == 228, "PickupSwapResult size");
+
+// The ordinary swap result is intentionally limited to three weapons.
+// Death can also release a support weapon, backpack, device and grenades.
+// Keep this stream separate and in exact unit_died order.
+struct DeathDrop {
+    int source, type, loaded, reserve;
+    float age;
+};
+static_assert(sizeof(DeathDrop)==20);
+struct DeathLoot {
+    DeathDrop *items;
+    int capacity,count;
+    void push(DeathDrop item) {
+        if(count<capacity) items[count++]=item;
+    }
+};
+
+struct BridgeContext {
+    DeathLoot *loot;
+    static constexpr long k_unit_index = 5;
+    static constexpr long k_weapon_count = 5;
+
+    unit_datum unit_obj;
+    weapon_datum weapon_objs[k_weapon_count];
+    weapon_definition weapon_defs[k_weapon_count];
+    s_object_header headers[6];
+    c_animation_channel channels[4];
+    c_motor_program_definition program_def;
+    c_model_animation anim_scratch;
+
+    player_datum player;
+    s_game_time_globals time_globals;
+    s_game_globals g_globals;
+    s_player_control_globals control_globals;
+    s_user_globals mapping_globals;
+    s_players_globals players_g;
+
+    bool is_predicted;
+    bool infinite_ammo;
+    bool weapon_pickup_allowed;
+    bool can_use[k_weapon_count];
+    short fp_ready_frames[k_weapon_count];
+    short fp_ready_kf4[k_weapon_count];
+    short fp_dual_ready_frames[k_weapon_count];
+    short fp_dual_ready_kf4[k_weapon_count];
+    short fp_put_away_frames[k_weapon_count];
+    short fp_put_away_kf4[k_weapon_count];
+    short fp_dual_put_away_frames[k_weapon_count];
+    short fp_dual_put_away_kf4[k_weapon_count];
+    short tp_put_away_frames[k_weapon_count];
+    short tp_dual_put_away_frames[k_weapon_count];
+    short tp_ready_frames[k_weapon_count];
+    short tp_dual_ready_frames[k_weapon_count];
+
+    PickupSwapResult *out;
+};
+
+#if defined(__wasm__)
+static BridgeContext g_ctx_storage;
+static BridgeContext *g_ctx = &g_ctx_storage;
+#else
+static thread_local BridgeContext g_ctx_storage;
+static thread_local BridgeContext *g_ctx = &g_ctx_storage;
+#endif
+
+#if defined(__wasm__)
+#define PICKUP_TLS
+#else
+#define PICKUP_TLS thread_local
+#endif
+static PICKUP_TLS s_game_time_globals *game_time_globals = nullptr;
+static PICKUP_TLS s_game_globals *game_globals = nullptr;
+static PICKUP_TLS s_player_control_globals *player_control_globals = nullptr;
+static PICKUP_TLS s_user_globals *player_mapping_globals = nullptr;
+static PICKUP_TLS s_players_globals *players_globals = nullptr;
+#undef PICKUP_TLS
+#define TLS_GAME_TIME_GLOBALS (game_time_globals)
+
+static __forceinline long datum_index_to_absolute_index(long idx) {
+    return (unsigned short)idx;
+}
+
+static __forceinline s_object_header *object_header_get(long index) {
+    return &g_ctx->headers[index];
+}
+
+static __forceinline void *object_get(long index) {
+    if (index < 0 || index >= 6) return nullptr;
+    return g_ctx->headers[index].datum;
+}
+
+static __forceinline unit_datum *unit_get(long index) {
+    return (unit_datum *)object_get(index);
+}
+
+static __forceinline weapon_datum *weapon_get(long index) {
+    return (weapon_datum *)object_get(index);
+}
+
+static __forceinline weapon_definition *weapon_definition_get(long def_index) {
+    for (long i = 0; i < BridgeContext::k_weapon_count; ++i) {
+        if (g_ctx->headers[i].datum && g_ctx->weapon_objs[i].definition_index == def_index) {
+            return &g_ctx->weapon_defs[i];
+        }
+    }
+    return &g_ctx->weapon_defs[0];
+}
+
+static __forceinline void *tag_get(unsigned long, long index) {
+    return weapon_definition_get(index);
+}
+
+static __forceinline void *tag_block_get_element_with_size(const s_tag_block *block, long index, long size) {
+    return (char *)block->address + index * size;
+}
+
+static __forceinline player_datum *player_get(long) {
+    return &g_ctx->player;
+}
+
+static __forceinline s_user_globals *tls_player_mapping_globals() {
+    return &g_ctx->mapping_globals;
+}
+
+static __forceinline s_players_globals *players_pickup_game_state_get() {
+    return &g_ctx->players_g;
+}
+
+static __forceinline s_player_unit_index player_unit_index_get(const player_datum *p) {
+    return {p->unit_index};
+}
+
+static __forceinline long game_time_get() {
+    return g_ctx->time_globals.time;
+}
+
+static __forceinline long game_seconds_to_ticks_round(float seconds) {
+    return (long)(seconds * (float)g_ctx->time_globals.ticks_per_second + 0.5f);
+}
+
+static __forceinline long first_person_weapons_seconds_to_ticks_round(float seconds) {
+    return game_seconds_to_ticks_round(seconds);
+}
+
+namespace game_simulation {
+static __forceinline bool game_is_predicted() { return g_ctx->is_predicted; }
+} // namespace game_simulation
+
+static __forceinline bool units_pickup_game_is_multiplayer() {
+    return g_ctx->g_globals.options.game_mode == 2;
+}
+
+static __forceinline bool game_engine_player_grants_infinite_ammo(long) {
+    return g_ctx->infinite_ammo;
+}
+
+static __forceinline bool units_pickup_game_engine_allow_weapon_pickup(long, long) {
+    return g_ctx->weapon_pickup_allowed;
+}
+
+static __forceinline void *units_pickup_object_get_and_verify_type(long index, unsigned long) {
+    return object_get(index);
+}
+
+static __forceinline void *units_pickup_tag_get(unsigned long, long def_index) {
+    return weapon_definition_get(def_index);
+}
+
+// @source source/items/weapons.cpp|bool weapon_can_be_dual_wielded(long weapon_index)|}
+
+static __forceinline bool units_pickup_weapon_can_be_dual_wielded(long weapon_index) {
+    return weapon_can_be_dual_wielded(weapon_index);
+}
+
+static __forceinline bool units_pickup_weapon_can_only_be_dual_wielded(long weapon_index) {
+    weapon_datum *w = weapon_get(weapon_index);
+    return w && TEST_BIT(weapon_definition_get(w->definition_index)->flags, _weapon_definition_can_only_be_dual_wielded);
+}
+
+static __forceinline bool weapon_is_support_weapon(long weapon_index) {
+    weapon_datum *w = weapon_get(weapon_index);
+    return w && TEST_BIT(weapon_definition_get(w->definition_index)->flags, _weapon_definition_support_weapon);
+}
+
+static __forceinline bool units_pickup_weapon_must_be_readied(long weapon_index) {
+    weapon_datum *w = weapon_get(weapon_index);
+    return w && TEST_BIT(weapon_definition_get(w->definition_index)->flags, _weapon_definition_must_be_readied);
+}
+
+static __forceinline bool units_weapon_must_be_readied(long weapon_index) {
+    return units_pickup_weapon_must_be_readied(weapon_index);
+}
+
+static __forceinline bool players_pickup_must_be_readied(long weapon_index) {
+    return units_pickup_weapon_must_be_readied(weapon_index);
+}
+
+static __forceinline bool players_pickup_support_weapon(long weapon_index) {
+    return weapon_is_support_weapon(weapon_index);
+}
+
+// @source source/items/weapons.cpp|bool weapon_counts_towards_inventory_limit(long weapon_index)|}
+
+static __forceinline bool players_pickup_counts(long weapon_index) {
+    return weapon_counts_towards_inventory_limit(weapon_index);
+}
+
+// @source source/items/weapons.cpp|bool weapon_is_age_based(long definition_index)|}
+static __forceinline bool units_pickup_weapon_is_age_based(long weapon_index) {
+    return weapon_is_age_based(weapon_get(weapon_index)->definition_index);
+}
+
+static bool game_engine_player_has_infinite_ammo(long weapon_index) {
+    return weapon_get(weapon_index)->unit_object_index!=NONE && g_ctx->infinite_ammo;
+}
+static s_weapon_magazine_definition *magazine_definition_get(weapon_definition *d, long) { return &d->mag0; }
+#define game_engine_player_has_infinite_ammo pickup_swap_bridge::game_engine_player_has_infinite_ammo
+// @source source/items/weapons.cpp|float weapon_get_age(long object_index)|}
+// @source source/items/weapons.cpp|bool weapon_has_infinite_ammo(long weapon_index)|}
+// @source source/items/weapons.cpp|bool weapon_can_be_fired(long weapon_index)|}
+// @source source/items/weapons.cpp|long weapon_get_rounds_inventory(long datum_index, long slot, bool exclude_linked)|}
+#undef game_engine_player_has_infinite_ammo
+static __forceinline float units_pickup_weapon_get_age(long weapon_index) {
+    return weapon_get_age(weapon_index);
+}
+
+static __forceinline long unit_inventory_try_get_weapon(long unit_index, short slot) {
+    unit_datum *u = unit_get(unit_index);
+    if (!u || slot < 0 || slot >= 4) return NONE;
+    return u->unit.weapon_object_indices[slot];
+}
+
+static __forceinline long unit_inventory_get_weapon_or_none(long unit_index, short slot) {
+    return unit_inventory_try_get_weapon(unit_index, slot);
+}
+
+static __forceinline unit_datum *players_pickup_outer_unit(long unit_index) {
+    return unit_get(unit_index);
+}
+
+static __forceinline unit_datum *players_approve_unit_get(long unit_index) {
+    return unit_get(unit_index);
+}
+
+static __forceinline long players_approve_unit_inventory_get_weapon(long unit_index, short slot) {
+    return unit_inventory_try_get_weapon(unit_index, slot);
+}
+
+static __forceinline bool player_interaction_exists(long, unsigned long type_mask,
+                                                    const s_player_interaction *interaction) {
+    if (!interaction || interaction->object_index < 0 || interaction->object_index >= 5) return false;
+    return (((1ul << g_ctx->headers[interaction->object_index].object_type) & type_mask) != 0);
+}
+
+static __forceinline bool unit_can_use_weapon_in_seat(long, long, long weapon_index) {
+    if (weapon_index < 0 || weapon_index >= BridgeContext::k_weapon_count) return false;
+    return g_ctx->can_use[weapon_index];
+}
+
+static __forceinline bool flag_test(unsigned short flags, long bit) {
+    return ((flags >> bit) & 1u) != 0;
+}
+
+static __forceinline bool weapon_actions_seat_flag_test(unsigned long flags, long bit) {
+    return ((flags >> bit) & 1ul) != 0;
+}
+
+static __forceinline long weapon_actions_inventory_get_weapon(long unit_index, short slot) {
+    return unit_inventory_try_get_weapon(unit_index, slot);
+}
+
+static __forceinline s_weapon_action_block *weapon_actions_header_block_get(unit_datum *u) {
+    return &u->action_block;
+}
+
+static __forceinline bool weapon_actions_unit_acceleration_prevent_action(long unit_index) {
+    return (unit_get(unit_index)->unit.unit_flags & (1ul << 24)) != 0;
+}
+
+static __forceinline bool weapon_actions_unit_can_use_weapon(long unit_index, long weapon_index) {
+    return ::unit_can_use_weapon_in_seat(unit_index, -1, weapon_index);
+}
+
+static __forceinline bool weapon_actions_unit_is_dual_wielding(long unit_index) {
+    unit_datum *u = unit_get(unit_index);
+    return u->unit.current_weapon_indices[0] != -1 && u->unit.current_weapon_indices[1] != -1;
+}
+
+static __forceinline bool unit_weapon_in_overheated_loop(long unit_index, long weapon_slot) {
+    unit_datum *u = unit_get(unit_index);
+    long idx = u->unit.current_weapon_indices[weapon_slot];
+    if (idx != -1) {
+        long w = u->unit.weapon_object_indices[idx];
+        if (w != -1) {
+            unsigned short flags = weapon_get(w)->flags;
+            return flag_test(flags, 1) && !flag_test(flags, 2);
+        }
+    }
+    return false;
+}
+
+static __forceinline void first_person_weapon_handle_message(long, long, e_unit_messages message, long hand) {
+    if (g_ctx->out && g_ctx->out->fp_message_count < 8) {
+        int i = g_ctx->out->fp_message_count++;
+        g_ctx->out->fp_messages[i] = (int)message;
+        g_ctx->out->fp_message_hands[i] = (int)hand;
+    }
+}
+
+static __forceinline void unit_action_send_message_to_first_person(long unit_index, e_unit_messages message) {
+    long hand = (message == _unit_message_ready_secondary ||
+                 message == _unit_message_put_away_secondary ||
+                 message == _unit_message_ready_overheated_secondary ||
+                 message == _unit_message_put_away_end_secondary) ? 1 : 0;
+    long current = unit_get(unit_index)->unit.current_weapon_indices[hand];
+    long weapon_index = current != -1 ? unit_get(unit_index)->unit.weapon_object_indices[current] : -1;
+    first_person_weapon_handle_message(unit_index, weapon_index, message, hand);
+}
+
+static __forceinline void weapon_reset(long weapon_index) {
+    weapon_datum *w = weapon_get(weapon_index);
+    if (w) w->control_flags = 0;
+}
+
+static __forceinline void weapon_actions_weapon_unready(long weapon_index) {
+    weapon_datum *w = weapon_get(weapon_index);
+    if (w) {
+        w->control_flags = 0;
+        weapon_reset(weapon_index);
+    }
+}
+
+static __forceinline bool weapon_set_state(long weapon_index, long state, bool) {
+    weapon_datum *w = weapon_get(weapon_index);
+    if (!w) return false;
+    w->weapon_state = (short)state;
+    return true;
+}
+
+static __forceinline void weapon_effect_new(long, long, long, float, float) {}
+static __forceinline void damage_effect_new_on_weapon(long, long) {}
+static __forceinline void weapon_trigger_recover(long, short, bool) {}
+static __forceinline void weapon_barrel_recover(long, short, bool) {}
+static __forceinline void weapon_interrupt_reload(long, bool) {}
+static __forceinline bool weapon_can_be_stowed(long weapon_index, long) {
+    return !weapon_is_support_weapon(weapon_index);
+}
+static __forceinline void weapon_stow(long weapon_index, long) {
+    if (weapon_datum *w = weapon_get(weapon_index)) w->owner_relation = 3;
+}
+static __forceinline void item_hide_inventory(long weapon_index) {
+    if (weapon_datum *w = weapon_get(weapon_index)) w->owner_relation = 2;
+}
+static __forceinline void item_show_inventory_unattached(long weapon_index, long) {
+    if (weapon_datum *w = weapon_get(weapon_index)) w->owner_relation = 3;
+}
+static __forceinline void unit_show_weapon_from_inventory(long weapon_index, long, e_unit_hand) {
+    if (weapon_datum *w = weapon_get(weapon_index)) w->owner_relation = 1;
+}
+static __forceinline void object_detach(long weapon_index) {
+    if (weapon_datum *w = weapon_get(weapon_index)) w->object.parent_object_index = NONE;
+}
+static __forceinline void unit_delete_all_weapons(long unit_index) {
+    unit_datum *u = unit_get(unit_index);
+    for (long i = 0; i < 4; ++i) u->unit.weapon_object_indices[i] = NONE;
+    u->unit.current_weapon_indices[0] = NONE;
+    u->unit.current_weapon_indices[1] = NONE;
+    u->unit.desired_weapon_indices[0] = NONE;
+    u->unit.desired_weapon_indices[1] = NONE;
+}
+static __forceinline void unit_inventory_cycle_weapon_set_identifier(long) {}
+static __forceinline void simulation_action_pickup_weapon(long, long, long) {}
+static __forceinline void simulation_request_drop_weapon(long, short) {}
+static __forceinline void unit_generate_pickup_weapon_event(long, long) {}
+static __forceinline void units_swap_weapons_begin(long) {}
+static __forceinline void units_swap_weapons_end(long) {}
+static __forceinline bool unit_animation_test_weapon(long, long, long, long, bool) { return true; }
+static __forceinline void unit_animation_set_weapon(long, long, long, bool) {}
+static __forceinline void unit_action_weapon_set_unarmed_animation(long, bool) {}
+static __forceinline void weapon_actions_aim_assist_clear(s_aim_assist_targeting_result *r) {
+    r->target_object_index = -1;
+    r->model_target = -1;
+    r->target_player_index = -1;
+}
+static __forceinline item_datum *weapon_actions_ready_weapon_get(long weapon_index) {
+    return (item_datum *)object_get(weapon_index);
+}
+static __forceinline long weapon_actions_desired_ready_weapon_get(long unit_index, long inventory_index) {
+    unit_datum *u = unit_get(unit_index);
+    if (inventory_index == -1) return -1;
+    for (long hand = 0; hand < 2; ++hand) {
+        if (u->unit.current_weapon_indices[hand] == inventory_index) return -1;
+    }
+    return u->unit.weapon_object_indices[inventory_index];
+}
+static __forceinline void weapon_actions_inventory_stow(long unit_index) {
+    long newest_time = (-2147483647 - 1);
+    long stow_weapon = -1;
+    unit_datum *u = unit_get(unit_index);
+    for (long i = 0; i < NUMBEROF(u->unit.weapon_object_indices); ++i) {
+        long w = u->unit.weapon_object_indices[i];
+        long t = u->unit.weapon_ages[i];
+        if (w != -1 && weapon_actions_ready_weapon_get(w)->owner_relation != 1 && newest_time < t) {
+            newest_time = t;
+            stow_weapon = w;
+        }
+    }
+    if (stow_weapon != -1 && weapon_can_be_stowed(stow_weapon, unit_index) &&
+        weapon_actions_ready_weapon_get(stow_weapon)->owner_relation != 3) {
+        item_show_inventory_unattached(stow_weapon, unit_index);
+        weapon_stow(stow_weapon, unit_index);
+    }
+    for (long i = 0; i < NUMBEROF(u->unit.weapon_object_indices); ++i) {
+        long w = u->unit.weapon_object_indices[i];
+        if (w != -1 && w != stow_weapon && weapon_actions_ready_weapon_get(w)->owner_relation == 3)
+            item_hide_inventory(w);
+    }
+}
+
+static __forceinline short units_inventory_get_free_index(long unit_index) {
+    unit_datum *u = unit_get(unit_index);
+    for (long i = 0; i < 4; ++i) {
+        if (u->unit.weapon_object_indices[i] == NONE) return (short)i;
+    }
+    return NONE;
+}
+
+static __forceinline void units_player_handle_weapon_put_away(long player_index, short) {
+    long control_index = player_mapping_globals->player_input_user_mapping[datum_index_to_absolute_index(player_index)];
+    if (control_index != NONE) {
+        s_player_control_user_state *control = &player_control_globals->users[control_index];
+        if (control->switch_weapon_held) control->switch_weapon_consumed = true;
+        control->action.weapons.set_identifier = NONE;
+    }
+}
+
+// Carried objects have no Havok bodies. Detached bodies are created awake.
+static void object_wake(long) {}
+// @source source/items/weapons.cpp|void weapon_steal_goodies(long weapon_index, long victim_weapon_index)|}
+static void tracked_transfer(long dst, long src) {
+    if (g_ctx->out) g_ctx->out->stole_goodies=1;
+    weapon_steal_goodies(dst,src);
+}
+#define weapon_steal_goodies tracked_transfer
+
+static __forceinline void unit_inventory_set_weapon_index(long unit_index, short inventory_index, long object_index,
+                                                          e_unit_drop_type drop_type) {
+    unit_datum *u = unit_get(unit_index);
+    long prev = u->unit.weapon_object_indices[inventory_index];
+    if (object_index == NONE && prev != NONE) {
+        weapon_datum *w = weapon_get(prev);
+        w->unit_object_index = NONE;
+        w->owner_relation = 0;
+        w->object.parent_object_index = NONE;
+        if (auto *loot=g_ctx->loot) {
+            loot->push({int(prev),int(drop_type),w->magazines[0].rounds_loaded,
+                        w->magazines[0].rounds_inventory,w->age});
+        }
+        if (g_ctx->out && g_ctx->out->dropped_count < 3) {
+            int k = g_ctx->out->dropped_count++;
+            g_ctx->out->dropped_sources[k] = (int)prev;
+            g_ctx->out->dropped_def_ids[k] = (int)w->definition_index;
+            g_ctx->out->dropped_drop_types[k] = (int)drop_type;
+            g_ctx->out->dropped_rounds_loaded[k] = w->magazines[0].rounds_loaded;
+            g_ctx->out->dropped_rounds_inventory[k] = w->magazines[0].rounds_inventory;
+            g_ctx->out->dropped_age[k] = w->age;
+        }
+    }
+    u->unit.weapon_object_indices[inventory_index] = object_index;
+    if (object_index != NONE) {
+        weapon_datum *w = weapon_get(object_index);
+        w->unit_object_index = unit_index;
+        w->owner_relation = 2;
+        w->object.parent_object_index = unit_index;
+    }
+}
+
+static __forceinline int weapon_actions_invalid_controller(long idx) {
+    return (idx < 0 || idx >= 4) ? 1 : 0;
+}
+
+static __forceinline bool player_iterate_output_users(player_iterator *it) {
+    if (it->player_index == NONE) return false;
+    if (it->controller_index == NONE) {
+        it->controller_index = 0;
+        return true;
+    }
+    return false;
+}
+
+static __forceinline void unit_unzoom_impl(long, bool) {
+    if (g_ctx->out) g_ctx->out->unzoomed = 1;
+}
+
+static __forceinline void unit_unzoom(long unit_index, bool immediate) {
+    unit_unzoom_impl(unit_index, immediate);
+}
+
+static __forceinline void chud_messaging_post_impl(long, long, e_chud_message_context) {
+    if (g_ctx->out) g_ctx->out->chud_picked_up = 1;
+}
+
+#define units_action_request_new(request, request_type) \
+    (memset((request), 0, sizeof(*(request))), (request)->type = (request_type))
+
+// Motor task & channel helpers needed by motor_animation.cpp & motor_system.cpp.
+static __forceinline s_motor_task_block *motor_animation_tasks_get(unit_datum *u) {
+    return &u->task_block;
+}
+
+static __forceinline c_animation_channel *motor_animation_resource_get_channel(long, e_motor_resource resource) {
+    return &g_ctx->channels[(long)resource];
+}
+
+static __forceinline c_animation_channel *motor_animation_task_get_channel(long object_index, c_motor_task *task) {
+    s_motor_task_block *tasks = motor_animation_tasks_get(unit_get(object_index));
+    for (short i = 0; i < 4; ++i) {
+        if (&tasks->tasks[i] == task) return &g_ctx->channels[i];
+    }
+    return &g_ctx->channels[0];
+}
+
+static __forceinline c_motor_program_definition *debug_motor_program_definition_get(e_motor_program) {
+    return &g_ctx->program_def;
+}
+
+static __forceinline bool motor_system_task_program_default(c_motor_task *task) {
+    return task->valid() && task->task == _motor_task_default;
+}
+
+static const s_action_definition *action_get_definition(e_action action);
+
+// Forward declarations for mutually recursive original functions.
+bool action_submit(long index, const action_request *request);
+static bool action_submit_event(long index, long type);
+void motor_system_interrupted(long object_index, c_motor_task *task, bool reset_channel);
+bool motor_system_finished(long object_index, c_motor_task *task, c_animation_channel *channel);
+bool motor_task_allow(long object_index, e_action action, short resource_mask);
+void motor_task_interrupt(long object_index, short resource_mask, short allowed_resources);
+e_motor_result motor_system_submit(long unit_index, const c_motor_request *request);
+void unit_action_weapon_ready(long unit_index, long animation, bool immediate, bool force, bool primary);
+bool unit_action_weapon_put_away_submit(long unit_index, long action, bool immediate, bool simulated, bool flags,
+                                        bool primary);
+void unit_action_weapon_put_away_end(long unit_index, bool primary);
+bool unit_action_weapon_switch_submit(long unit_index, const action_request *request);
+void unit_action_weapon_switch_interrupt(long unit_index, e_action action);
+void unit_action_weapon_switch_finished(long unit_index, e_action action);
+bool unit_action_weapon_drop_submit(long unit_index, const action_request *request);
+bool unit_action_weapon_pickup_submit(long unit_index, const action_request *request);
+void player_approve_pickup_weapon(long player_index, long weapon_index,
+                                  unit_weapon_pickup_result *__restrict pickup_result);
+bool player_try_to_drop_weapon(long player_index, bool primary);
+bool player_try_to_swap_weapons(long player_index, bool primary, const s_player_interaction *interaction);
+bool unit_can_pickup_weapon(long unit_index, long weapon_index, e_weapon_addition_method mode,
+                            unit_weapon_pickup_result *__restrict result);
+bool unit_test_pickup_with_mode(long unit_index, struct unit_weapon_pickup_result const *pickup_result,
+                                enum e_weapon_addition_method _sym_p2, short *motor_resource_mask);
+bool unit_add_weapon_to_inventory(long unit_index, long object_index, e_weapon_addition_method addition_method);
+
+// Exact FP animation lookup backing weapon_get_deterministic_first_person_animation_duration_ticks.
+static const c_model_animation *weapon_get_deterministic_first_person_animation(long weapon_index, long animation, long *) {
+    if (weapon_index < 0 || weapon_index >= BridgeContext::k_weapon_count) return nullptr;
+    unit_datum *u = unit_get(BridgeContext::k_unit_index);
+    bool dual = (u->unit.current_weapon_indices[0] != -1 && u->unit.current_weapon_indices[1] != -1);
+    short frames = 0;
+    short kf4 = -1;
+    if (animation == 38) {
+        frames = dual ? g_ctx->fp_dual_ready_frames[weapon_index] : g_ctx->fp_ready_frames[weapon_index];
+        kf4 = dual ? g_ctx->fp_dual_ready_kf4[weapon_index] : g_ctx->fp_ready_kf4[weapon_index];
+    } else if (animation == _string_id_put_away) {
+        frames = dual ? g_ctx->fp_dual_put_away_frames[weapon_index] : g_ctx->fp_put_away_frames[weapon_index];
+        kf4 = dual ? g_ctx->fp_dual_put_away_kf4[weapon_index] : g_ctx->fp_put_away_kf4[weapon_index];
+    }
+    if (frames <= 0) return nullptr;
+    g_ctx->anim_scratch.frame_count = frames;
+    g_ctx->anim_scratch.kf4 = kf4;
+    g_ctx->anim_scratch.primary_kf = -1;
+    return &g_ctx->anim_scratch;
+}
+
+// @source source/interface/first_person_weapons.cpp|short weapon_get_deterministic_first_person_animation_duration_ticks(long weapon_index, long animation, short mode)|}
+
+// @source source/items/weapons.cpp|void weapon_ready(long weapon_index, bool skip_effects, bool instant)|}
+
+// @source source/items/weapons.cpp|bool weapon_put_away(long weapon_index, bool unused, bool force)|}
+
+// @source source/motor/motor_animation.cpp|void motor_interrupability(unsigned int unit_index, bool *__restrict current_empty, bool *__restrict valid)|}
+
+// @source source/motor/motor_animation.cpp|bool motor_animation_task_busy(long object_index, c_motor_task *task, e_motor_resource resource, bool first,|}
+
+typedef c_flags<e_action_interruption_context, unsigned short, 2> c_action_interruption_flags;
+
+// @source source/motor/motor_animation.cpp|static __forceinline bool motor_animation_action_allow_interruption(e_action action, e_action task_action,|}
+
+// @source source/motor/motor_animation.cpp|static __forceinline void motor_animation_get_interruption_context(long object_index, e_motor_resource resource,|}
+
+// @source source/motor/motor_animation.cpp|bool motor_task_allow(long object_index, e_action action, short resource_mask)|}
+
+// @source source/motor/motor_animation.cpp|void motor_task_interrupt(long object_index, short resource_mask, short allowed_resources)|}
+
+// @source source/motor/motor_system.cpp|void motor_system_interrupted(long object_index, c_motor_task *task, bool reset_channel)|}
+
+// @source source/motor/motor_system.cpp|bool motor_system_finished(long object_index, c_motor_task *task, c_animation_channel *channel)|}
+
+// @source source/units/units.cpp|long unit_get_current_backpack_weapon(long unit_index)|}
+
+// @source source/units/units.cpp|bool unit_test_pickup_with_mode(long unit_index, struct unit_weapon_pickup_result const *pickup_result,|}
+
+// @source source/units/units.cpp|bool unit_put_away_weapon(long unit_index, short weapon_set_index, bool flag)|}
+
+// @source source/units/units.cpp|short unit_weapon_next_index(long unit_index, long seat_label, short current_index, short direction)|}
+
+// @source source/units/units.cpp|void unit_inventory_drop_weapon(long unit_index, short inventory_index, e_unit_drop_type drop_type, bool p3)|}
+
+// @source source/game/players.cpp|void player_approve_pickup_weapon(long player_index, long weapon_index,|}
+
+// @source source/units/units.cpp|bool unit_can_pickup_weapon(long unit_index, long weapon_index, e_weapon_addition_method mode,|}
+
+// @source source/units/units.cpp|bool unit_add_weapon_to_inventory(long unit_index, long object_index, e_weapon_addition_method addition_method)|}
+
+// @source source/motor/weapon_actions.cpp|void unit_action_weapon_put_away_end(long unit_index, bool primary)|}
+
+// @source source/motor/weapon_actions.cpp|bool unit_action_weapon_switch_submit(long unit_index, const action_request *request)|}
+
+// @source source/motor/weapon_actions.cpp|void unit_action_weapon_switch_interrupt(long unit_index, e_action action)|}
+
+// @source source/motor/weapon_actions.cpp|void unit_action_weapon_switch_finished(long unit_index, e_action action)|}
+
+// @source source/motor/weapon_actions.cpp|bool unit_action_weapon_put_away_submit(long unit_index, long action, bool immediate, bool simulated, bool flags,|}
+
+// @source source/motor/weapon_actions.cpp|bool unit_action_weapon_drop_submit(long unit_index, const action_request *request)|}
+
+// @source source/motor/weapon_actions.cpp|bool unit_action_weapon_pickup_submit(long unit_index, const action_request *request)|}
+
+// @source source/motor/weapon_actions.cpp|void unit_action_weapon_ready(long unit_index, long animation, bool immediate, bool force, bool primary)|}
+
+// @source source/game/players.cpp|bool player_try_to_drop_weapon(long player_index, bool primary)|}
+
+// @source source/game/players.cpp|bool player_try_to_swap_weapons(long player_index, bool primary, const s_player_interaction *interaction)|}
+
+// @source source/game/players.cpp|static __forceinline void player_suppress_action(long player_index, long action_type)|}
+
+
+// Keep the original latches authoritative per player. A peer may be using a
+// different controller, or have no Pad object at all on this machine.
+struct player_action {
+    unsigned long flags;
+    unsigned short action_flags;
+};
+// @source source/game/players.cpp|void player_prepare_action(long player_index, struct player_action *action)|}
+
+static unit_datum *players_put_away_unit_get(long id) {return unit_get(id);}
+static void simulation_request_put_away_weapon(long,short) {}
+// @source source/game/players.cpp|static __forceinline long players_put_away_inventory_weapon(long unit_index, short inventory_index)|}
+#define unit_put_away_weapon pickup_swap_bridge::unit_put_away_weapon
+// @source source/game/players.cpp|bool player_try_to_put_away_weapon(long player_index, bool primary)|}
+#undef unit_put_away_weapon
+static long players_submit_unit_inventory_get_weapon(long id,short slot) {
+    return unit_inventory_get_weapon_or_none(id,slot);
+}
+// @source source/items/weapons.cpp|bool weapon_is_support_weapon_or_must_be_readied(long weapon_index)|}
+static void submit_switch_release(long player_index,long unit_index,player_action *action) {
+// @source source/game/players.cpp|if (TEST_BIT(action->action_flags, 11))|block
+}
+
+// The web switch bit already carries player_control's resolved switch edge.
+static short selected_slot(long id,unit_datum *unit) {
+    struct User {long unit_index; struct {struct {signed char weapon_indices[2];} weapons;} action;};
+    User state{id,{{{unit->unit.desired_weapon_indices[0],unit->unit.desired_weapon_indices[1]}}}};
+    auto user=&state;
+    struct {unsigned int control_flags;} input{1};
+#define PLAYER_CONTROL_TEST_BIT TEST_BIT
+// @source source/game/player_control.cpp|bool dual_wield = PLAYER_CONTROL_TEST_BIT(input.control_flags, 0);|long unit_index = user->unit_index;
+#undef PLAYER_CONTROL_TEST_BIT
+    return user->action.weapons.weapon_indices[0];
+}
+
+#undef weapon_steal_goodies
+static void record_interrupted_action(e_action a) {
+    if (!g_ctx->out) return;
+    if (a == _action_primary_weapon_switch || a == _action_secondary_weapon_switch)
+        g_ctx->out->interrupted_actions_mask |= (1 << 0);
+    else if (a >= _action_primary_weapon_primary_reload && a <= _action_secondary_weapon_secondary_reload)
+        g_ctx->out->interrupted_actions_mask |= (1 << 1);
+    else if (a == _action_grenade || a == _action_equipment)
+        g_ctx->out->interrupted_actions_mask |= (1 << 2);
+    else if (a == _action_melee_player)
+        g_ctx->out->interrupted_actions_mask |= (1 << 3);
+    else if (a != _action_none)
+        g_ctx->out->interrupted_actions_mask |= (1 << 4);
+}
+
+static void tracked_weapon_switch_interrupt(long unit_index, e_action action) {
+    record_interrupted_action(action);
+    unit_action_weapon_switch_interrupt(unit_index, action);
+}
+
+static void tracked_weapon_switch_finished(long unit_index, e_action action) {
+    if (g_ctx->out) g_ctx->out->switch_finished_count++;
+    unit_action_weapon_switch_finished(unit_index, action);
+}
+
+static void tracked_generic_interrupt(long, e_action action) {
+    record_interrupted_action(action);
+}
+
+static const s_action_definition k_def_pickup = {unit_action_weapon_pickup_submit, nullptr, nullptr, nullptr, nullptr};
+static const s_action_definition k_def_drop = {unit_action_weapon_drop_submit, nullptr, nullptr, nullptr, nullptr};
+static const s_action_definition k_def_switch = {
+    unit_action_weapon_switch_submit, nullptr, nullptr, tracked_weapon_switch_finished, tracked_weapon_switch_interrupt};
+static const s_action_definition k_def_interruptible = {nullptr, nullptr, nullptr, nullptr, tracked_generic_interrupt};
+static const s_action_definition k_def_none = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+static const s_action_definition *action_get_definition(e_action action) {
+    switch (action) {
+    case _action_weapon_pickup:
+        return &k_def_pickup;
+    case _action_primary_weapon_drop:
+    case _action_secondary_weapon_drop:
+        return &k_def_drop;
+    case _action_primary_weapon_switch:
+    case _action_secondary_weapon_switch:
+        return &k_def_switch;
+    case _action_grenade:
+    case _action_equipment:
+    case _action_melee_player:
+    case _action_primary_weapon_primary_reload:
+    case _action_primary_weapon_secondary_reload:
+    case _action_secondary_weapon_primary_reload:
+    case _action_secondary_weapon_secondary_reload:
+        return &k_def_interruptible;
+    default:
+        return &k_def_none;
+    }
+}
+
+bool action_submit(long index, const action_request *request) {
+    const s_action_definition *handler = action_get_definition((e_action)request->type);
+    if (handler && handler->submit) {
+        if (request->type == _action_weapon_pickup && g_ctx->out) {
+            g_ctx->out->pickup_method = (int)request->mode;
+            unit_weapon_pickup_result p{};
+            short mask = 0;
+            if (unit_can_pickup_weapon(index, request->weapon, (e_weapon_addition_method)request->mode, &p) &&
+                unit_test_pickup_with_mode(index, &p, (e_weapon_addition_method)request->mode, &mask)) {
+                g_ctx->out->pickup_resource_mask = mask;
+                if (!motor_task_allow(index, _action_weapon_pickup, mask)) {
+                    g_ctx->out->blocked_by_motor = 1;
+                }
+            }
+        }
+        bool ok = handler->submit(index, request);
+        if ((request->type == _action_primary_weapon_drop || request->type == _action_secondary_weapon_drop) &&
+            ok && g_ctx->out && g_ctx->out->dropped_count > 0) {
+            bool primary = request->type == _action_primary_weapon_drop;
+            g_ctx->out->dropped_thrown[g_ctx->out->dropped_count - 1] = primary ? (!request->immediate ? 1 : 0) : 0;
+        }
+        return ok;
+    }
+    return false;
+}
+
+static bool action_submit_event(long index, long type) {
+    action_request req;
+    memset(&req, 0, sizeof(req));
+    req.type = type;
+    return action_submit(index, &req);
+}
+
+// Weapon animation task submission matching motor_tasks_common.cpp::weapon_animation_submit
+// + motor_animation.cpp::motor_task_start_animation on weapon resources 2 & 3.
+e_motor_result motor_system_submit(long unit_index, const c_motor_request *request) {
+    if (!request || !request->m_valid || request->m_task != _motor_task_weapon_animation)
+        return _motor_result_failed;
+    long hand = (request->config == 3) ? 1 : 0;
+    e_motor_resource res = (hand == 0) ? _motor_resource_2 : _motor_resource_3;
+    short mask = (short)(1 << (long)res);
+    if (!request->m_force && !motor_task_allow(unit_index, request->action, mask))
+        return _motor_result_failed;
+
+    unit_datum *u = unit_get(unit_index);
+    long slot = u->unit.current_weapon_indices[hand];
+    long widx = (slot != -1) ? u->unit.weapon_object_indices[slot] : -1;
+    bool dual = (u->unit.current_weapon_indices[0] != -1 && u->unit.current_weapon_indices[1] != -1);
+
+    short frames = 0;
+    if (widx >= 0 && widx < BridgeContext::k_weapon_count) {
+        if (request->animation == 39 || request->animation == 467) {
+            frames = dual ? g_ctx->tp_dual_put_away_frames[widx] : g_ctx->tp_put_away_frames[widx];
+        } else if (request->animation == 38 || request->animation == 465 || request->animation == 114 || request->animation == 466) {
+            frames = dual ? g_ctx->tp_dual_ready_frames[widx] : g_ctx->tp_ready_frames[widx];
+        }
+    }
+    if (frames <= 0)
+        return _motor_result_failed;
+
+    // motor_task_new interrupts conflicting tasks, then binds resource 2 or 3.
+    s_motor_task_block *tasks = motor_animation_tasks_get(u);
+    for (short i = 0; i < 4; ++i) {
+        c_motor_task *t = &tasks->tasks[i];
+        if (t->valid() && t->conflicts(mask)) {
+            motor_system_interrupted(unit_index, t, i != (short)res);
+        }
+    }
+    c_animation_channel *ch = motor_animation_resource_get_channel(unit_index, res);
+    ch->m_definition_index = request->animation;
+    ch->m_frame = 0;
+    ch->m_frame_count = frames;
+    ch->m_past_event_flags = 0;
+    ch->m_state_flags = 0;
+    tasks->tasks[(long)res].set(_motor_task_weapon_animation, request->action, _motor_program_ground, mask);
+    if (g_ctx->out) {
+        g_ctx->out->tp_anim_submitted_hand[hand] = (int)request->animation;
+        g_ctx->out->tp_anim_action_hand[hand] = (int)request->action;
+    }
+    return _motor_result_success;
+}
+
+static void load_state(const PickupSwapState *st, PickupSwapResult *out) {
+    memset(g_ctx, 0, sizeof(*g_ctx));
+    g_ctx->out = out;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->pickup_method = NONE;
+        out->tp_anim_submitted_hand[0] = NONE;
+        out->tp_anim_submitted_hand[1] = NONE;
+        out->tp_anim_action_hand[0] = NONE;
+        out->tp_anim_action_hand[1] = NONE;
+    }
+
+    game_time_globals = &g_ctx->time_globals;
+    game_globals = &g_ctx->g_globals;
+    player_control_globals = &g_ctx->control_globals;
+    player_mapping_globals = &g_ctx->mapping_globals;
+    players_globals = &g_ctx->players_g;
+
+    g_ctx->time_globals.time = st->game_time;
+    g_ctx->time_globals.ticks_per_second = 30;
+    g_ctx->g_globals.options.game_mode = st->is_multiplayer ? 2 : 1;
+    g_ctx->is_predicted = st->is_predicted != 0;
+    g_ctx->infinite_ammo = st->infinite_ammo != 0;
+    g_ctx->weapon_pickup_allowed = st->weapon_pickup_allowed != 0;
+
+    g_ctx->mapping_globals.local_player_count = 1;
+    for (long i = 0; i < 16; ++i) g_ctx->mapping_globals.player_input_user_mapping[i] = NONE;
+    g_ctx->mapping_globals.player_input_user_mapping[0] = 0;
+    g_ctx->control_globals.users[0].switch_weapon_held = st->switch_weapon_held != 0;
+    g_ctx->control_globals.users[0].switch_weapon_consumed = st->switch_weapon_consumed != 0;
+    g_ctx->control_globals.users[0].action.weapons.set_identifier = 0;
+
+    g_ctx->player.unit_index = BridgeContext::k_unit_index;
+    g_ctx->player.flags = st->player_flags;
+
+    unit_datum &u = g_ctx->unit_obj;
+    u.object.object_type = 0;
+    u.object.parent_object_index = st->in_vehicle ? 99 : NONE;
+    u.unit.player_index = 0;
+    u.unit.actor_index = NONE;
+    u.unit.actor = NONE;
+    u.unit.parent_seat_index = st->in_vehicle ? 0 : NONE;
+    u.unit.unit_flags = st->unit_accel_prevents_action ? (1ul << 24) : 0;
+    u.unit.current_weapon_indices[0] = st->current_weapon[0];
+    u.unit.current_weapon_indices[1] = st->current_weapon[1];
+    u.unit.desired_weapon_indices[0] = st->desired_weapon[0];
+    u.unit.desired_weapon_indices[1] = st->desired_weapon[1];
+
+    g_ctx->headers[BridgeContext::k_unit_index].object_type = 0;
+    g_ctx->headers[BridgeContext::k_unit_index].datum = &u;
+    g_ctx->headers[BridgeContext::k_unit_index].object = &u;
+
+    for (long i = 0; i < 4; ++i) {
+        u.unit.weapon_object_indices[i] = st->slots[i].valid ? i : NONE;
+        u.unit.weapon_ages[i] = st->slots[i].weapon_age_tick;
+    }
+
+    for (long i = 0; i < BridgeContext::k_weapon_count; ++i) {
+        const PickupWeaponSlot &src = st->slots[i];
+        weapon_datum &w = g_ctx->weapon_objs[i];
+        weapon_definition &d = g_ctx->weapon_defs[i];
+        w.slot_index = i;
+        w.actor_index = NONE;
+        w.object.object_type = 2; // _object_type_weapon (mask 1<<2 == 4)
+        w.object.definition_index = src.valid ? src.definition_id : NONE;
+        w.definition_index = src.valid ? src.definition_id : NONE;
+        w.object.parent_object_index = src.parent_unit >= 0 ? BridgeContext::k_unit_index : NONE;
+        w.unit_object_index = src.parent_unit >= 0 ? BridgeContext::k_unit_index : NONE;
+        w.owner_relation = src.owner_relation;
+        w.flags = src.runtime_flags;
+        w.ready_ticks = src.ready_ticks;
+        w.turn_on_timer = src.turn_on_timer;
+        w.ready_for_use_timer = src.ready_for_use_timer;
+        w.weapon_state = src.weapon_state;
+        w.age = src.age;
+        w.magazines[0].rounds_loaded = (short)src.rounds_loaded;
+        w.magazines[0].rounds_inventory = (short)src.rounds_inventory;
+
+        d.item.picked_up_message = 1;
+        d.flags = src.weapon_flags;
+        d.ammunition_weapon_definition_index = src.ammo_definition_id;
+        d.animation_weapon_class = 0;
+        d.animation_weapon_type = 0;
+        d.ready_duration = src.ready_duration_s;
+        d.ready_duration_b = src.ready_duration_b_s;
+        d.ready_effect = NONE;
+        d.ready_damage_effect = NONE;
+        d.trigger_count = 0;
+        d.barrel_count = 2;
+        d.reload_interrupt_mode = src.weapon_type;
+        w.barrels[1].value=src.active_shots;
+        d.barrels[1].heat_recovery_threshold=src.barrel_heat;
+        d.mag0.rounds_loaded_maximum=(short)(src.mag_total_max-src.mag_inventory_max);
+        d.barrels[0].amount_a = src.barrel_age;
+        d.mag0.rounds_inventory_maximum = (short)src.mag_inventory_max;
+        d.mag0.rounds_total_maximum = (short)src.mag_total_max;
+        d.magazines.s_tag_block::count = src.has_magazine ? 1 : 0;
+        d.magazines.address = &d.mag0;
+
+        g_ctx->can_use[i] = src.can_use_in_seat != 0;
+        g_ctx->fp_ready_frames[i] = src.fp_ready_frames;
+        g_ctx->fp_ready_kf4[i] = src.fp_ready_kf4;
+        g_ctx->fp_dual_ready_frames[i] = src.fp_dual_ready_frames;
+        g_ctx->fp_dual_ready_kf4[i] = src.fp_dual_ready_kf4;
+        g_ctx->fp_put_away_frames[i] = src.fp_put_away_frames;
+        g_ctx->fp_put_away_kf4[i] = src.fp_put_away_kf4;
+        g_ctx->fp_dual_put_away_frames[i] = src.fp_dual_put_away_frames;
+        g_ctx->fp_dual_put_away_kf4[i] = src.fp_dual_put_away_kf4;
+        g_ctx->tp_put_away_frames[i] = src.tp_put_away_frames;
+        g_ctx->tp_dual_put_away_frames[i] = src.tp_dual_put_away_frames;
+        g_ctx->tp_ready_frames[i] = src.tp_ready_frames;
+        g_ctx->tp_dual_ready_frames[i] = src.tp_dual_ready_frames;
+
+        g_ctx->headers[i].object_type = src.valid ? 2 : 255;
+        g_ctx->headers[i].datum = src.valid ? (void *)&w : nullptr;
+        g_ctx->headers[i].object = src.valid ? (void *)&w : nullptr;
+    }
+
+    for (long i = 0; i < 4; ++i) {
+        const PickupMotorTask &mt = st->tasks[i];
+        c_motor_task &t = u.task_block.tasks[i];
+        if (mt.valid) {
+            t.task = (e_motor_task)mt.task_type;
+            t.action = (e_action)mt.action;
+            t.program = _motor_program_ground;
+            t.interrupted = mt.interrupted;
+            t.resources = mt.resources;
+        } else {
+            t.clear();
+        }
+        c_animation_channel &ch = g_ctx->channels[i];
+        ch.m_definition_index = mt.anim_id;
+        ch.m_frame = mt.frame;
+        ch.m_frame_count = mt.frame_count;
+        ch.m_past_event_flags = mt.past_event_flags;
+        ch.m_state_flags = 0;
+    }
+}
+
+static void save_state(PickupSwapState *st) {
+    unit_datum &u = g_ctx->unit_obj;
+    st->game_time = (int)g_ctx->time_globals.time;
+    st->player_flags = (unsigned int)g_ctx->player.flags;
+    st->switch_weapon_held = g_ctx->control_globals.users[0].switch_weapon_held ? 1 : 0;
+    st->switch_weapon_consumed = g_ctx->control_globals.users[0].switch_weapon_consumed ? 1 : 0;
+    st->current_weapon[0] = u.unit.current_weapon_indices[0];
+    st->current_weapon[1] = u.unit.current_weapon_indices[1];
+    st->desired_weapon[0] = u.unit.desired_weapon_indices[0];
+    st->desired_weapon[1] = u.unit.desired_weapon_indices[1];
+
+    // Remap inventory slots 0..3 back into PickupSwapState::slots[0..3] while preserving ground slot 4.
+    PickupWeaponSlot orig[5];
+    for (long i = 0; i < 5; ++i) orig[i] = st->slots[i];
+
+    for (long i = 0; i < 4; ++i) {
+        long widx = u.unit.weapon_object_indices[i];
+        if (g_ctx->out) g_ctx->out->slot_sources[i] = (int)widx;
+        if (widx >= 0 && widx < BridgeContext::k_weapon_count) {
+            st->slots[i] = orig[widx];
+            weapon_datum &w = g_ctx->weapon_objs[widx];
+            st->slots[i].valid = 1;
+            st->slots[i].rounds_loaded = w.magazines[0].rounds_loaded;
+            st->slots[i].rounds_inventory = w.magazines[0].rounds_inventory;
+            st->slots[i].age = w.age;
+            st->slots[i].ready_ticks = w.ready_ticks;
+            st->slots[i].turn_on_timer = w.turn_on_timer;
+            st->slots[i].ready_for_use_timer = w.ready_for_use_timer;
+            st->slots[i].runtime_flags = w.flags;
+            st->slots[i].weapon_state = w.weapon_state;
+            st->slots[i].owner_relation = (int)w.owner_relation;
+            st->slots[i].parent_unit = w.unit_object_index >= 0 ? 0 : -1;
+            st->slots[i].weapon_age_tick = (int)u.unit.weapon_ages[i];
+        } else {
+            memset(&st->slots[i], 0, sizeof(st->slots[i]));
+            st->slots[i].definition_id = NONE;
+            st->slots[i].ammo_definition_id = NONE;
+            st->slots[i].parent_unit = NONE;
+        }
+    }
+
+    // Slot 4 stays valid only if the ground weapon was NOT moved into inventory.
+    bool slot4_taken = false;
+    for (long i = 0; i < 4; ++i) {
+        if (u.unit.weapon_object_indices[i] == 4) slot4_taken = true;
+    }
+    if (slot4_taken) {
+        st->slots[4].valid = 0;
+        st->slots[4].parent_unit = 0;
+    } else if (st->slots[4].valid) {
+        weapon_datum &w = g_ctx->weapon_objs[4];
+        st->slots[4].rounds_loaded = w.magazines[0].rounds_loaded;
+        st->slots[4].rounds_inventory = w.magazines[0].rounds_inventory;
+        st->slots[4].age = w.age;
+        st->slots[4].ready_ticks = w.ready_ticks;
+        st->slots[4].owner_relation = (int)w.owner_relation;
+        st->slots[4].parent_unit = w.unit_object_index >= 0 ? 0 : -1;
+    }
+
+    for (long i = 0; i < 4; ++i) {
+        c_motor_task &t = u.task_block.tasks[i];
+        c_animation_channel &ch = g_ctx->channels[i];
+        PickupMotorTask &dst = st->tasks[i];
+        dst.valid = t.valid() ? 1 : 0;
+        dst.task_type = (int)t.task;
+        dst.action = (int)t.action;
+        dst.resources = t.resources;
+        dst.interrupted = t.interrupted;
+        dst.anim_id = (int)ch.m_definition_index;
+        dst.frame = ch.m_frame;
+        dst.frame_count = ch.m_frame_count;
+        dst.past_event_flags = ch.m_past_event_flags;
+    }
+}
+
+// game_engine.cpp::game_engine_multiplayer_weapon_reset removes the
+// objective from whichever inventory slot actually holds it.
+// @source source/units/units.cpp|extern "C" void unit_force_drop_inventory_weapon(long unit_index, long weapon_index, bool unknown, long zero)|}
+} // namespace pickup_swap_bridge
+
+
+// A transient equipment object carries its grenade palette index. Allocate
+// a world handle in Rust only for objects that actually leave the inventory.
+struct DeathPlacement { long index; };
+static long h3_death_object_new(DeathPlacement *placement) {return placement->index;}
+static void h3_death_reconnect(long) {} // Havok attaches the released item on insertion.
+static void h3_death_sim_update(long,long) {} // Both peers consume the same tick.
+#pragma push_macro("object_new")
+#pragma push_macro("object_reconnect_to_physics")
+#pragma push_macro("simulation_action_object_update")
+#define object_new h3_death_object_new
+#define object_reconnect_to_physics h3_death_reconnect
+#define simulation_action_object_update h3_death_sim_update
+
+namespace pickup_swap_bridge {
+struct DeathInventory {
+    // The host supplies a single charge for held, unused equipment and
+    // separate palette entries for the four grenade definitions.
+    struct s_grenade_definition { struct {long index;} equipment; };
+    struct s_game_globals {
+        struct {
+            s_grenade_definition data[4];
+            long count() const {return 4;}
+            s_grenade_definition &operator[](long i) {return data[i];}
+        } grenades;
+    } globals;
+    s_game_globals *global_game_globals=&globals;
+    unit_datum equipment_obj{};
+    int charges;
+    static constexpr long equipment_id=6, grenade_id=7;
+    unit_datum *unit_get(long index) {
+        return index==equipment_id ? &equipment_obj : pickup_swap_bridge::unit_get(index);
+    }
+    long equipment_remaining_charges(long) const {return charges;}
+    void unit_delete_current_equipment(long index) {
+        unit_get(index)->unit.equipment_object_index=NONE;
+    }
+    bool game_is_predicted() const {return game_simulation::game_is_predicted();}
+    using object_placement_data=DeathPlacement;
+    static void object_placement_data_new(DeathPlacement *p,long def,long,long) {p->index=def;}
+    static void units_add_item_to_inventory(long,long) {}
+    static void unit_drop_item(long,long index,e_unit_drop_type type) {
+        g_ctx->loot->push({int(index-equipment_id+4),int(type),0,0,0});
+    }
+// @source source/units/units.cpp|void unit_drop_current_equipment(long unit_index)|}
+// @source source/units/units.cpp|void unit_drop_grenades(long unit_index)|}
+
+    void died(long unit_index,bool force_weapon_drop) {
+        auto *unit=unit_get(unit_index);
+// @source source/units/units.cpp|unit_datum *drop_unit = unit_get(unit_index);|c_motor_task *task;
+    }
+};
+extern "C" int h3_pickup_unit_died(const PickupSwapState *st, int equipment_charges,
+                                    const int *grenades, DeathDrop *items, int capacity) {
+    PickupSwapResult out{};
+    load_state(st, &out);
+    DeathLoot drops{items,capacity,0};
+    g_ctx->loot=&drops;
+    auto *unit=unit_get(BridgeContext::k_unit_index);
+    DeathInventory inventory{};
+    inventory.charges=equipment_charges;
+    unit->unit.equipment_object_index=equipment_charges<0?NONE:DeathInventory::equipment_id;
+    for (int i=0;i<4;++i) {
+        inventory.globals.grenades[i].equipment.index=DeathInventory::grenade_id+i;
+        unit->unit.grenade_counts[i]=grenades[i];
+    }
+    // Synchronous clients execute the authoritative inventory operation too.
+    game_globals->options.game_simulation=st->is_predicted ? 4 : 2;
+    // No pending death-ping channel in this host. weapon_change_ticks
+    // remains zero until actions.cpp unit_action_ping_submit sets one.
+    inventory.died(BridgeContext::k_unit_index,false);
+    g_ctx->loot=nullptr;
+    g_ctx->out=nullptr;
+    return drops.count;
+}
+
+// source/items/items.cpp::item_in_unit_inventory, non-scenario MP items.
+extern "C" int h3_pickup_loose_ticks(int rate) {
+    int result=0;
+    auto game_seconds_to_ticks_round=[&](float seconds){return int(seconds*rate+0.5f);};
+    auto object_set_garbage=[&](int,bool,int ticks){ result=ticks; };
+    const int item_index=0;
+// @source source/items/items.cpp|object_set_garbage(item_index, true, game_seconds_to_ticks_round(30.0f));|;
+    return result;
+}
+}
+#pragma pop_macro("simulation_action_object_update")
+#pragma pop_macro("object_reconnect_to_physics")
+#pragma pop_macro("object_new")
+
+// Global-scope forwarders for exact `::` qualified calls inside imported @source routines.
+static bool unit_can_use_weapon_in_seat(long unit_index, long seat_label, long weapon_index) {
+    return pickup_swap_bridge::unit_can_use_weapon_in_seat(unit_index, seat_label, weapon_index);
+}
+static bool unit_can_pickup_weapon(long unit_index, long weapon_index,
+                                   pickup_swap_bridge::e_weapon_addition_method mode,
+                                   pickup_swap_bridge::unit_weapon_pickup_result *__restrict result) {
+    return pickup_swap_bridge::unit_can_pickup_weapon(unit_index, weapon_index, mode, result);
+}
+static bool unit_test_pickup_with_mode(long unit_index,
+                                       pickup_swap_bridge::unit_weapon_pickup_result const *pickup_result,
+                                       pickup_swap_bridge::e_weapon_addition_method mode,
+                                       short *motor_resource_mask) {
+    return pickup_swap_bridge::unit_test_pickup_with_mode(unit_index, pickup_result, mode, motor_resource_mask);
+}
+static bool unit_add_weapon_to_inventory(long unit_index, long object_index,
+                                         pickup_swap_bridge::e_weapon_addition_method addition_method) {
+    return pickup_swap_bridge::unit_add_weapon_to_inventory(unit_index, object_index, addition_method);
+}
+static void unit_unzoom(long unit_index, bool immediate) {
+    pickup_swap_bridge::unit_unzoom_impl(unit_index, immediate);
+}
+static bool action_submit(long index, const pickup_swap_bridge::action_request *request) {
+    return pickup_swap_bridge::action_submit(index, request);
+}
+static void chud_messaging_post(long controller_index, long message,
+                                pickup_swap_bridge::e_chud_message_context context) {
+    pickup_swap_bridge::chud_messaging_post_impl(controller_index, message, context);
+}
+
+extern "C" {
+
+int h3_pickup_try_swap(pickup_swap_bridge::PickupSwapState *state, int primary, int interaction_type,
+                       int ground_slot, pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    s_player_interaction interaction{};
+    interaction.type = interaction_type;
+    interaction.object_index = ground_slot;
+    bool ok = player_try_to_swap_weapons(0, primary != 0, &interaction);
+    if (ok) {
+        // players.cpp::player_submit_actions (lines 4957-4968): suppress held action on swap success.
+        player_suppress_action(0, primary ? 0 : 1);
+        if (out) out->suppressed_action_mask |= primary ? 1 : 2;
+    }
+    if (out) out->succeeded = ok ? 1 : 0;
+    save_state(state);
+    return ok ? 1 : 0;
+}
+
+int h3_pickup_switch_weapon(pickup_swap_bridge::PickupSwapState *state, int hand, int desired_slot,
+                            int immediate, int force, pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    unit_datum *u = unit_get(BridgeContext::k_unit_index);
+    if (hand >= 0 && hand < 2) {
+        u->unit.desired_weapon_indices[hand] = (signed char)desired_slot;
+    }
+    action_request req{};
+    memset(&req, 0, sizeof(req));
+    req.type = (hand == 0) ? _action_primary_weapon_switch : _action_secondary_weapon_switch;
+    req.immediate = immediate != 0;
+    req.force = force != 0;
+    short mask = (hand == 0) ? (((unsigned char)u->unit.desired_weapon_indices[1] == 255) ? 12 : 4) : 8;
+    if (!req.immediate && !motor_task_allow(BridgeContext::k_unit_index, (e_action)req.type, mask)) {
+        if (out) out->blocked_by_motor = 1;
+    }
+    bool ok = pickup_swap_bridge::action_submit(BridgeContext::k_unit_index, &req);
+    if (out) out->succeeded = ok ? 1 : 0;
+    save_state(state);
+    return ok ? 1 : 0;
+}
+
+// weapon_update checks these fields before dispatching a trigger. The web
+// runtime handles heat loss even while a trigger is disabled.
+int h3_weapon_trigger_disabled(unsigned short ticks, int inhibited, int overheated) {
+    struct weapon_datum {
+        unsigned long control_flags;
+        unsigned short ready_ticks, time_184, trigger_ticks;
+        struct { int hot; bool test(int) const {return hot!=0;} } weapon_flags;
+    } w{inhibited ? 32u : 0u,ticks,0,0,{overheated}};
+    auto weapon=&w;
+    int weapon_index=0;
+    auto weapon_get=[&](int){return weapon;};
+    auto bit_test=[](unsigned long bits, int n){return (bits&(1ul<<n))!=0;};
+    bool weapon_disabled=false,result=false;
+// @source source/items/weapons.cpp|weapon_datum *busy_weapon = weapon_get(weapon_index);|for (short magazine_index = 0; magazine_index < definition->magazines.s_tag_block::count;
+    return weapon_disabled && result;
+}
+
+unsigned int h3_pickup_prepare(unsigned int *flags, unsigned int held, int suppress) {
+    using namespace pickup_swap_bridge;
+    // Flags zero and four represent physical holds, flags one and five are
+    // holds that crossed the original minimum_hold_time on the input device.
+    g_ctx->player = {};
+    g_ctx->player.flags = *flags;
+    player_action action{0, (unsigned short)(((held & 1) ? 3 : 0) | ((held & 2) ? 48 : 0))};
+    player_prepare_action(0, &action);
+    if(suppress >= 0) player_suppress_action(0,suppress);
+    *flags = g_ctx->player.flags;
+    return ((action.action_flags >> 1) & 1) | ((action.action_flags >> 4) & 2);
+}
+
+int h3_pickup_cycle(pickup_swap_bridge::PickupSwapState *state, pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state,out);
+    const long id = BridgeContext::k_unit_index;
+    unit_datum *unit = unit_get(id);
+    // The release action drops support weapons and puts away the left
+    // weapon first. player_control.cpp suppresses cycling while dual.
+    short selected = selected_slot(id,unit);
+    player_action release{0,FLAG(11)};
+    submit_switch_release(0,id,&release);
+    if (TEST_BIT(release.action_flags,11)) {
+        if (selected < 0 || selected == unit->unit.current_weapon_indices[0]) return 0;
+        return h3_pickup_switch_weapon(state,0,selected,0,0,out);
+    }
+    out->succeeded = 1;
+    save_state(state);
+    return 1;
+}
+
+void h3_pickup_reset_objective(pickup_swap_bridge::PickupSwapState *state,
+                                pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    const long id = BridgeContext::k_unit_index;
+    auto *unit = unit_get(id);
+    const auto primary = unit->unit.current_weapon_indices[0];
+    if (primary < 0) return;
+    unit_force_drop_inventory_weapon(id, unit->unit.weapon_object_indices[primary], true, 0);
+    save_state(state);
+    out->succeeded = out->dropped_count > 0;
+}
+
+int h3_pickup_drop_weapon(pickup_swap_bridge::PickupSwapState *state, int primary, int immediate,
+                          pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    action_request req{};
+    memset(&req, 0, sizeof(req));
+    req.type = primary ? _action_primary_weapon_drop : _action_secondary_weapon_drop;
+    req.immediate = immediate != 0;
+    bool ok = pickup_swap_bridge::action_submit(BridgeContext::k_unit_index, &req);
+    if (out) out->succeeded = ok ? 1 : 0;
+    save_state(state);
+    return ok ? 1 : 0;
+}
+
+int h3_pickup_step_tick(pickup_swap_bridge::PickupSwapState *state, pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    g_ctx->time_globals.time++;
+    unit_datum *u = unit_get(BridgeContext::k_unit_index);
+
+    // 1. items/weapons.cpp::weapon_update (lines 651-668, 801-805): tick active weapon timers.
+    for (long hand = 0; hand < 2; ++hand) {
+        long slot = u->unit.current_weapon_indices[hand];
+        long widx = (slot != -1) ? u->unit.weapon_object_indices[slot] : -1;
+        if (widx >= 0 && widx < BridgeContext::k_weapon_count) {
+            weapon_datum *w = weapon_get(widx);
+            if (w->turn_on_timer > 0) w->turn_on_timer--;
+            if (w->ready_for_use_timer > 0) w->ready_for_use_timer--;
+            if (w->ready_ticks > 0) w->ready_ticks--;
+        }
+    }
+
+    // 2. motor/mover.cpp::mover_update (lines 284-345): advance 3P weapon channels 2 & 3
+    //    and invoke motor_system_finished -> unit_action_weapon_switch_finished on last frame.
+    for (long res = 2; res <= 3; ++res) {
+        c_animation_channel *ch = motor_animation_resource_get_channel(BridgeContext::k_unit_index, (e_motor_resource)res);
+        c_motor_task *task = &u->task_block.tasks[res];
+        if (ch->valid()) {
+            long saved_def = ch->m_definition_index;
+            ch->m_frame++;
+            if (ch->m_frame >= ch->m_frame_count) {
+                ch->m_state_flags |= 2;
+                if (task->valid()) {
+                    motor_system_finished(BridgeContext::k_unit_index, task, ch);
+                }
+                if (ch->m_definition_index == saved_def) {
+                    ch->reset();
+                }
+            }
+        }
+    }
+
+    // 3. units/units.cpp (lines 6052-6073): update weapon ages and retry desired != current switches.
+    for (long hand = 0; hand < 2; ++hand) {
+        long cur = u->unit.current_weapon_indices[hand];
+        long des = u->unit.desired_weapon_indices[hand];
+        if (cur != NONE) u->unit.weapon_ages[cur] = game_time_get();
+        if (des != cur) {
+            action_request req{};
+            memset(&req, 0, sizeof(req));
+            req.type = (hand == 0) ? _action_primary_weapon_switch : _action_secondary_weapon_switch;
+            pickup_swap_bridge::action_submit(BridgeContext::k_unit_index, &req);
+        }
+    }
+
+    if (out) out->succeeded = 1;
+    save_state(state);
+    return 1;
+}
+
+int h3_pickup_motor_allow(const pickup_swap_bridge::PickupSwapState *state, int action, int resource_mask) {
+    using namespace pickup_swap_bridge;
+    load_state(state, nullptr);
+    return motor_task_allow(BridgeContext::k_unit_index, (e_action)action, (short)resource_mask) ? 1 : 0;
+}
+
+int h3_pickup_motor_interrupt(pickup_swap_bridge::PickupSwapState *state, int resource_mask, int allowed_resources,
+                              pickup_swap_bridge::PickupSwapResult *out) {
+    using namespace pickup_swap_bridge;
+    load_state(state, out);
+    motor_task_interrupt(BridgeContext::k_unit_index, (short)resource_mask, (short)allowed_resources);
+    if (out) out->succeeded = 1;
+    save_state(state);
+    return 1;
+}
+
+short h3_pickup_ready_ticks_mode1(short frame_count, short kf4) {
+    using namespace pickup_swap_bridge;
+    PickupSwapState st{};
+    st.slots[0].valid = 1;
+    st.slots[0].fp_ready_frames = frame_count;
+    st.slots[0].fp_ready_kf4 = kf4;
+    st.current_weapon[0] = 0;
+    st.current_weapon[1] = -1;
+    load_state(&st, nullptr);
+    return weapon_get_deterministic_first_person_animation_duration_ticks(0, 38, 1);
+}
+
+} // extern "C"
+
+#pragma pop_macro("__assume")
+#pragma pop_macro("NUMBEROF")
+#pragma pop_macro("SET_BIT")
+#pragma pop_macro("FLAG_TEST")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")

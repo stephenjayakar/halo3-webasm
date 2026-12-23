@@ -1,0 +1,242 @@
+// The vehicle equations are built from the user's source. The small objects
+// here expose the fields those methods read from the unit, tag block and TLS.
+// All state is borrowed from the calling vehicle, including in native tests.
+namespace drive {
+using vehicle::s_vehicle_engine;
+using vehicle::s_vehicle_engine_definition;
+using vehicle::s_vehicle_gear_definition;
+using vehicle::game_tick_length;
+using vehicle::vehicle_engine_update;
+using vehicle::vehicle_engine_get_desired_gear;
+static constexpr float k_pi=3.14159265359f;
+static float arctangent(float y,float x){return h3_atan2(y,x);}
+static float atan2(float y,float x){return h3_atan2(y,x);}
+static double pow(double x,double y){return h3_pow(x,y);}
+static double fabs(double x){return __builtin_fabs(x);}
+static double sqrt(double x){return __builtin_sqrt(x);}
+static auto tls_game_time_globals(){return game_time_globals;}
+static constexpr auto TLS_GAME_TIME_GLOBALS=game_time_globals;
+static int game_seconds_to_ticks_round(float t){return int(t*30+.5f);}
+static constexpr real_vector3d up3={0,0,1};
+static constexpr auto global_up3d=&up3;
+struct real_vector2d {float i,j;};
+static constexpr real_vector2d forward2={1,0};
+static constexpr auto global_forward2d=&forward2;
+static float dot_product2d(const real_vector2d*a,const real_vector2d*b){return a->i*b->i+a->j*b->j;}
+static float magnitude_squared2d(const real_vector2d*a){return dot_product2d(a,a);}
+static float magnitude2d(const real_vector2d*a){return sqrtf(magnitude_squared2d(a));}
+// @source source/math/real_math.h|static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b)|}
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *add_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *scale_vector3d(|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *subtract_vectors3d(const real_vector3d *a, const real_vector3d *b,|}
+// @source source/math/real_math.cpp|void component_vectors_from_normal3d(|}
+// @source source/physics/physics_variable_types.h|struct physics_variable_speed|static_assert
+// @source source/physics/physics_variables.cpp|static __forceinline float float_sign(|}
+// @source source/physics/physics_variables.cpp|void physics_variable_speed_update(|}
+// @source source/physics/physics_variables.cpp|int physics_variable_speed_update_seek(|}
+// @source source/physics/physics_variables.cpp|bool physics_variable_position_update_seek(|}
+
+struct vehicle_datum {
+    struct {
+        real_vector3d facing_vector;
+        union {struct {float i,j;}; real_vector2d xy;} throttle;
+        float throttle_scale;
+        int driver_object_index;
+        int control_flags;
+    } unit;
+    struct {real_vector3d forward,translational_velocity; int definition_index;} object;
+    struct {int grounded;} vehicle;
+};
+struct vehicle_definition {struct {struct {int count;} friction_points;} havok_vehicle_physics;};
+struct reader {
+    vehicle_datum *vehicle_ptr;
+    vehicle_definition *tag;
+    int m_ticks;
+    vehicle_datum *object_get_and_verify_type(long,int){return vehicle_ptr;}
+    vehicle_datum *object_get(long){return vehicle_ptr;}
+    void object_get_velocities(long,real_vector3d*v,void*){*v=vehicle_ptr->object.translational_velocity;}
+    vehicle_definition *tag_get(int,int){return tag;}
+    static constexpr int _object_mask_vehicle=2;
+// @source source/units/vehicle_utilities.cpp|float vehicle_compute_throttle1d(|}
+};
+struct c_vehicle_braking_counter:reader {
+    void update(long);
+    bool is_braking(long);
+};
+struct c_vehicle_stop_counter:reader {
+    void update(long,float,bool);
+    float calculate_fraction(long);
+};
+// @source source/units/vehicle_utilities.cpp|void c_vehicle_braking_counter::update(|}
+// @source source/units/vehicle_utilities.cpp|bool c_vehicle_braking_counter::is_braking(|}
+// @source source/units/vehicle_utilities.cpp|void c_vehicle_stop_counter::update(|}
+// @source source/units/vehicle_utilities.cpp|float c_vehicle_stop_counter::calculate_fraction(|}
+
+// vehicle_update_control_classic: jeep and chopper pass null speed slots.
+// The speed-seeking branches are used separately by the flight controllers.
+struct steering {float overdampen_cusp_angle,overdampen_exponent;};
+struct turning {physics_variable_position turn_bounds;float turn_rate;};
+static float classic(const vehicle_datum *vehicle,const real_vector3d *up,
+                     const steering *steering_control,const turning *turning_control,
+                     bool reverse,float *turn_position) {
+    const auto *forward=&vehicle->object.forward;
+    const float dt=game_tick_length();
+    float steering_angle=0;
+// @source source/units/vehicle_utilities.cpp|real_vector3d left;|if (forward_speed)
+// @source source/units/vehicle_utilities.cpp|if (steering_control)|}
+
+// @source source/units/vehicle_type_human_tank.cpp|static inline real_vector2d *human_tank_control_set(|static inline real_vector3d *human_tank_control_get_throttle(
+// @source source/units/vehicle_type_human_tank.cpp|static __forceinline float human_tank_get_gear_ratio(|static __forceinline float human_tank_safe_divide(
+struct tank_control {
+    float maximum_angle,forward_turn_scale,reverse_turn_scale;
+    physics_variable_speed forward_differential,reverse_differential;
+    s_vehicle_engine_definition engine;
+};
+static void tank_steer(s_vehicle_engine &m_engine,float &m_differential,
+                       const vehicle_datum *vehicle,real_vector3d throttle,const tank_control *definition) {
+    bool reverse=m_engine.gear==0;
+// @source source/units/vehicle_type_human_tank.cpp|real_vector2d direction;|}
+
+static void tank_treads(const tank_control *definition,const s_vehicle_engine &m_engine,float m_differential,
+                        float *left_tread_speed,float *right_tread_speed) {
+// @source source/units/vehicle_type_human_tank.cpp|float wheel_speed = human_tank_engine_get_wheel_ground_speed(|}
+
+struct state {
+    int brake_ticks,stop_ticks,grounded,braking;
+    float turn,steering_angle,left,right,damping;
+};
+static_assert(sizeof(state)==36);
+struct control {
+    real_vector3d forward,up,facing,velocity,throttle;
+    unsigned flags;
+    int driver,count;
+};
+static_assert(sizeof(control)==72);
+extern "C" void h3_ground_control(state *out,s_vehicle_engine *engine,const control *in,
+                      const s_vehicle_gear_definition *gears,int gear_count,float moment,float maximum,
+                      const float *params,bool tank) {
+    vehicle_datum actor{};
+    actor.object.forward=in->forward;
+    actor.object.translational_velocity=in->velocity;
+    actor.unit.throttle.xy={in->throttle.i,in->throttle.j};
+    actor.unit.throttle_scale=in->driver?1.0f:0.0f;
+    actor.unit.facing_vector=in->facing;
+    actor.unit.driver_object_index=in->driver?0:-1;
+    actor.unit.control_flags=in->flags;
+    actor.vehicle.grounded=out->grounded;
+    vehicle_definition tag{{{in->count}}};
+    c_vehicle_stop_counter stop{{&actor,&tag,out->stop_ticks}};
+    c_vehicle_braking_counter brake{{&actor,&tag,out->brake_ticks}};
+    out->damping=stop.calculate_fraction(0);
+    const s_vehicle_engine_definition block{moment,maximum,{gear_count,gears},{-1}};
+    if(tank) {
+        const tank_control def{params[0],params[1],params[2],
+            {params[3],params[4],params[5],params[6]},{params[7],params[8],params[9],params[10]},block};
+        tank_steer(*engine,out->turn,&actor,in->throttle,&def);
+        auto *vehicle=&actor;
+        auto *definition=&def;
+        auto &m_engine=*engine;
+        int vehicle_index=-1;
+        real_vector3d throttle=in->throttle;
+// @source source/units/vehicle_type_human_tank.cpp|float throttle_magnitude = sqrtf(magnitude_squared3d(&throttle));|float left_tread_speed, right_tread_speed;
+        tank_treads(definition,*engine,out->turn,&out->left,&out->right);
+        stop.update(0,throttle_magnitude,false);
+    } else {
+        const steering curve{params[0],params[1]};
+        const turning bounds{{params[2],params[3]},params[4]};
+        out->steering_angle=classic(&actor,&in->up,&curve,&bounds,engine->gear==0,&out->turn);
+        brake.update(0);
+        out->braking=brake.is_braking(0);
+        float throttle=brake.vehicle_compute_throttle1d(0);
+        // vehicle_type_human_jeep::update_physics passes presence of a
+        // driver here, irrespective of contact. up_ticks resets on lift-off.
+        out->left=out->right=vehicle::h3_drive(engine,gears,gear_count,moment,maximum,throttle,
+                                             out->braking,actor.unit.driver_object_index!=-1);
+        stop.update(0,fabsf(throttle),out->braking);
+    }
+    out->brake_ticks=brake.m_ticks;
+    out->stop_ticks=stop.m_ticks;
+}
+} // namespace drive
+
+namespace drive {
+// Only the contact search and body handles differ from the engine. Supply
+// one world-space contact at a time to the original suspension math.
+struct suspension {
+    float static_friction,spring_constant,spring_damping,dynamic_friction;
+    float maximum_k,minimum_k,maximum_friction_acceleration;
+};
+struct tire {
+    float radius,fraction_of_total_mass,moving_friction_velocity_diff;
+    float e_brake_moving_friction,e_brake_friction,e_brake_moving_friction_vel_diff;
+};
+struct wheel {
+    struct {real_vector3d forward;} matrix;
+    real_vector3d normal,velocity,position_offset;
+    float forward_velocity,compression;
+    real_vector3d spring_force,force,torque;
+    float current_radius,normal_force,lateral_speed;
+    int destroyed,braking,grounded,sliding;
+};
+static_assert(sizeof(wheel)==120);
+struct forces {real_vector3d force,torque;float mass,load_torque;int grounded_count;};
+static_assert(sizeof(forces)==36);
+// @source source/physics/havok_vehicle_physics.cpp|static __forceinline void havok_vehicle_physics_add_friction_rpm(|static __forceinline void havok_vehicle_physics_accumulate_anti_gravity_force(
+extern "C" void h3_tire(const suspension *physics,const tire *definition,wheel *point,
+                       forces *instance,float gravity,float distance,bool powered,bool slip_surface) {
+    struct {float gravity;} constants{gravity};
+    auto *g_physics_constants=&constants;
+    point->current_radius=definition->radius;
+    const float radius=point->current_radius;
+    const float depth=radius-distance;
+// @source source/physics/havok_vehicle_physics.cpp|point->compression = MIN(MAX(depth,|;
+// @source source/physics/havok_vehicle_physics.cpp|float maximum_friction_force = physics->maximum_friction_acceleration|;
+// @source source/physics/havok_vehicle_physics.cpp|float spring_constant = physics->spring_constant|if (test->object_index != -1
+    real_vector3d effect_direction{},friction_force{};
+    auto &grounded_count=instance->grounded_count;
+    if(!slip_surface) {
+// @source source/physics/havok_vehicle_physics.cpp|real_vector3d normal_component;|if (point->current_radius > k_real_epsilon
+    auto *torque=&instance->torque,*force=&instance->force;
+    point->force=point->spring_force;
+// @source source/physics/havok_vehicle_physics.cpp|add_vectors3d(&point->force, &friction_force,|if (powered && point->grounded)
+// @source source/physics/havok_vehicle_physics.cpp|if (powered && point->grounded)|block
+}
+// @source source/physics/havok_vehicle_physics.cpp|static const float k_havok_vehicle_physics_linear_damping =|static __forceinline void havok_vehicle_physics_subtract_mover_velocity(
+// @source source/physics/havok_vehicle_physics.cpp|static __forceinline bool havok_vehicle_physics_limit3d(|}
+extern "C" void h3_tire_integrate(real_vector3d &linear_velocity,real_vector3d &angular_velocity,
+                          const real_vector3d &linear_acceleration,const real_vector3d &angular_acceleration,
+                          float damping) {
+    float tick_length=game_tick_length();
+// @source source/physics/havok_vehicle_physics.cpp|point_from_line3d(&linear_velocity, &linear_acceleration,|if (on_early_mover)
+}
+extern "C" void h3_ground_load(s_vehicle_engine *engine,const forces *instance,bool any_active) {
+    engine->load_torque=instance->load_torque;
+    if(!any_active)engine->up_ticks=0;
+}
+} // namespace drive
+
+namespace drive {
+// motor/vehicle_motor_program.cpp::update_suspension. Feed the equivalent
+// BVH ray into the original ratio, byte quantization and temporal filter.
+using byte=unsigned char;
+#define __assume(x) ((void)0)
+// @source source/math/real_math.cpp|static __forceinline float real_math_dequantize_byte_to_real(|}
+// @source source/math/real_math.cpp|byte quantize_real_to_byte_lower_bound(|}
+#undef __assume
+// @source source/motor/vehicle_motor_program.cpp|static const float vehicle_motor_program_suspension_epsilon =|;
+extern "C" byte h3_suspension(byte old_byte,float fraction,float compression,float limit,bool update) {
+    struct {float fraction;} ray{fraction};
+// @source source/motor/vehicle_motor_program.cpp|float old_value = old_byte == 255 ?|
+    float value=0;
+    if(fraction>=0) {
+        float range=compression-limit;
+        if(__builtin_fabsf(range)>=vehicle_motor_program_suspension_epsilon) {
+// @source source/motor/vehicle_motor_program.cpp|value = 1.0f - (ray.fraction * compression - limit) / range;|;
+// @source source/motor/vehicle_motor_program.cpp|value = PIN(value, 0.0f, 1.0f);|;
+        }
+    }
+    if(update)value=(value+old_value)*0.5f;
+    return quantize_real_to_byte_lower_bound(0.0f,1.0f,value);
+}
+} // namespace drive

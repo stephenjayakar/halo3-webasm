@@ -1,0 +1,690 @@
+// Gameplay-bearing subeffects. Built after impact_particles.cpp.in so
+// the two passes share the original direction table, vector math and RNG.
+// Rendering never advances this event clock or allocates projectiles.
+#pragma push_macro("effect_data")
+#pragma push_macro("TAG_GET")
+#pragma push_macro("effects_part_test_flag")
+#pragma push_macro("random_range")
+#pragma push_macro("__assume")
+#pragma push_macro("PIN")
+#undef effect_data
+#undef TAG_GET
+#undef effects_part_test_flag
+#undef random_range
+#undef __assume
+#define __assume(v) do { if (!(v)) __builtin_unreachable(); } while (0)
+#ifndef PIN
+#define PIN(v,lo,hi) ((v)<(lo)?(lo):((v)>(hi)?(hi):(v)))
+#endif
+namespace impact_particles_bridge::projectile_effects {
+struct real_euler_angles2d { float yaw, pitch; };
+// @source source/math/random_math_range.h|static __forceinline float _real_random(unsigned long *seed, const char *file,|}
+// @source source/math/random_math.cpp|float distribute_random_stratified(|}
+// @source source/math/random_math.cpp|static __forceinline void rotate_about_axis(|}
+// @source source/math/random_math.cpp|real_vector3d *_distriubuite_vector_in_cone3d(|}
+// @source source/math/real_math_functions.h|    real_vector3d *rotate_vector_about_axis(real_vector3d *vector, const real_vector3d *axis, float sine, float cosine)|}
+// @source source/math/real_math.cpp|real_vector3d *vector3d_from_euler_angles2d(|}
+// @source source/math/matrix_math.cpp|real_vector3d *matrix4x3_transform_vector(|}
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_transform_point(|}
+
+// tools/projectile_effects.py validates these bounds and the absence of
+// arbitrary orientation offsets, node bindings, skip fractions and loops.
+struct Part {
+    int damage, index, flags, marker;
+    float minimum_velocity, maximum_velocity, angle;
+    real_point3d offset;
+};
+struct real_bounds {float lower,upper;};
+struct Event { int first,count; real_bounds delay,duration; };
+struct Input {
+    unsigned flags, seed;
+    int angular, radial;
+    float exponent,spread;
+    int event_count,part_count;
+    Event events[8];
+    Part parts[24];
+};
+struct Origin {
+    real_point3d position, forward_point;
+    real_vector3d normal, forward;
+};
+struct Action {
+    int damage, index, flags;
+    real_point3d position;
+    real_vector3d forward, velocity;
+};
+struct Flags {
+    unsigned value;
+    bool test(int bit) const {return (value & (1u<<bit))!=0;}
+    void set(int bit, bool enabled) {value = enabled ? value|(1u<<bit) : value&~(1u<<bit);}
+    void toggle(int bit) {value ^= 1u<<bit;}
+    operator unsigned long() const {return value;}
+};
+struct event_datum {
+    Flags flags;
+    float time, duration;
+    long next_event_index;
+    unsigned char event_block_index, event_counter;
+    unsigned short padding;
+};
+struct State {
+    unsigned long random_seed;
+    unsigned char part_counter, initialized;
+    unsigned short padding;
+    event_datum events[8];
+};
+static_assert(sizeof(Part)==40 && sizeof(Input)==1184 && sizeof(State)==168);
+static_assert(sizeof(Origin)==48 && sizeof(Action)==48);
+
+enum { _event_started_bit, _event_finished_bit, _event_stale_bit };
+enum { _effect_culled_bit=2, _effect_no_objects_bit=10, _effect_nonviolent_bit=4, _effect_underwater_bit=23 };
+enum { _effect_definition_parallel_events_bit=1, _effect_definition_recreate_systems_bit=2 };
+struct Tag { int index; };
+struct Block { long count; const void *address; };
+struct s_effect_conical_distribution { int angular_count, radial_count; float maximum, exponent; };
+struct s_effect_definition { Flags flags; Block events,locations,conical_distribution; };
+struct effect_event_definition { real_bounds delay_bounds,duration_bounds; Block parts; };
+struct effect_location_datum { real_matrix4x3 matrix; unsigned short node_index; long next_location_index; };
+struct effect_part_definition {
+    Tag definition;
+    int flags, type;
+    int location_index, render_type, environment, disposition;
+    unsigned scale_a_mask, scale_b_mask;
+    float minimum_velocity, maximum_velocity, velocity_angle;
+    real_euler_angles2d velocity_orientation;
+    float minimum_angular_velocity, maximum_angular_velocity;
+    real_point3d relative_offset;
+};
+struct effect_datum {
+    const s_effect_definition *definition;
+    unsigned long *seed_ptr;
+    unsigned long random_seed;
+    unsigned char part_counter;
+    long event_index, object_index, definition_index;
+    Flags flags;
+    real_vector3d velocity;
+    float scale_a,scale_b;
+    long location_indices[6];
+};
+struct object_placement_data {
+    real_point3d position;
+    real_vector3d forward, up, linear_velocity, angular_velocity;
+};
+
+#define TAG_GET(group,t,idx) (effect->definition)
+#define effect_data impact_particles_bridge::projectile_effects::effect_handle
+#define effects_part_test_flag(p,b) (((p)->flags & (1u<<(b)))!=0)
+#define random_range(seed,lo,hi) _random_range(seed,"","",0,lo,hi)
+static constexpr int effect_handle=0, g_event_data=1;
+
+// A stack-local substitute for the two TLS datum arrays. Retain only the
+// numeric event fields in State between calls. All locations arrive already
+// transformed by projectile_create_detonation_effect or the parent attachment.
+struct Runner {
+    s_effect_definition def;
+    effect_event_definition event_defs[8];
+    effect_part_definition parts[24];
+    effect_location_datum locations[6];
+    effect_datum data;
+    State *state;
+    Action *actions;
+    int count;
+    unsigned long *seed;
+
+    unsigned long *tls_random_seed() {return seed;}
+    unsigned long *get_local_random_seed_address() {return seed;}
+    unsigned short effects_local_random() {
+// @source source/effects/effects.cpp|unsigned long *seed = get_local_random_seed_address();|static __forceinline long game_looping_sound_new(
+    effect_datum *effect_datum_try_and_get(int, long) {return &data;}
+    template<typename T> T *datum_get(int which, long index) {
+        return which==effect_handle ? (T*)&data : (T*)&state->events[index];
+    }
+    const effect_location_datum *effects_location_get(long i) {return &locations[i];}
+    long effect_location_find_next_of_type(const effect_datum *,long id,long) {return id;}
+    bool effects_generate_disposition_allowed(bool, int) {return true;}
+#define tls_random_seed() (effect->seed_ptr)
+// @source source/effects/effects.cpp|static __forceinline unsigned long *effect_get_random_seed_address(|}
+#undef tls_random_seed
+    float effect_real_random_range(const char *, bool deterministic, const effect_datum *effect, float minimum, float maximum) {
+        auto seed=effect_get_random_seed_address(deterministic, effect);
+// @source source/effects/effects.cpp|return _real_random_range(seed, minimum, maximum);|;
+    }
+// @source source/effects/effects.cpp|static __forceinline float effects_scale_random_range_value(|void effect_random_direction3d(
+// @source source/effects/effects.cpp|void effect_random_direction3d(const char *name, bool deterministic,|}
+// @source source/effects/effects.cpp|static __forceinline float effects_random_fraction(|}
+// @source source/effects/effects.cpp|void effect_random_translational_velocity(const char *name, bool deterministic,|}
+
+    // effect_get_part_to_node: for zero relative yaw and pitch the VMX
+    // product leaves the rotation unchanged and transforms just the offset.
+    void effect_get_part_to_world_matrix(const effect_datum *, const effect_part_definition *part,
+        const effect_location_datum *location, real_matrix4x3 *result) {
+        *result=location->matrix;
+        matrix4x3_transform_point(result,&part->relative_offset,&result->position);
+    }
+    void event_generate_part(long effect_index, long event_index, unsigned char *part_counter,
+                             const effect_part_definition *part, long location_index, bool unattached,
+                             const real_matrix4x3 *matrix, float scale) {
+        const effect_datum *effect=&data;
+        auto &out=actions[count++];
+        out.index=part->definition.index;
+        out.flags=part->flags;
+        out.damage=part->type=='jpt!';
+        out.position=matrix->position;
+        out.forward=matrix->rotation.forward;
+        if (out.damage) return;
+        object_placement_data placement{};
+        const s_effect_definition *definition=&def;
+        bool distributed=false;
+        // effects.cpp event_generate_part object placement. The attached
+        // controller supplies model variants and network ownership externally.
+        placement.position=matrix->position;
+        placement.forward=matrix->rotation.forward;
+        placement.up=matrix->rotation.up;
+#define forward rotation.forward
+// @source source/effects/effects.cpp|if (definition->conical_distribution.count)|long object_index = object_new(&placement);
+#undef forward
+        out.velocity=placement.linear_velocity;
+    }
+
+    // Audio, decals, light volumes and particle emissions have their own
+    // callbacks. Only object and damage records enter this scheduler.
+    void event_request_contrail_system(long,long,const effect_part_definition*,short) {}
+    void event_request_light_volume_system(long,long,const effect_part_definition*,short) {}
+    void event_request_beam_system(long,long,const effect_part_definition*,short) {}
+    void event_generate_parts(long effect_index, long event_index, bool create) {
+        const auto *effect=&data;
+        const auto *definition=&def;
+        const auto *event=&state->events[event_index];
+        const auto *event_definition=&event_defs[event->event_block_index];
+// @source source/effects/effects.cpp|for (short part_index = 0; part_index < event_definition->parts.count; part_index++)|if (effects_part_test_flag(part, 1))
+                    float scale =
+// @source source/effects/effects.cpp|effects_scale_random_range_value(effect, 1.0f, part->scale_a_mask, part->scale_b_mask, 5);|bool may_delete_location =
+                    location_index=location->next_location_index;
+                    }
+                }
+            }
+        }
+    }
+    void event_refresh_particles(long,long) {}
+    void event_create_particle_systems(long,long) {}
+    void effect_apply_accelerations(effect_datum*,long,float) {}
+    // The extracted events all run in parallel. A sequential path needs
+    // effect_set_event and loop_start_event, rejected by the packer.
+    long effect_get_next_event_index(effect_datum*) {return def.events.count;}
+    void effect_set_event(long,short) {__builtin_trap();}
+// @source source/effects/effects.cpp|void effect_start_event(long effect_index, long event_index)|}
+// @source source/effects/effects.cpp|void effect_restart_all_events(long effect_index)|}
+// @source source/effects/effects.cpp|bool event_update_time(long effect_index, long event_index, float delta_time)|}
+
+    int run(const Input &in, State &persistent, const Origin &pose,
+            unsigned long *rng, float delta_time, Action *out) {
+        state=&persistent;
+        seed=rng;
+        actions=out;
+        count=0;
+        s_effect_conical_distribution cone{in.angular,in.radial,in.spread,in.exponent};
+        def.flags.value=in.flags;
+        def.events={in.event_count,event_defs};
+        def.locations={6,locations};
+        def.conical_distribution={int(in.angular!=0),&cone};
+        data={};
+        data.definition=&def;
+        data.seed_ptr=rng;
+        data.object_index=-1;
+        data.scale_a=1;
+        data.random_seed=persistent.random_seed;
+        data.part_counter=persistent.part_counter;
+        for (int i=0;i<in.event_count;++i) {
+            const auto &e=in.events[i];
+            event_defs[i]={e.delay,e.duration,{e.count,&parts[e.first]}};
+        }
+        int used=0;
+        for (int i=0;i<in.part_count;++i) {
+            const Part &inPart=in.parts[i];
+            auto &p=parts[i];
+            p={};
+            p.definition.index=inPart.index;
+            p.flags=inPart.flags;
+            p.type=inPart.damage?'jpt!':'obje';
+            int marker=p.location_index=inPart.marker;
+            p.minimum_velocity=inPart.minimum_velocity;
+            p.maximum_velocity=inPart.maximum_velocity;
+            p.velocity_angle=inPart.angle;
+            p.relative_offset=inPart.offset;
+            if (!(used & (1<<marker))) {
+                used |= 1<<marker;
+                data.location_indices[marker]=marker;
+                auto &location=locations[marker];
+                location.node_index=0xffff;
+                location.next_location_index=-1;
+                auto *matrix=&location.matrix;
+                real_vector3d normal=marker==0 ? pose.normal : marker==1 ? pose.forward : *global_up3d;
+                real_vector3d up;
+// @source source/effects/effects.cpp|perpendicular3d(&normal, &up);|if (plane)
+// @source source/effects/effects.cpp|matrix4x3_rotation_from_vectors(matrix, &normal, &up);|;
+                matrix->position=marker==1 ? pose.forward_point : pose.position;
+            }
+        }
+        long effect_index=0;
+        const s_effect_definition *definition=&def;
+        effect_datum *effect=&data;
+        if (!persistent.initialized) {
+            persistent.initialized=1;
+            effect->random_seed=in.seed ? in.seed : effects_local_random();
+            event_datum *previous=nullptr;
+            for (int i=0;i<in.event_count;++i) {
+                auto &event=state->events[i];
+                event={};
+                long event_index=i;
+                long i_event=i;
+                if (previous) previous->next_event_index=event_index;
+                event.event_block_index=(unsigned char)i_event;
+                event.next_event_index=-1;
+                previous=&event;
+            }
+            effect_restart_all_events(effect_index);
+        } else {
+// @source source/effects/effects.cpp|bool all_finished = true;|if (all_finished)
+            if (all_finished) persistent.initialized=2;
+        }
+        persistent.random_seed=data.random_seed;
+        persistent.part_counter=data.part_counter;
+        return count;
+    }
+};
+
+extern "C" int h3_gameplay_effect(const Input *spec, State *state, const Origin *pose,
+                                 unsigned long *seed, float dt, Action *out) {
+    Runner runner;
+    return runner.run(*spec,*state,*pose,seed,dt,out);
+}
+} // namespace projectile_effects
+#pragma pop_macro("PIN")
+#pragma pop_macro("__assume")
+#pragma pop_macro("random_range")
+#pragma pop_macro("effects_part_test_flag")
+#pragma pop_macro("TAG_GET")
+#pragma pop_macro("effect_data")
+
+// Fire uses the effects damage cache. Preserve the 8-entry / 128-sample
+// flush boundary, the damage-owner key and the original saturating weight.
+// The browser has a single collision BSP and no gameplay cluster service.
+// Supply one cluster for this query, with spatial grouping and occlusion
+// still performed by the source cache and the host collision mesh.
+#pragma push_macro("TAG_GET")
+#pragma push_macro("memcmp")
+#pragma push_macro("sqrtf")
+#undef TAG_GET
+#undef memcmp
+#undef sqrtf
+#define sqrtf __builtin_sqrtf
+namespace impact_particles_bridge::projectile_effects {
+struct s_damage_owner {
+    long player_index, object_index;
+    signed char team;
+    unsigned char reporting_info;
+    short padding;
+};
+struct s_location { union { short cluster_index; short cluster_reference; }; short bsp; };
+using s_cluster_reference=short;
+// @source source/effects/effect_damage_batch_types.h|struct s_effect_damage_batch_entry|static_assert(sizeof(s_effect_damage_batch_entry)
+// @source source/objects/damage_proximity_types.h|struct damage_proximity_entry|static_assert(sizeof(damage_proximity_object)
+static_assert(sizeof(s_effect_damage_batch_entry)==0x34 && sizeof(c_render_batch)==0xbc0);
+static_assert(sizeof(damage_proximity_object)==0xbb8);
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(|}
+// @source source/math/real_math.h|static __forceinline float distance_squared3d(|}
+// @source source/objects/damage.cpp|static __forceinline float damage_proximity_saturate(|static __forceinline bool damage_game_engine_vehicles_indestructible()
+struct s_damage_data {
+    long effect;
+    s_damage_owner owner;
+    s_location location;
+    real_point3d position, origin;
+    real_vector3d direction, cone_direction;
+    damage_proximity_object *proximity;
+    float scale[1];
+    unsigned char reporting_info;
+};
+struct s_damage_effect_definition { real_bounds radius; };
+struct BurnRequest {
+    real_point3d position;
+    long damage, owner, team;
+    s_damage_effect_definition definition;
+};
+struct BurnHit {
+    real_point3d position;
+    long damage, owner, team, target;
+    float weight;
+};
+static_assert(sizeof(BurnRequest)==32 && sizeof(BurnHit)==32);
+struct Batch : c_render_batch {
+    const real_point3d *targets;
+    int target_count;
+    const BurnRequest *requests;
+    int request_count;
+    BurnHit *out;
+    int size;
+};
+static int structure_clusters_in_sphere(short cluster, const real_point3d *, float, int, short *output, int) {
+    output[0]=cluster;
+    return 1;
+}
+static int compare_owners(const s_damage_owner *lhs, const s_damage_owner *rhs, int) {
+    return lhs->player_index!=rhs->player_index || lhs->object_index!=rhs->object_index ||
+           lhs->team!=rhs->team || lhs->reporting_info!=rhs->reporting_info;
+}
+static void damage_data_new(s_damage_data *data,long definition) {
+    *data={};
+    data->effect=definition;
+}
+static void area_of_effect_cause_damage(s_damage_data *damage,long,long) {
+    auto &host=*static_cast<Batch*>(reinterpret_cast<c_render_batch*>(damage->proximity));
+    for (int i=0;i<host.target_count;++i) {
+        real_point3d nearest;
+        float weight;
+        if (damage_proximity_find_nearest(damage->proximity,&host.targets[i],&nearest,&weight)) {
+            host.out[host.size++]={nearest,damage->effect,damage->owner.player_index,
+                                  damage->owner.team,i,weight};
+        }
+    }
+}
+static const struct { real_vector3d up; } identity={ {0,0,1} };
+static const auto *global_identity4x3=&identity;
+static const s_damage_effect_definition *damage_lookup(c_render_batch *batch,int index) {
+    auto *host=static_cast<Batch*>(batch);
+    for (int i=0;i<host->request_count;++i)
+        if (host->requests[i].damage==index)
+            return &host->requests[i].definition;
+    __builtin_unreachable();
+}
+#define TAG_GET(group,t,idx) damage_lookup(batch,idx)
+// @source source/effects/effects.cpp|extern "C" void effect_damage_batch_flush(|}
+#define memcmp compare_owners
+// @source source/effects/effects.cpp|extern "C" long effect_damage_batch_find_or_create_entry(|extern "C" bool effect_damage_batch_add_request(
+// @source source/effects/effects.cpp|extern "C" bool effect_damage_batch_add_request(|}
+
+extern "C" int h3_gameplay_burn(const BurnRequest *requests, int request_count,
+                              const real_point3d *targets, int target_count, BurnHit *out) {
+    Batch batch;
+    batch.targets=targets;
+    batch.target_count=target_count;
+    batch.requests=requests;
+    batch.request_count=request_count;
+    batch.size=0;
+    batch.out=out;
+    for (int i=0;i<request_count;++i) {
+        const auto &req=requests[i];
+        s_damage_data data{};
+        data.effect=req.damage;
+        data.owner.player_index=req.owner;
+        data.owner.object_index=req.owner;
+        data.owner.team=req.team;
+        data.origin=data.position=req.position;
+        data.scale[0]=1.0f;
+        effect_damage_batch_add_request(&batch,&data);
+    }
+    effect_damage_batch_flush(&batch);
+    return batch.size;
+}
+} // namespace projectile_effects
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("memcmp")
+#pragma pop_macro("TAG_GET")
+
+namespace impact_particles_bridge::projectile_effects {
+extern "C" float h3_acos(float);
+// damage_handle_area_effect evaluates the cone separately from the
+// distance falloff and line-of-sight tests in the simulation.
+#pragma push_macro("PIN")
+#ifndef PIN
+#define PIN(v,lo,hi) ((v)<(lo)?(lo):((v)>(hi)?(hi):(v)))
+#endif
+#pragma push_macro("arccosine")
+#pragma push_macro("fabsf")
+#undef arccosine
+#undef fabsf
+#define arccosine h3_acos
+#define fabsf __builtin_fabsf
+// @source source/objects/damage.cpp|static const float k_damage_cone_epsilon =|;
+extern "C" float h3_gameplay_damage_cone(const real_vector3d *forward, const real_vector3d *direction,
+                                         float inner, float outer) {
+    struct Definition {struct {float dmg_inner_cone_angle,dmg_outer_cone_angle;} damage;};
+    const Definition def={{inner,outer}}, *effect_definition=&def;
+    struct Damage {real_vector3d cone_direction,direction; float cone_amount;};
+    Damage input={*forward,*direction,1.0f}, *damage=&input;
+    bool discard=false, in_cone=false;
+    float proximity_weight=1.0f;
+    { // non-proximity branch of damage_handle_area_effect
+// @source source/objects/damage.cpp|if (effect_definition->damage.dmg_outer_cone_angle != 0.0f)|if (in_cone)
+    return in_cone && !discard ? damage->cone_amount * proximity_weight : 0.0f;
+}
+#pragma pop_macro("fabsf")
+#pragma pop_macro("arccosine")
+#pragma pop_macro("PIN")
+}
+
+// Source object functions drive the effect attached to a travelling projectile.
+// No platform clock is used for projectile_attach or the acceleration ramp.
+#pragma push_macro("projectiles_max")
+#pragma push_macro("projectiles_min")
+#undef projectiles_max
+#undef projectiles_min
+namespace impact_particles_bridge::projectile_effects::flight {
+enum {
+// @source source/tag_files/string_ids.h|_string_id_time_remaining = 508,|_string_id_heat =
+};
+// @source source/items/projectile_flags.h|enum e_projectile_flags|};
+};
+// @source source/items/projectiles.cpp|#define projectiles_max(a, b)|static __forceinline bool projectile_flag_test(
+// @source source/items/projectiles.cpp|static __forceinline bool projectile_flag_test(|}
+static constexpr real_vector3d k_axis_x={{1,0,0}};
+static const real_vector3d *const global_forward3d=&k_axis_x;
+// @source source/math/real_math.cpp|void real_vector3d_build_axes_from_vectors(|}
+struct Definition {
+    int primary, secondary, flags, loop_start;
+    unsigned curve[13];
+    real_matrix3x3 rotation;
+    real_point3d offset;
+    float start, end, initial, final_speed, maximum_range;
+};
+struct Sample {
+    unsigned id, effect_index;
+    real_point3d position;
+    real_vector3d velocity;
+    float traveled;
+    int attached;
+};
+using Pose=ParticlePose;
+static_assert(sizeof(Definition)==136 && sizeof(Sample)==40 && sizeof(Pose)==80);
+struct s_projectile_object_datum { long definition_index; unsigned long flags; float time,scale_a; };
+struct projectile_definition {float lifetime, guided1,guided2,start,scale;};
+struct s_object_function_definition {
+    int flags, scripting_name, scale_by, turn_off_with;
+    float min_value;
+    c_function_definition function;
+};
+struct Evaluator {
+    projectile_definition def;
+    s_projectile_object_datum body;
+    const projectile_definition *tag_get(long,long) const {return &def;}
+    s_projectile_object_datum *projectile_object_get_datum(long) {return &body;}
+// @source source/items/projectiles.cpp|bool projectile_compute_function_value(long object_index, long function,|}
+
+    bool object_get_function_value(long object_index,long function,long,float *result,bool *deterministic) {
+        bool active=false;
+        *deterministic=true;
+        return projectile_compute_function_value(object_index,function,0,result,&active,deterministic) && active;
+    }
+    bool object_scripting_get_function_variable(long,long,float*) {return false;}
+    // Only the compact, non-periodic functions validated by projectile_effects.py are supplied.
+    float game_ticks_to_seconds(float ticks) {return ticks*(1.0f/30.0f);}
+    long game_time_get() {__builtin_trap();}
+// @source source/objects/objects.cpp|bool object_function_get_function_value(long object_index, s_object_function_definition *function,|}
+
+    bool evaluate(const Definition &in, const Sample &sample, Pose &out) {
+        def={in.maximum_range,in.initial,in.final_speed,in.start,in.end>in.start?1.0f/(in.end-in.start):0.0f};
+        body={0,sample.attached ? 1ul<<_projectile_perception_attached_bit : 0,sample.traveled,1.0f};
+        out.scale_a=1.0f;
+        out.scale_b=1.0f;
+        bool deterministic;
+        if (in.primary) {
+            if (in.curve[0]) {
+                s_object_function_definition fn{};
+                fn.flags=in.flags;
+                fn.scripting_name=in.primary;
+                fn.function.m_data={sizeof(in.curve),in.curve};
+                if (!object_function_get_function_value(0,&fn,0,&out.scale_a,&deterministic))
+                    return false;
+            } else if (!object_get_function_value(0,in.primary,0,&out.scale_a,&deterministic)) {
+                return false;
+            }
+        }
+        if (in.secondary) object_get_function_value(0,in.secondary,0,&out.scale_b,&deterministic);
+        // All supplied model markers are rigid single-node transforms.
+        real_matrix4x3 frame;
+        frame.scale=1.0f;
+        frame.position=sample.position;
+        real_vector3d_build_axes_from_vectors(&sample.velocity,global_up3d,&frame.rotation.forward,
+                                                &frame.rotation.left,&frame.rotation.up);
+        out.matrix.scale=1.0f;
+        matrix4x3_transform_point(&frame,&in.offset,&out.matrix.position);
+        matrix4x3_transform_vector(&frame,&in.rotation.forward,&out.matrix.rotation.forward);
+        matrix4x3_transform_vector(&frame,&in.rotation.left,&out.matrix.rotation.left);
+        matrix4x3_transform_vector(&frame,&in.rotation.up,&out.matrix.rotation.up);
+        out.id=sample.id;
+        out.effect_index=sample.effect_index;
+        out.loop_start=in.loop_start;
+        return true;
+    }
+};
+extern "C" int h3_gameplay_particle_pose(const Definition *binding,const Sample *sample,Pose *out) {
+    Evaluator context;
+    return context.evaluate(*binding,*sample,*out);
+}
+}
+#pragma pop_macro("projectiles_min")
+#pragma pop_macro("projectiles_max")
+
+// On this host body capsules and vehicle hulls expose a single rigid node.
+// Use the actual attachment transforms from objects.cpp::object_attach_to_node,
+// projectiles.cpp::projectile_attach and projectile_hit_normal_get. In the
+// source the matrix header has both anonymous axes and a named rotation.
+namespace impact_particles_bridge::projectile_effects::attachment {
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_7_depth_bias =|;
+// @source source/math/matrix_math.cpp|real_point3d *matrix4x3_inverse_transform_point(|}
+struct Anchor {
+    real_point3d point;
+    real_vector3d normal;
+};
+namespace axis_names {
+struct real_matrix4x3 {
+    float scale;
+    real_vector3d forward, left, up;
+    real_point3d position;
+};
+static __forceinline real_vector3d *
+// @source source/items/projectiles.cpp|matrix4x3_transpose_transform_normal(const real_matrix4x3 *matrix, const real_vector3d *normal, real_vector3d *result)|}
+struct Reader {
+    struct s_projectile_object_datum {
+        long parent, parent_node_index, node_matrices_offset;
+        real_vector3d hit_normal;
+    } projectile;
+    real_matrix4x3 transform;
+    s_projectile_object_datum *projectile_object_get_datum(long) { return &projectile; }
+    real_matrix4x3 *object_get_world_matrix(long, real_matrix4x3 *out) {
+        *out = transform;
+        return out;
+    }
+// @source source/items/projectiles.cpp|const real_vector3d *projectile_hit_normal_get(long projectile_index, real_vector3d *hit_normal)|}
+};
+}
+extern "C" void h3_projectile_attachment(int inverse, const real_point3d *origin, const real_vector3d *axes,
+                                          const Anchor *input, Anchor *output) {
+    const real_matrix4x3 matrix{1.0f, {axes[0], axes[1], axes[2]}, *origin};
+    const axis_names::real_matrix4x3 node{1.0f, axes[0], axes[1], axes[2], *origin};
+    if (inverse) {
+        matrix4x3_inverse_transform_point(&matrix, &input->point, &output->point);
+        axis_names::matrix4x3_transpose_transform_normal(&node, &input->normal, &output->normal);
+    } else {
+        matrix4x3_transform_point(&matrix, &input->point, &output->point);
+        axis_names::Reader reader{{1, -1, 0, input->normal}, node};
+        reader.projectile_hit_normal_get(0, &output->normal);
+    }
+}
+}
+
+// Only the timer portion of projectile_new/attach/translate is needed here.
+// Collision and range detonations bypass this gate in projectile_translate.
+#pragma push_macro("TLS_RANDOM_SEED")
+#undef TLS_RANDOM_SEED
+#define TLS_RANDOM_SEED seed
+namespace impact_particles_bridge::projectile_effects::fuse {
+enum bit {
+    _projectile_grounded_bit, _projectile_collided_bit, _projectile_stopped_bit,
+    _projectile_timer_started_bit, _projectile_perception_attached_bit,
+    _projectile_attached_bit, _projectile_supercombine_deferred_bit,
+};
+struct Flags {
+    unsigned bits;
+    bool test(bit b) const { return (bits >> b) & 1u; }
+    explicit operator unsigned long() const {return bits;}
+};
+struct Times {
+    float timer_rate,action_timer_rate,supercombine_timer_rate;
+    float scale_a,scale_b,supercombine_timer;
+    int age,action;
+    Flags flags;
+};
+struct Definition {
+    float lifetime_minimum,detonation_timer,attached_detonation_timescale,timer_duration,super_detonation_time;
+    unsigned targeting_flags;
+    int timer_start;
+};
+static_assert(sizeof(Times)==36 && sizeof(Definition)==28);
+static float game_seconds_to_ticks_real(float seconds) {return seconds*30.f;}
+static void projectiles_old_flags_set(Flags *flags,bit b,bool set) {
+    if(set) flags->bits|=1u<<b;
+    else flags->bits&=~(1u<<b);
+}
+// @source source/items/projectiles.cpp|static __forceinline bool projectile_supercombine_flags_test(unsigned long flags, long bit)|}
+struct Timer {
+    using s_projectile_object_datum=Times;
+    Times *projectile_data;
+    Times *projectile_object_get_datum(long) { return projectile_data; }
+// @source source/items/projectiles.cpp|void projectiles_translate_set_action(long projectile_index, short action)|}
+    // The imported helper above only reads the active timer instance.
+    bool step(const Definition *definition, unsigned long *seed, bool started, bool attached, bool boarding) {
+        const long projectile_index=0;
+        Times *projectile=projectile_data;
+        if (!projectile->age) {
+            Times *tail=projectile;
+// @source source/items/projectiles.cpp|float life_factor;|projectile_new_advance_velocity(&datum->linear_velocity
+        }
+        if (attached && !projectile->flags.test(_projectile_perception_attached_bit)) {
+            projectiles_old_flags_set(&projectile->flags,_projectile_perception_attached_bit,true);
+            projectiles_old_flags_set(&projectile->flags,_projectile_attached_bit,boarding);
+// @source source/items/projectiles.cpp|float timescale = 0.0f;|simulation_action_projectile_attached(projectile_index,
+        }
+        if (started) projectiles_old_flags_set(&projectile->flags,_projectile_timer_started_bit,true);
+// @source source/items/projectiles.cpp|projectile->scale_b += projectile->action_timer_rate;|while (time_remaining > 0.0f
+        const bool distance_exceeded=false,detonate=false;
+        switch (projectile->action) {
+        case 1:
+// @source source/items/projectiles.cpp|if (!projectile->flags.test(_projectile_supercombine_deferred_bit) && !distance_exceeded && !detonate &&|if (projectiles_translate_is_predicted(projectile_index))
+            return true;
+        }
+        return false;
+    }
+    // Already-attached needles use the existing supercombine controller.
+    void projectile_check_for_supercombine(long) {}
+};
+extern "C" int h3_projectile_timer(Times *times, const Definition *definition, unsigned *seed_in, int started,
+                                   int attached, int boarding) {
+    unsigned long seed_word=*seed_in;
+    Timer timer{times};
+    int result=timer.step(definition,&seed_word,started,attached,boarding);
+    *seed_in=(unsigned)seed_word;
+    return result;
+}
+}
+#pragma pop_macro("TLS_RANDOM_SEED")

@@ -1,0 +1,171 @@
+// Original custom game option ids, trait template binding, parameter
+// dispatch and range checks. Keep the 32-bit game_variant storage layout
+// in both builds. All ids in the portable UI pack are multiplayer_globals
+// selection indices, so string_id lookups need no dependency on map tags.
+#pragma push_macro("U8")
+#pragma push_macro("S8")
+#pragma push_macro("U16")
+#pragma push_macro("S16")
+#pragma push_macro("U32")
+#undef U8
+#undef S8
+#undef U16
+#undef S16
+#undef U32
+namespace variant_editor {
+// @source source/game/game_variant_parameter_types.h|enum e_game_variant_parameter|;
+// @source source/interface/gui_screens/game_options/game_engine_category_types.h|enum e_game_engine_category|;
+// @source source/interface/text_value_pair_types.h|enum e_text_value_pair_parameter_type|;
+// @source source/interface/user_interface_multiplayer_game_settings_group.cpp|e_game_variant_parameter get_player_trait_parameter_from_template_parameter(|}
+// @source source/game/game_options.cpp|template <typename T> struct s_setting_flags|#pragma pack(push, 4)
+
+// The local exporter resolves initial loadout names into absolute indices.
+// Round trip through a distinct token for "default" (UI string id 1).
+static long selection_name(long index) {return index==-1 ? 1 : index+16;}
+static short absolute_index(long name) {return name==1 ? -1 : short(name-16);}
+static short game_engine_get_multiplayer_weapon_selection_absolute_index(long name) {return absolute_index(name);}
+static long game_engine_get_multiplayer_weapon_selection_name(long index) {return selection_name(index);}
+static short multiplayer_universal_data_get_weapon_set_absolute_index_from_string_id(long name) {return absolute_index(name);}
+static short multiplayer_universal_data_get_vehicle_set_absolute_index_from_string_id(long name) {return absolute_index(name);}
+struct s_multiplayer_vehicle_set {long name;};
+// player_traits.h. Only the two setters below need member access.
+struct c_player_trait_weapons {
+    short m_grenade_count;
+    char m_initial_primary_weapon, m_initial_secondary_weapon;
+    unsigned char tail[4];
+    void set_initial_primary_weapon(long,bool);
+    void set_initial_secondary_weapon(long,bool);
+    void set_initial_primary_weapon_absolute_index(char,bool);
+    void set_initial_secondary_weapon_absolute_index(char,bool);
+};
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set_initial_primary_weapon(long name, bool force)|void c_player_trait_movement::set(
+struct c_player_traits {
+    unsigned char shield[8];
+    c_player_trait_weapons weapon;
+    unsigned char tail[12];
+    c_player_trait_weapons *get_weapons_traits_writeable() {return &weapon;}
+};
+static_assert(sizeof(c_player_traits)==0x1c);
+struct c_game_engine_map_override_options {
+    unsigned long flags;
+    c_player_traits base;
+    short m_weapon_set_absolute_index,m_vehicle_set_absolute_index;
+    // The options UI edits pregame, before main_game_globals.status == 2.
+    // The host accepts only entries in the extracted settings table.
+    void set_weapon_set_absolute_index(short i) {m_weapon_set_absolute_index=i;}
+    void set_vehicle_set_absolute_index(short i) {m_vehicle_set_absolute_index=i;}
+    long get_weapon_set() const {return selection_name(m_weapon_set_absolute_index);}
+};
+struct c_game_engine_variant {
+    unsigned int vtable;
+    union {
+        s_variant_fields fields;
+        struct {
+            unsigned char other[0x128];
+            c_game_engine_map_override_options map_override_options;
+        };
+    };
+};
+static_assert(__builtin_offsetof(c_game_engine_variant,map_override_options)==0x12c);
+// game_options.cpp's only virtual call is the Slayer score accessor.
+// Resolve it to the original concrete method without a platform vptr.
+struct c_game_engine_slayer_variant {
+    unsigned char base[0x1b0];
+    short m_score_to_win;
+    short get_score_to_win() const {return m_score_to_win;}
+    long get_score_to_win_round() const;
+};
+// @source source/game/game_options.cpp|long c_game_engine_slayer_variant::get_score_to_win_round() const|}
+using c_game_engine_base_variant = c_game_engine_slayer_variant;
+struct c_game_engine_vip_variant {
+    unsigned char base[0x1b0];
+    short m_score_to_win_round;
+    enum { _vip_variant_single_vip, _vip_variant_destination_zones_enabled, _vip_variant_end_round_on_vip_death };
+    s_setting_flags<short> m_variant_flags;
+    signed char m_kill_points, m_takedown_points, m_kill_as_vip_points, m_vip_death_points;
+    signed char m_destination_arrival_points, m_suicide_points, m_betrayal_points, m_vip_suicide_points;
+    unsigned char m_vip_selection, m_zone_movement, m_zone_order;
+    unsigned short m_influence_radius;
+    c_player_traits m_vip_team_traits,m_vip_influence_traits,m_vip_traits;
+};
+static_assert(__builtin_offsetof(c_game_engine_vip_variant,m_vip_team_traits)==0x1c2);
+struct c_game_engine_sandbox_variant {
+    unsigned char base[0x1b0];
+    enum { _sandbox_variant_open_channel_voice };
+    s_setting_flags<char> m_variant_flags;
+    short m_respawn_time;
+    c_player_traits m_player_traits;
+};
+struct c_game_engine_territories_variant {unsigned char base[0x1b0]; short flags;};
+struct c_game_engine_assault_variant {unsigned char base[0x1b4]; short m_game_type;};
+struct c_game_engine_ctf_variant {unsigned char base[0x1b2]; signed char m_option_b;};
+static int operator&(s_setting_flags<short> f,int mask){return f.bits & mask;}
+enum { _game_engine_infection = 10 };
+struct c_game_variant {
+    long engine_type;
+    bool get_rules_are_symmetric() const;
+    union {
+        unsigned char variant_storage[0x260];
+        struct {unsigned char head[0x12c]; unsigned long variant_flags;};
+    };
+    c_game_engine_variant *writeable(){return (c_game_engine_variant *)variant_storage;}
+    mutable s_multiplayer_vehicle_set lookup;
+    s_multiplayer_vehicle_set *name_table_get(short index) const {lookup.name=selection_name(index); return &lookup;}
+    static e_text_value_pair_parameter_type get_expected_game_engine_setting_parameter_type(e_game_variant_parameter);
+    bool get_game_engine_setting(e_game_variant_parameter,e_text_value_pair_parameter_type,long *) const;
+    bool set_game_engine_setting(e_game_variant_parameter,e_text_value_pair_parameter_type,long);
+};
+static_assert(__builtin_offsetof(c_game_variant,variant_flags)==0x130);
+#define U8(b,o) (*(unsigned char *)((char *)(b)+(o)))
+#define S8(b,o) (*(signed char *)((char *)(b)+(o)))
+#define U16(b,o) (*(unsigned short *)((char *)(b)+(o)))
+#define S16(b,o) (*(short *)((char *)(b)+(o)))
+#define U32(b,o) (*(unsigned int *)((char *)(b)+(o)))
+// The supplied getter/setter switches intentionally omit template ids.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+e_text_value_pair_parameter_type
+// @source source/game/game_options.cpp|c_game_variant::get_expected_game_engine_setting_parameter_type(e_game_variant_parameter parameter)|}
+// @source source/game/game_options.cpp|bool c_game_variant::get_game_engine_setting(e_game_variant_parameter id,|}
+// @source source/game/game_options.cpp|bool c_game_variant::set_game_engine_setting(enum e_game_variant_parameter parameter,|}
+
+#pragma clang diagnostic pop
+// @source source/game/game_options.cpp|bool c_game_variant::get_rules_are_symmetric() const|}
+extern "C" bool h3_variant_symmetric(long engine, int flags, int assault_type, int ctf_type) {
+    c_game_variant v{};
+    v.engine_type=engine;
+    // Adapter from the compact objective_*.py option slots.
+    if (engine==1) ((c_game_engine_ctf_variant*)v.variant_storage)->m_option_b=(signed char)ctf_type;
+    if (engine==6) ((c_game_engine_vip_variant*)v.variant_storage)->m_variant_flags.bits=(short)flags;
+    if (engine==8) ((c_game_engine_territories_variant*)v.variant_storage)->flags=(short)flags;
+    if (engine==9) ((c_game_engine_assault_variant*)v.variant_storage)->m_game_type=(short)assault_type;
+    return v.get_rules_are_symmetric();
+}
+extern "C" long h3_variant_parameter(long category, long id) {
+    if (id < 0 || id >= k_game_variant_parameter_count || category < -1 || category > 157) return -1;
+    return category==-1 ? id : get_player_trait_parameter_from_template_parameter(
+        (e_game_engine_category)category, (e_game_variant_parameter)id);
+}
+
+// Emulate a menu edit before passing it to the typed variant adapter.
+// Reject the "not a parameter" sentinels before crossing enum boundaries.
+extern "C" bool h3_variant_setting(long id, long input, long *out) {
+    if (id < 0 || id >= k_game_variant_parameter_count || !out || input < -32768 || input > 32767)
+        return false;
+    c_game_variant v{};
+    const auto p=(e_game_variant_parameter)id;
+    const auto type=c_game_variant::get_expected_game_engine_setting_parameter_type(p);
+    const bool names=type==_text_value_pair_parameter_string_id;
+    if (!names && type!=_text_value_pair_parameter_integer) return false;
+    long value=0;
+    if (!v.set_game_engine_setting(p,type,names?selection_name(input):input)
+        || !v.get_game_engine_setting(p,type,&value)) return false;
+    *out=names?absolute_index(value):value;
+    return true;
+}
+} // namespace variant_editor
+#pragma pop_macro("U8")
+#pragma pop_macro("S8")
+#pragma pop_macro("U16")
+#pragma pop_macro("S16")
+#pragma pop_macro("U32")

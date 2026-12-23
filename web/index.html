@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Halo 3" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#060e12" />
+  <title>Halo 3</title>
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/forge.css" />
+  <link rel="stylesheet" href="/lobby.css" />
+  <link rel="stylesheet" href="/settings.css" />
+  <link rel="stylesheet" href="/mobile.css" />
+</head>
+<body>
+  <canvas id="gl-canvas" tabindex="-1" aria-label="Game view"></canvas>
+  <canvas id="hud-canvas"></canvas>
+  <div id="touch-controls" hidden aria-label="Touch controls"></div>
+  <div id="rotate-prompt" hidden role="dialog" aria-modal="true" aria-label="Rotate phone to landscape">
+    <div class="rotate-card">
+      <div class="rotate-icon" aria-hidden="true"></div>
+      <h2>Rotate to Landscape</h2>
+      <p>Turn your phone sideways for full Halo 3 HUD, wider view, and dual-thumb touch controls.</p>
+      <div class="rotate-actions">
+        <button type="button" id="rotate-enter" class="primary-btn">Enter Landscape Fullscreen</button>
+        <button type="button" id="rotate-dismiss" class="sec-btn">Continue in Portrait</button>
+      </div>
+    </div>
+  </div>
+  <button type="button" id="capture-hint" hidden>Click to control the camera</button>
+  <div id="network-wait" role="status" hidden></div>
+  <pre id="frame-stats" hidden aria-label="Frame timing"></pre>
+
+  <div id="loading-overlay" class="overlay">
+    <div class="load-strip">
+      <h1 id="loading-map">Halo 3</h1>
+      <p id="load-text" role="status">Opening lobby…</p>
+      <button type="button" id="cancel-start" hidden>Cancel start</button>
+      <button id="retry-load" class="hidden" type="button">Back to lobby</button>
+      <div class="progress-wrap"><div id="load-bar" class="progress-bar"></div></div>
+    </div>
+  </div>
+
+  <main id="lobby-overlay" class="hidden" aria-labelledby="lobby-title">
+    <canvas id="lobby-background" aria-hidden="true"></canvas>
+    <div id="lobby-screen">
+      <canvas id="lobby-skin" aria-hidden="true"></canvas>
+      <h1 id="lobby-title"></h1>
+      <nav id="lobby-rows" aria-label="Game options">
+        <button class="lobby-row" id="switch-lobby"></button>
+        <div class="lobby-row" id="bot-row" role="group" aria-label="Bots">
+          <label for="bot-select">Bots</label>
+          <span class="bot-choice count">
+          <select id="bot-select" aria-label="Bots">
+            <option value="0">None</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5" selected>5</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+          </select>
+          </span>
+          <span class="bot-choice difficulty">
+            <select id="difficulty-select" aria-label="Bot difficulty" title="Bot difficulty">
+              <option value="0">Easy</option>
+              <option value="1" selected>Normal</option>
+              <option value="2">Heroic</option>
+              <option value="3">Legendary</option>
+              <option value="4">Mythic</option>
+            </select>
+          </span>
+        </div>
+        <label class="lobby-row" id="mode-row"><span>Game</span>
+          <select id="mode-select" aria-label="Game"></select>
+        </label>
+        <label class="lobby-row" id="map-row"><span>Map</span>
+          <select id="map-select" aria-label="Map"></select>
+        </label>
+        <button class="lobby-row" id="play-btn"></button>
+      </nav>
+      <button type="button" id="game-options-btn" aria-haspopup="dialog" aria-controls="game-options">
+        <span>Game options</span><span class="room-detail">Edit rules</span>
+      </button>
+      <section id="room-bar" aria-label="Private multiplayer">
+        <button type="button" id="multiplayer-btn" aria-haspopup="dialog">
+          <span>Multiplayer</span><span class="room-detail">Create or join a room</span>
+        </button>
+        <div id="room-tools" hidden>
+          <button type="button" id="room-info" aria-haspopup="dialog">Room <strong id="room-code"></strong></button>
+          <button type="button" id="copy-invite">Copy invite</button>
+          <button type="button" id="room-team" hidden>Team</button>
+          <button type="button" id="leave-room">Leave</button>
+        </div>
+        <p id="room-notice" role="status"></p>
+      </section>
+      <p id="lobby-map"></p>
+      <p id="lobby-count"></p>
+      <ol id="lobby-roster" aria-label="Players"></ol>
+      <footer id="lobby-options">
+        <button id="armor-btn">Customize armor</button>
+        <button id="settings-btn">Settings &amp; controls</button>
+      </footer>
+    </div>
+  </main>
+
+  <dialog id="multiplayer" aria-labelledby="multiplayer-title">
+    <form id="room-form" autocomplete="off">
+      <header>
+        <h2 id="multiplayer-title">Multiplayer</h2>
+        <button id="room-close" type="button">Back</button>
+      </header>
+      <label for="player-name">Player name</label>
+      <input id="player-name" maxlength="15" placeholder="Player" spellcheck="false">
+      <div id="room-setup">
+        <button id="create-room" type="button" class="room-primary">Create private room</button>
+        <div class="rooms-header">
+          <span>Active lobbies</span>
+          <button id="refresh-rooms" type="button" class="room-mini">Refresh</button>
+        </div>
+        <ol id="active-rooms" aria-label="Active lobbies"></ol>
+        <p id="rooms-empty" class="rooms-empty">Checking active lobbies…</p>
+        <label for="join-code">Or join by code / link</label>
+        <div class="join-row">
+          <input id="join-code" placeholder="5-letter code or invite link" spellcheck="false" autocapitalize="characters" maxlength="512">
+          <button id="join-room" type="submit">Join</button>
+        </div>
+        <p>Up to 8 players, including bots. The leader chooses the game and map.</p>
+      </div>
+      <div id="room-details" hidden>
+        <button id="save-player" type="submit" class="room-primary">Save name</button>
+        <label for="room-url">Private invite link</label>
+        <div class="join-row">
+          <input id="room-url" readonly>
+          <button id="room-copy-link" type="button">Copy</button>
+        </div>
+        <ol id="room-players" aria-label="Room members"></ol>
+        <button id="balance-teams" type="button" hidden>Balance teams</button>
+        <button id="delete-room" type="button" class="room-danger">Delete room</button>
+      </div>
+      <p role="status" id="room-error"></p>
+    </form>
+  </dialog>
+
+  <dialog id="game-options" aria-labelledby="game-title">
+    <header class="game-head">
+      <div>
+        <h2 id="game-title">Game options</h2>
+        <p id="game-base"></p>
+      </div>
+      <button type="button" id="game-cancel">Cancel</button>
+    </header>
+    <div class="game-inputs">
+      <label>Variant name<input type="text" id="game-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
+      <label>Find a setting<input type="search" id="game-search" placeholder="Search all settings" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <div class="game-content">
+      <nav id="game-sections" aria-label="Settings categories"></nav>
+      <section class="game-pane" aria-label="Game rules">
+        <div class="game-heading">
+          <strong id="game-section"></strong>
+          <button type="button" id="game-reset">Reset all</button>
+        </div>
+        <div id="game-rules"></div>
+        <p id="game-hint"></p>
+      </section>
+    </div>
+    <footer class="game-foot">
+      <div id="game-status" role="status"></div>
+      <div class="game-controls">
+        <button type="button" id="game-delete" hidden>Delete</button>
+        <button type="button" id="game-copy" hidden>Save a copy</button>
+        <button type="button" id="game-use">Use once</button>
+        <button type="button" id="game-save">Save &amp; use</button>
+      </div>
+    </footer>
+  </dialog>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form method="dialog">
+      <h2 id="settings-title">Settings &amp; controls</h2>
+      <div class="settings-tabs" role="tablist" aria-label="Settings">
+        <button id="general-tab" type="button" role="tab" aria-selected="true" aria-controls="general-panel">General</button>
+        <button id="xbox-tab" type="button" role="tab" aria-selected="false" aria-controls="xbox-panel" tabindex="-1">Xbox controller</button>
+        <button id="keys-tab" type="button" role="tab" aria-selected="false" aria-controls="keys-panel" tabindex="-1">Keyboard &amp; mouse</button>
+      </div>
+      <div class="settings-body">
+      <section id="general-panel" role="tabpanel" aria-labelledby="general-tab">
+        <div class="settings-columns">
+          <div>
+            <h3>Display &amp; audio</h3>
+            <label>3D resolution
+              <select id="render-scale">
+            <option value="auto">Auto</option>
+            <option value="100">100% (native)</option>
+            <option value="85">85%</option>
+            <option value="75">75%</option>
+            <option value="67">67%</option>
+            <option value="50">50%</option>
+            <option value="42">42%</option>
+            <option value="33">33%</option>
+            <option value="25">25%</option>
+          </select>
+        </label>
+            <label class="setting-range">Master volume <output for="vol-slider" id="vol-val">70%</output>
+              <input id="vol-slider" type="range" min="0" max="100" step="5" value="70" />
+            </label>
+            <label class="check-row"><input id="fullscreen-toggle" type="checkbox" /> Fullscreen</label>
+            <p id="fullscreen-ios-hint" hidden style="margin:-8px 0 12px 24px;font-size:12px;line-height:1.3;color:#9cc7e6">iPhone Safari: tap Share &rarr; Add to Home Screen (or &equiv; &rarr; Hide Toolbar) for fullscreen.</p>
+            <label class="check-row"><input id="stats-toggle" type="checkbox" /> Frame times (F3)</label>
+            <label class="check-row"><input id="centered-crosshair" type="checkbox" /> Centered crosshair</label>
+          </div>
+          <div>
+            <h3>Mouse</h3>
+            <label class="setting-range">Sensitivity <output for="sens-slider" id="sens-val">1</output>
+              <input id="sens-slider" type="range" min="0.1" max="10" step="0.1" value="1" />
+            </label>
+            <label class="setting-range">Zoom multiplier <output for="zoom-slider" id="zoom-val">1</output>
+              <input id="zoom-slider" type="range" min="0.1" max="3" step="0.1" value="1" />
+            </label>
+            <label class="setting-range">Vehicle multiplier <output for="vehicle-slider" id="vehicle-val">1</output>
+              <input id="vehicle-slider" type="range" min="0.1" max="3" step="0.1" value="1" />
+            </label>
+            <label class="check-row"><input id="invert-y" type="checkbox" /> Invert mouse Y-axis</label>
+            <h3 style="margin-top:16px">Touch (CODM style)</h3>
+            <label>Touch controls
+              <select id="touch-mode">
+                <option value="auto">Auto (touch devices)</option>
+                <option value="on">Always on</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+            <label>Fire mode
+              <select id="touch-fire-mode">
+                <option value="hip">Manual (Hip-Fire)</option>
+                <option value="ads">CODM 1-Tap ADS Fire</option>
+                <option value="auto">CODM Auto-Fire (Simple)</option>
+              </select>
+            </label>
+            <label>ADS button
+              <select id="touch-ads-mode">
+                <option value="hybrid">Hybrid (Tap or Hold)</option>
+                <option value="tap">Tap to toggle</option>
+                <option value="hold">Hold to scope</option>
+              </select>
+            </label>
+            <label>Aim curve
+              <select id="touch-aim-curve">
+                <option value="accel">Speed Acceleration (CODM)</option>
+                <option value="fixed">Fixed Speed</option>
+              </select>
+            </label>
+            <label>Gyroscope aim
+              <select id="touch-gyro">
+                <option value="off">Off</option>
+                <option value="scoped">While scoped</option>
+                <option value="always">Always on</option>
+              </select>
+            </label>
+            <label class="setting-range">Touch look speed <output for="touch-sens-slider" id="touch-sens-val">1.4</output>
+              <input id="touch-sens-slider" type="range" min="0.3" max="3.5" step="0.1" value="1.4" />
+            </label>
+          </div>
+        </div>
+      </section>
+      <section id="xbox-panel" role="tabpanel" aria-labelledby="xbox-tab" hidden>
+        <div class="preset-fields">
+          <label>Button layout<select id="controller-layout"></select></label>
+          <label>Stick layout<select id="stick-layout"></select></label>
+          <label>Look sensitivity<select id="stick-sensitivity"></select></label>
+        </div>
+        <div id="pad-diagram">
+          <img width="432" height="256" alt="" id="pad-art" />
+          <dl id="button-map" aria-label="Controller buttons"></dl>
+        </div>
+        <div class="pad-toggles">
+          <label class="check-row"><input id="invert-stick" type="checkbox" /> Invert look</label>
+          <label class="check-row"><input id="flight-stick" type="checkbox" /> Invert flight controls</label>
+        </div>
+      </section>
+      <section id="keys-panel" role="tabpanel" aria-labelledby="keys-tab" hidden>
+      <h3>On foot</h3>
+      <div class="controls-box">
+        <span><b>WASD</b> Move</span>
+        <span><b>Space</b> Jump</span>
+        <span><b>Ctrl/C</b> Crouch</span>
+        <span><b>LMB</b> Fire</span>
+        <span><b>RMB</b> Zoom / Dual-Fire</span>
+        <span><b>Q/F</b> Melee</span>
+        <span><b>G / 2</b> Grenade / Cycle</span>
+        <span><b>R</b> Reload</span>
+        <span><b>Tab/1</b> Swap</span>
+        <span><b>E / V</b> Pickup / Dual-Wield</span>
+        <span><b>X</b> Equipment</span>
+        <span><b>B</b> Sandbox Arsenal</span>
+        <span><b>H</b> Scoreboard</span>
+        <span><b>M</b> Mute</span>
+        <span><b>Shift + F3</b> Save frame times</span>
+      </div>
+      <h3>Vehicles</h3>
+      <div class="controls-box">
+        <span><b>E</b> Enter / Exit / Flip</span>
+        <span><b>Tab</b> Change seat</span>
+        <span><b>WASD</b> Drive</span>
+        <span><b>Mouse</b> Aim / Steer</span>
+        <span><b>Shift</b> Boost</span>
+        <span><b>Q/F</b> Detach turret</span>
+      </div>
+      <h3>Forge</h3>
+      <div class="controls-box">
+        <span><b>B</b> Palette</span>
+        <span><b>E</b> Grab / Place</span>
+        <span><b>R + mouse</b> Rotate</span>
+        <span><b>V</b> Duplicate</span>
+        <span><b>X</b> Delete</span>
+        <span><b>T</b> Test / Edit</span>
+      </div>
+      </section>
+      </div>
+      <div class="settings-footer"><button id="settings-done">Done</button></div>
+    </form>
+  </dialog>
+
+  <section id="armor-overlay" class="hidden" aria-label="Armor customization">
+    <div class="armor-column">
+      <div class="appearance-heading">
+        <h2>Appearance</h2>
+        <canvas id="profile-emblem" width="64" height="64" aria-label="Current emblem"></canvas>
+      </div>
+      <div class="appearance-tabs" aria-label="Choose what to customize">
+        <button type="button" id="custom-armor" aria-controls="armor-pieces">Armor</button>
+        <button type="button" id="custom-emblem" aria-controls="emblem-pieces">Emblem</button>
+      </div>
+      <div id="armor-pieces"></div>
+      <div id="emblem-pieces" hidden>
+        <label>Icon <select id="emblem-icon"></select></label>
+        <label>Background <select id="emblem-background"></select></label>
+        <label>Alternate icon <input id="emblem-alternate" type="checkbox"></label>
+      </div>
+      <div class="appearance-channels" id="color-channels" aria-label="Choose a color channel"></div>
+      <p><span id="color-role"></span><span id="armor-color-name"></span></p>
+      <div id="armor-colors" role="group" aria-labelledby="color-role"></div>
+      <div class="armor-actions">
+        <button id="armor-done" class="primary-btn">Done</button>
+        <button id="armor-default" class="sec-btn">Reset</button>
+      </div>
+    </div>
+    <div id="armor-stage" tabindex="0" role="group" aria-label="Drag or use left and right to rotate. Scroll or use up and down to zoom.">
+      <div id="armor-viewport" aria-hidden="true"></div>
+      <div class="armor-view-tools"><span>Drag to rotate</span><button class="sec-btn" id="armor-zoom">Full body</button></div>
+    </div>
+  </section>
+
+  <div id="forge-hints" class="hidden">
+    <div id="forge-mode"></div>
+    <div id="forge-help"></div>
+  </div>
+  <output id="forge-notice" role="status" class="hidden"></output>
+  <section id="forge-menu" role="dialog" aria-modal="true" aria-labelledby="forge-title" class="hidden">
+    <div id="forge-screen" class="forge-panel">
+      <canvas id="forge-skin" aria-hidden="true"></canvas>
+      <div id="forge-status">
+        <span id="forge-map-label"></span>
+        <span id="forge-budget"></span>
+      </div>
+      <div id="forge-detail"></div>
+      <nav id="forge-tabs" aria-label="Forge menu">
+        <button type="button" data-category="weapon">WEAPONS</button>
+        <button type="button" data-category="vehicle">VEHICLES</button>
+        <button type="button" data-category="equipment">EQUIPMENT</button>
+        <button type="button" data-category="variant">MAP VARIANTS</button>
+      </nav>
+      <button type="button" id="forge-prev-cat" aria-label="Previous category">&#x2039;</button>
+      <h2 id="forge-title">WEAPONS</h2>
+      <button type="button" id="forge-next-cat" aria-label="Next category">&#x203A;</button>
+      <span id="forge-col-number" class="forge-col-head">#</span>
+      <span id="forge-col-object" class="forge-col-head">OBJECT</span>
+      <span id="forge-col-cost" class="forge-col-head">COST</span>
+      <span id="forge-variants-head" class="forge-col-head hidden">MAP VARIANTS</span>
+      <div id="forge-list"></div>
+      <button type="button" id="forge-prev-arrow" class="forge-scroll-arrow hidden" aria-label="Scroll up" tabindex="-1"></button>
+      <button type="button" id="forge-next-arrow" class="forge-scroll-arrow hidden" aria-label="Scroll down" tabindex="-1"></button>
+      <div id="forge-variants" class="hidden">
+        <form id="forge-properties" class="hidden">
+          <label for="forge-respawn">Respawn <span id="forge-delay-unit">seconds</span></label>
+          <input id="forge-respawn" type="number" min="0" max="255" step="1" required
+                 aria-label="Respawn delay in seconds, zero for never" />
+          <button type="submit">Apply</button>
+        </form>
+        <form id="forge-save">
+          <input id="variant-name" maxlength="32" placeholder="Variant name" aria-label="Variant name" required />
+          <button type="submit">Save</button>
+        </form>
+        <div id="forge-saves"></div>
+        <div class="forge-tools">
+          <button type="button" id="forge-undo">Undo</button>
+          <button type="button" id="forge-redo">Redo</button>
+          <button type="button" id="forge-revert">Restore Map</button>
+          <button type="button" id="forge-clear">Clear Palette Items</button>
+        </div>
+      </div>
+      <footer id="forge-footer">
+        <button type="button" id="forge-close">Done</button>
+        <button type="button" id="forge-test">Playtest</button>
+      </footer>
+    </div>
+  </section>
+
+  <div id="pause-overlay" class="overlay hidden">
+    <div class="panel">
+      <div class="eyebrow" id="pause-status">SIMULATION PAUSED</div>
+      <h2 id="pause-map"></h2>
+      <div class="btn-col">
+        <button id="resume-btn" class="primary-btn">RESUME MATCH</button>
+        <button id="fullscreen-btn" type="button" class="sec-btn" aria-pressed="false">Fullscreen: Off</button>
+        <button id="mute-btn" class="sec-btn">Mute (M)</button>
+        <button id="display-btn" class="sec-btn">Settings &amp; controls</button>
+        <button id="export-stats" type="button" class="sec-btn" hidden>Save frame times</button>
+        <button id="restart-btn" class="sec-btn">Restart Match</button>
+        <button id="lobby-btn" class="sec-btn">Return to Lobby</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="arsenal-overlay" class="overlay hidden">
+    <div class="panel arsenal-panel">
+      <div class="arsenal-head">
+        <div>
+          <div class="eyebrow">FULL HALO 3 SANDBOX (PRESS B TO TOGGLE)</div>
+          <h2>SANDBOX ARSENAL</h2>
+        </div>
+        <button id="arsenal-close" class="sec-btn">Close [B]</button>
+      </div>
+      <h3>28 Weapons</h3>
+      <div id="arsenal-weapons" class="arsenal-grid"></div>
+      <h3>12 Equipment &amp; Powerups</h3>
+      <div id="arsenal-equipment" class="arsenal-grid"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

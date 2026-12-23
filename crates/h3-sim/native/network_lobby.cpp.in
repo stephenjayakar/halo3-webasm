@@ -1,0 +1,2353 @@
+// Headless, freestanding System Link Custom Games lobby controller.
+// Compiles original Halo 3 networking routines directly from the supplied
+// reference tree via build-time // @source slices (network_session_membership,
+// join gates, slot selection, leader/boot, host election/migration, team
+// assignment, team picker, map load & pre-game countdown, invite description).
+//
+// Pure POD room state: zero heap allocations, zero mutable cross-room globals,
+// and all transient pointers inside H3NetworkLobby are cleared to null before
+// every C-ABI call returns so JS/Cloudflare Workers can serialize and restore
+// raw WASM bytes across rooms or restarts.
+
+#if defined(__H3_LOBBY_STANDALONE__)
+extern "C" {
+#pragma clang optimize off
+void *memcpy(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = static_cast<unsigned char *>(dst);
+    const unsigned char *s = static_cast<const unsigned char *>(src);
+    for (unsigned long i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+void *memmove(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = static_cast<unsigned char *>(dst);
+    const unsigned char *s = static_cast<const unsigned char *>(src);
+    if (d < s) {
+        for (unsigned long i = 0; i < n; ++i) d[i] = s[i];
+    } else if (d > s) {
+        for (unsigned long i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+void *memset(void *dst, int c, unsigned long n) {
+    unsigned char *d = static_cast<unsigned char *>(dst);
+    unsigned char v = static_cast<unsigned char>(c);
+    for (unsigned long i = 0; i < n; ++i) d[i] = v;
+    return dst;
+}
+int memcmp(const void *a, const void *b, unsigned long n) {
+    const unsigned char *pa = static_cast<const unsigned char *>(a);
+    const unsigned char *pb = static_cast<const unsigned char *>(b);
+    for (unsigned long i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+}
+#pragma clang optimize on
+}
+#endif
+
+// Match Halo 3 / Xbox / Windows 16-bit wchar_t on wasm32-unknown-unknown.
+#define wchar_t char16_t
+
+#ifndef HALO3_64BIT
+#define HALO3_64BIT 1
+#define H3_LOBBY_DEFINED_64BIT 1
+#endif
+#ifndef HALO3_BOTS_ENABLED
+#define HALO3_BOTS_ENABLED 1
+#define H3_LOBBY_DEFINED_BOTS 1
+#endif
+#ifndef HALO3_NO_AUTO_HOPPER
+#define HALO3_NO_AUTO_HOPPER 1
+#define H3_LOBBY_DEFINED_NO_AUTO_HOPPER 1
+#endif
+
+#ifndef NULL
+#define NULL nullptr
+#endif
+#ifndef NONE
+#define NONE (-1)
+#define H3_LOBBY_DEFINED_NONE 1
+#endif
+#ifndef FLAG
+#define FLAG(b) (1UL << (b))
+#define H3_LOBBY_DEFINED_FLAG 1
+#endif
+#ifndef TEST_BIT
+#define TEST_BIT(x, b) (((x) & (1u << (b))) != 0)
+#define H3_LOBBY_DEFINED_TEST_BIT 1
+#endif
+#ifndef MIN
+// @source source/cseries/cseries.h|#define MIN(a, b)|
+#endif
+#ifndef MAX
+// @source source/cseries/cseries.h|#define MAX(a, b)|
+#endif
+#ifndef PIN
+// @source source/cseries/cseries.h|#define PIN(v, lo, hi)|
+#endif
+#ifndef NUMBEROF
+#define NUMBEROF(arr) (sizeof(arr) / sizeof((arr)[0]))
+#define H3_LOBBY_DEFINED_NUMBEROF 1
+#endif
+
+namespace network_lobby {
+static long ui_get_session_game_start_status_impl(long *out_error, unsigned long *out_mask);
+static bool lc_squad_local_peer_is_leader_impl();
+} // namespace network_lobby
+
+static inline long user_interface_get_session_game_start_status(void *out_error, unsigned long *out_mask) {
+    return network_lobby::ui_get_session_game_start_status_impl(reinterpret_cast<long *>(out_error), out_mask);
+}
+static inline bool network_life_cycle_squad_local_peer_is_leader() {
+    return network_lobby::lc_squad_local_peer_is_leader_impl();
+}
+
+namespace network_lobby {
+
+using size_t = decltype(sizeof(0));
+
+#if !defined(__H3_LOBBY_STANDALONE__)
+static inline void *memcpy(void *dst, const void *src, size_t n) { return __builtin_memcpy(dst, src, n); }
+static inline void *memmove(void *dst, const void *src, size_t n) { return __builtin_memmove(dst, src, n); }
+static inline void *memset(void *dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
+static inline int memcmp(const void *a, const void *b, size_t n) { return __builtin_memcmp(a, b, n); }
+#endif
+
+static inline size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+static inline void XMemSet(void *dst, int c, size_t n) { memset(dst, c, n); }
+
+// ---------------------------------------------------------------------------
+// Core types & enums imported directly from Halo 3 decomp
+// ---------------------------------------------------------------------------
+
+// @source source/cseries/maximum.h|template <typename t_type> __forceinline const t_type &maximum|}
+// @source source/math/integer_math_count_bits.h|template <typename T> inline unsigned long count_bits|}
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|}
+;
+template <typename t_enum, typename t_storage, long k_count>
+// @source source/cseries/cseries_wrapped.h|class c_flags :|}
+;
+// @source source/memory/static_arrays_flags.h|template <long k_maximum_count> class c_static_flags_no_init|}
+;
+template <long k_maximum_count> class c_static_flags : public c_static_flags_no_init<k_maximum_count> {
+public:
+    __forceinline c_static_flags() { this->clear(); }
+};
+
+enum e_controller_index {
+    _controller_index_0 = 0,
+    _controller_index_1 = 1,
+    _controller_index_2 = 2,
+    _controller_index_3 = 3,
+    k_number_of_controllers = 4,
+    k_any_controller = -1,
+};
+enum e_campaign_id { _campaign_id_none = -1 };
+enum e_map_id { _map_id_none = -1 };
+enum e_gui_game_mode { _gui_game_mode_none = -1, _gui_game_mode_custom_games = 0, _gui_game_mode_map_editor = 3 };
+enum e_transport_platform { _transport_platform_xenon = 0, _transport_platform_windows = 1 };
+enum e_network_observer_owner { _network_observer_owner_squad = 0, _network_observer_owner_group = 1 };
+enum e_network_message_type {
+    _network_message_type_join_refuse = 0,
+    _network_message_type_session_boot = 1,
+    _network_message_type_session_disband = 2,
+    _network_message_type_boot_machine = 3,
+    _network_message_type_delegate_leadership = 4,
+    _network_message_type_peer_properties = 5,
+    _network_message_type_player_remove = 6,
+};
+enum e_life_cycle_state_transition_type { _life_cycle_state_transition_none = 0 };
+enum e_campaign_difficulty_level { _campaign_difficulty_level_normal = 1 };
+enum e_gui_location { _gui_location_main_menu = 0, _gui_location_pregame_lobby = 1, _gui_location_in_game = 2 };
+
+// @source source/networking/session/network_session_peer_state_types.h|enum e_network_session_peer_state|}
+;
+// @source source/networking/session/network_session_peer_properties_status_flags_types.h|enum e_network_session_peer_properties_status_flags|}
+;
+// @source source/networking/session/network_session_class.h|enum e_network_session_class|}
+;
+// @source source/networking/session/network_session_types.h|enum e_network_session_type|}
+;
+// @source source/networking/session/network_session_types.h|enum e_network_session_state|}
+;
+// @source source/networking/session/network_session_types.h|enum e_network_session_mode|}
+;
+// @source source/networking/session/network_session_types.h|enum e_network_join_refuse_reason|}
+;
+// @source source/networking/session/network_session_boot_reason_types.h|enum e_network_session_boot_reason|}
+;
+// @source source/networking/session/network_game_countdown_delayed_reason_types.h|enum e_network_game_countdown_delayed_reason|}
+;
+// @source source/networking/session/network_game_start_mode_types.h|enum e_network_game_start_mode|}
+;
+// @source source/networking/session/session_game_start_error_types.h|enum e_session_game_start_error|}
+;
+// @source source/networking/logic/network_game_privacy_types.h|enum e_network_game_privacy|}
+;
+// @source source/networking/logic/life_cycle/peer_property_flag_test_types.h|enum e_peer_property_flag_test_type|}
+;
+// @source source/networking/bandwidth_configuration_host_preference_types.h|enum e_bandwidth_configuration_host_preference|}
+;
+// @source source/networking/logic/network_join_queue_types.h|enum e_network_join_queue_mode|}
+;
+
+// @source source/networking/transport/transport_security.h|struct s_transport_secure_address|}
+;
+enum {
+// @source source/networking/transport/transport_security_types.h|    k_transport_secure_identifier_length = 8,|}
+;
+// @source source/networking/transport/transport_security_types.h|struct s_transport_secure_identifier|}
+;
+// @source source/networking/transport/transport_security_types.h|struct s_transport_secure_key|}
+;
+// @source source/networking/transport/transport_security_types.h|struct s_transport_session_description|}
+;
+struct transport_address {
+    unsigned char raw[4];
+    unsigned short port;
+    unsigned short address_length;
+};
+struct s_transport_unique_identifier {
+    unsigned char data[6];
+};
+
+// @source source/game/player_identifier_types.h|struct s_player_identifier|}
+;
+// @source source/game/player_identifier_types.h|__forceinline bool player_identifier_compare|}
+// @source source/game/player_identifier_types.h|struct s_machine_identifier|}
+;
+// @source source/game/player_configuration.h|struct s_emblem_info|}
+;
+// @source source/game/player_configuration.h|struct s_player_appearance|}
+;
+// @source source/game/player_configuration.h|struct s_queried_player_global_statistics|}
+;
+// @source source/game/player_configuration.h|struct s_queried_player_hopper_statistics|}
+;
+// @source source/game/player_configuration.h|struct s_calculated_player_statistics|}
+;
+// @source source/game/player_configuration.h|struct s_player_displayed_statistics|}
+;
+// @source source/game/player_configuration.h|struct s_player_configuration_from_client|}
+;
+// @source source/game/player_configuration.h|struct s_player_matchmaking_properties|}
+;
+// @source source/game/player_configuration.h|struct s_player_configuration_from_host|}
+;
+struct s_player_configuration {
+// @source source/game/player_configuration.h|    s_player_configuration_from_client client;|}
+;
+
+// @source source/networking/session/network_session_peer_types.h|struct s_network_session_peer_connectivity|}
+;
+// @source source/networking/session/network_session_peer_types.h|struct s_network_session_peer_properties|}
+;
+struct s_network_session_peer {
+// @source source/networking/session/network_session_peer_types.h|    s_transport_secure_address secure_address;|}
+;
+// @source source/networking/session/network_session_membership_types.h|struct s_network_session_player|}
+;
+// @source source/networking/session/network_session_join_request_types.h|struct s_network_session_join_request_peer|}
+;
+// @source source/networking/session/network_session_join_request_types.h|struct s_network_session_join_request_player|}
+;
+// @source source/networking/session/network_session_join_request_types.h|struct s_network_session_join_request_payload|}
+;
+struct s_network_session_join_request {
+// @source source/networking/session/network_session_join_request_types.h|    unsigned __int64 join_nonce;|}
+;
+// @source source/networking/session/network_session_find_host_types.h|struct s_network_session_find_host|}
+;
+// @source source/networking/session/network_session_parameter_session_types.h|struct s_network_session_parameter_session_mode|}
+;
+// @source source/networking/session/network_session_parameter_session_types.h|struct s_network_session_parameter_session_size|}
+;
+// @source source/networking/session/network_session_parameter_game_start_status_types.h|struct s_network_session_parameter_game_start_status|}
+;
+// @source source/networking/session/network_session_parameter_payload_types.h|struct s_network_session_privacy_mode|}
+;
+// @source source/networking/session/network_session_parameter_payload_types.h|struct s_network_session_parameter_countdown_timer|}
+;
+// @source source/networking/network_team_picker_player_types.h|struct s_network_team_picker_player|}
+;
+
+// Verify original Halo 3 layout parity on both wasm32 and native x64.
+static_assert(sizeof(s_transport_secure_address) == 0x24, "secure_address_size");
+static_assert(sizeof(s_transport_session_description) == 60, "session_description_size");
+static_assert(sizeof(s_player_configuration_from_client) == 0xc8, "client_config_size");
+static_assert(sizeof(s_player_configuration_from_host) == 0x48, "host_config_size");
+static_assert(sizeof(s_player_configuration) == 0x110, "player_config_size");
+static_assert(sizeof(s_network_session_peer_properties) == 0xc0, "peer_properties_size");
+static_assert(sizeof(s_network_session_peer) == 0x118, "session_peer_size");
+static_assert(sizeof(s_network_session_player) == 0x138, "session_player_size");
+static_assert(sizeof(s_network_session_join_request) == 0x878, "join_request_size");
+static_assert(sizeof(s_network_session_parameter_countdown_timer) == 24, "countdown_timer_size");
+static_assert(sizeof(s_network_session_parameter_game_start_status) == 12, "game_start_status_size");
+
+// ---------------------------------------------------------------------------
+// Boundary shims (per-call stack context; zero mutable global room state)
+// ---------------------------------------------------------------------------
+
+class c_network_session;
+class c_network_session_membership;
+class c_network_session_parameters;
+struct s_network_message_membership_update;
+struct s_network_message_membership_update_peer_properties;
+
+struct s_network_session_shared_membership;
+// @source source/networking/session/network_session_membership.h|struct s_network_session_shared_membership|}
+;
+inline s_network_session_shared_membership::s_network_session_shared_membership() {
+    memset(this, 0, sizeof(*this));
+}
+// @source source/networking/session/network_session_membership.h|struct s_peer_channel|}
+;
+// @source source/networking/session/network_session_membership.h|struct s_player_add_queue_entry|}
+;
+// @source source/networking/session/network_session_membership.h|class c_network_session_membership|}
+;
+
+// Lightweight session parameter slots preserving exact Halo 3 flags & payloads.
+template <typename T>
+struct c_generic_network_session_parameter {
+    unsigned long m_flags;
+    bool m_peers_updated[16];
+    T m_data;
+    T m_requested_data;
+
+    void clear() {
+        m_flags = 0;
+        memset(m_peers_updated, 0, sizeof(m_peers_updated));
+        memset(&m_data, 0, sizeof(m_data));
+        memset(&m_requested_data, 0, sizeof(m_requested_data));
+    }
+    bool get_allowed() const { return (m_flags & 1) != 0; }
+    bool set_allowed() const { return true; }
+    bool change_request_allowed() const { return true; }
+    const T *get() const { return get_allowed() ? &m_data : nullptr; }
+    void set_update_required() {
+        m_flags |= 1;
+        memset(m_peers_updated, 0, sizeof(m_peers_updated));
+    }
+    void notify_set_update_required() { set_update_required(); }
+    void set_desires_change_request() {}
+    bool set(const T *value) {
+        if (memcmp(&m_data, value, sizeof(T)) != 0 || !get_allowed()) {
+            m_data = *value;
+            set_update_required();
+        }
+        return true;
+    }
+    bool request_change(const T *value) { return set(value); }
+};
+
+struct c_network_session_parameter_session_mode : c_generic_network_session_parameter<s_network_session_parameter_session_mode> {
+    e_network_session_mode get() const { return get_allowed() ? m_data.mode : _network_session_mode_none; }
+    bool set(e_network_session_mode mode) {
+        if (m_data.mode != mode || !get_allowed()) {
+            m_data.sequence++;
+            m_data.mode = mode;
+            set_update_required();
+        }
+        return true;
+    }
+};
+
+struct c_network_session_parameter_session_size : c_generic_network_session_parameter<s_network_session_parameter_session_size> {
+    bool set_max_peer_count(long maximum_peer_count);
+    bool set_max_player_count(long maximum_player_count);
+};
+
+struct c_network_session_parameter_countdown_timer : c_generic_network_session_parameter<s_network_session_parameter_countdown_timer> {
+    bool set(bool running, long countdown, e_network_game_countdown_delayed_reason reason,
+             const s_player_identifier *culprit);
+    bool request_change(bool running, long countdown, e_network_game_countdown_delayed_reason reason,
+                        const s_player_identifier *culprit);
+    bool handle_change_request_payload(const void *payload);
+    bool set_internal(bool running, long countdown, long delayed_countdown,
+                      e_network_game_countdown_delayed_reason reason, const s_player_identifier *culprit);
+};
+
+struct c_network_session_parameter_game_start_status : c_generic_network_session_parameter<s_network_session_parameter_game_start_status> {
+    bool set(const s_network_session_parameter_game_start_status *__restrict start_status);
+};
+
+struct c_network_session_parameter_ui_game_mode : c_generic_network_session_parameter<e_gui_game_mode> {
+    bool set(e_gui_game_mode mode) { return c_generic_network_session_parameter<e_gui_game_mode>::set(&mode); }
+};
+
+struct c_network_session_parameter_start_mode : c_generic_network_session_parameter<e_network_game_start_mode> {
+    bool set(e_network_game_start_mode mode) {
+        return c_generic_network_session_parameter<e_network_game_start_mode>::set(&mode);
+    }
+};
+
+struct s_network_session_matchmaking_hopper {
+    unsigned short hopper_identifier;
+    bool require_hosts_on_multiple_teams;
+};
+struct s_network_session_matchmaking_hopper_list {
+    long hopper_load_status;
+    long membership_update_number;
+};
+struct s_saved_film_description {
+    long film_type;
+    e_campaign_id campaign_id;
+    e_campaign_difficulty_level difficulty;
+    long controller_index;
+    char file_path[4];
+};
+struct s_network_session_parameter_saved_film_game_options {
+    struct { long determinism_version; } options;
+};
+
+class c_network_session_parameters {
+public:
+    struct s_network_session_parameters_internal {
+        c_network_session_parameter_session_mode session_mode;
+        c_network_session_parameter_session_size session_size;
+        c_generic_network_session_parameter<s_network_session_privacy_mode> privacy_mode;
+        c_network_session_parameter_ui_game_mode ui_game_mode;
+        c_network_session_parameter_start_mode start_mode;
+        c_network_session_parameter_countdown_timer countdown_timer;
+        c_network_session_parameter_game_start_status game_start_status;
+        c_generic_network_session_parameter<s_network_session_matchmaking_hopper> matchmaking_hopper;
+        c_generic_network_session_parameter<s_network_session_matchmaking_hopper_list> matchmaking_hopper_list;
+        c_generic_network_session_parameter<s_saved_film_description> saved_film;
+        c_generic_network_session_parameter<s_network_session_parameter_saved_film_game_options> saved_film_game_options;
+    };
+
+    c_network_session *m_session;
+    bool m_initial_update_received;
+    s_network_session_parameters_internal m_parameters;
+
+    void clear() {
+        m_initial_update_received = false;
+        m_parameters.session_mode.clear();
+        m_parameters.session_size.clear();
+        m_parameters.privacy_mode.clear();
+        m_parameters.ui_game_mode.clear();
+        m_parameters.start_mode.clear();
+        m_parameters.countdown_timer.clear();
+        m_parameters.countdown_timer.m_data.delayed_countdown = -1;
+        m_parameters.game_start_status.clear();
+        m_parameters.matchmaking_hopper.clear();
+        m_parameters.matchmaking_hopper_list.clear();
+        m_parameters.saved_film.clear();
+        m_parameters.saved_film_game_options.clear();
+    }
+    void reset_peer_state(long peer_index) {
+        if (peer_index < 0 || peer_index >= 16) return;
+        m_parameters.session_mode.m_peers_updated[peer_index] = false;
+        m_parameters.session_size.m_peers_updated[peer_index] = false;
+        m_parameters.privacy_mode.m_peers_updated[peer_index] = false;
+        m_parameters.ui_game_mode.m_peers_updated[peer_index] = false;
+        m_parameters.start_mode.m_peers_updated[peer_index] = false;
+        m_parameters.countdown_timer.m_peers_updated[peer_index] = false;
+        m_parameters.game_start_status.m_peers_updated[peer_index] = false;
+    }
+    bool initial_update_received() const { return m_initial_update_received; }
+    void set_initial_update_received() { m_initial_update_received = true; }
+    void transition_state(bool) {}
+};
+
+// Minimal observer / gateway / managed session shims instantiated on the stack
+// per C-ABI call (zero persistent global state).
+class c_network_observer {
+public:
+    struct s_channel_observer {
+        long state;
+        unsigned long owner_flags;
+        s_transport_secure_address secure_identifier;
+    };
+    s_channel_observer m_channel_observers[32];
+
+    void clear() { memset(this, 0, sizeof(*this)); }
+    long allocate_observer(e_network_observer_owner owner, const s_transport_secure_address *addr) {
+        for (long i = 0; i < 32; ++i) {
+            if (m_channel_observers[i].state == 0) {
+                m_channel_observers[i].state = 7;
+                m_channel_observers[i].owner_flags = 1u << owner;
+                m_channel_observers[i].secure_identifier = *addr;
+                return i;
+            }
+        }
+        return -1;
+    }
+    void observer_channel_release(e_network_observer_owner, long index) {
+        if (index >= 0 && index < 32) memset(&m_channel_observers[index], 0, sizeof(m_channel_observers[index]));
+    }
+    void observer_channel_initiate_connection(e_network_observer_owner, long index) {
+        if (index >= 0 && index < 32) m_channel_observers[index].state = 7;
+    }
+    void observer_channel_send_message(e_network_observer_owner, long, bool, e_network_message_type, long,
+                                       const void *) {}
+    void observer_channel_set_quality_statistics_ignored(long, bool) {}
+    void observer_channel_set_peer_properties(long, long, long) {}
+};
+
+class c_network_message_gateway {
+public:
+    void send_message_directed(const transport_address *, e_network_message_type, long, const void *) {}
+};
+
+struct s_network_message_session_boot {
+    s_transport_secure_identifier session_id;
+    e_network_session_boot_reason reason;
+};
+struct s_network_message_boot_machine {
+    s_transport_secure_identifier session_id;
+    s_transport_secure_address boot_peer_address;
+    e_network_session_boot_reason reason;
+};
+struct s_network_message_join_refuse {
+    s_transport_secure_identifier session_id;
+    e_network_join_refuse_reason reason;
+};
+
+struct s_network_session_state_host_handoff {
+    bool host_leaving;
+    long handoff_peer_index;
+    unsigned long start_time;
+    bool option1;
+    bool option2;
+    long handoff_mode;
+    unsigned long peer_consideration_mask;
+    bool stabilized;
+    bool handoff_initiated;
+    unsigned long handoff_initiated_time;
+    unsigned long acknowledged_peer_mask;
+    bool handoff_transition_sent;
+    unsigned long handoff_transition_time;
+};
+
+class c_network_session {
+public:
+    enum e_session_message_transmission_type {
+        _session_message_transmission_type_direct = 0,
+        _session_message_transmission_type_all = 1,
+    };
+
+    c_network_observer *m_observer;
+    c_network_message_gateway *m_message_gateway;
+    c_network_session_parameters *m_session_parameters;
+    e_network_session_type m_session_type;
+    long m_session_index;
+    e_network_session_class m_session_class;
+    e_network_session_state m_local_state;
+    long m_managed_session_index;
+    e_network_join_refuse_reason m_join_refuse_reason;
+    bool m_close_session_for_matchmaking;
+    unsigned __int64 m_host_join_nonce;
+    c_network_session_membership m_session_membership;
+    union {
+        s_network_session_state_host_handoff host_handoff;
+    } m_local_state_data;
+
+    e_network_observer_owner observer_owner() const { return (e_network_observer_owner)m_session_index; }
+    e_network_session_class session_class() const { return m_session_class; }
+    e_network_session_type session_type() const { return m_session_type; }
+    long managed_session_index() const { return m_managed_session_index; }
+    bool disconnected() const { return m_local_state == _network_session_state_none; }
+    bool established() const {
+        return m_local_state == _network_session_state_peer_established ||
+               m_local_state == _network_session_state_host_established ||
+               m_local_state == _network_session_state_host_handoff ||
+               m_local_state == _network_session_state_host_reestablish;
+    }
+    bool is_host() const { return m_session_membership.is_host(); }
+    bool is_leader() const { return m_session_membership.is_leader(); }
+    const c_network_session_membership *get_session_membership() const { return &m_session_membership; }
+    c_network_session_membership *get_session_membership_for_update() { return &m_session_membership; }
+    c_network_session_parameters *get_session_parameters() { return m_session_parameters; }
+    const c_network_session_parameters *get_session_parameters() const { return m_session_parameters; }
+    bool does_peer_have_gamestate(long) { return false; }
+
+    void send_message_to_peer(e_session_message_transmission_type, long, e_network_message_type, long, const void *) {}
+    void acknowledge_join_request(const transport_address *, e_network_join_refuse_reason reason);
+    void abort_pending_join(unsigned __int64 join_nonce);
+    void reset_local_host_state(bool becoming_host) {
+        m_session_membership.reset_transmitted_membership_state();
+        if (becoming_host && m_session_parameters) m_session_parameters->transition_state(becoming_host);
+    }
+    void initiate_leave_protocol(bool) { m_local_state = _network_session_state_none; }
+    void disconnect() { m_local_state = _network_session_state_none; }
+
+    bool session_is_full(long peers, long players) const;
+    e_network_join_refuse_reason can_accept_player_join_request(const s_player_identifier *identifier, long peer_index,
+                                                                long user_index, unsigned __int64 xuid, bool silver,
+                                                                bool guest, bool bot, bool remote) const;
+    e_network_join_refuse_reason can_accept_join_request(const s_network_session_join_request *join_request) const;
+    void join_accept(const s_network_session_join_request *join_request, const transport_address *address);
+    void boot_peer(long peer_index, e_network_session_boot_reason boot_reason);
+    bool leader_request_boot_machine(const s_transport_secure_address *address,
+                                     e_network_session_boot_reason boot_reason);
+    bool leader_request_delegate_leadership(const s_transport_secure_address *player);
+    s_network_session_find_host find_good_peer_to_be_host(e_bandwidth_configuration_host_preference host_preference,
+                                                          bool prefer_current_host, bool exclude_current_host,
+                                                          bool unused_flag, long maximum_peer_count,
+                                                          long excluded_peer_mask, long ignored_connectivity_mask,
+                                                          bool unused_flag2);
+    void change_local_state_host_established();
+    void change_local_state_host_handoff(long peer_index, bool leaving, bool option1, bool option2);
+};
+
+// Network configuration subset read by original join / host-selection / pregame code.
+// @source source/networking/network_configuration_types.h|struct s_bandwidth_host_preference_weights|}
+;
+struct s_bandwidth_configuration {
+    float trim_fraction;
+    long minimum_measurements;
+    long safety_margin;
+    long minimum_bandwidth;
+    long interval;
+    float ratio;
+    long dispute_threshold;
+    long dispute_margin;
+    long dispute_increment;
+    long host_migration_interval_campaign;
+    long host_migration_interval_matchmaking;
+    long host_migration_interval_group;
+    long host_migration_minimum_interval;
+    long host_speculative_migration_required_lobby_peer_connectivity_difference;
+    long latency_tier_threshold;
+    long capacity_threshold;
+    long other_latency_tier_threshold;
+    long other_capacity_threshold;
+    unsigned long latency_scores[20];
+    long player_count_scores[4];
+    s_bandwidth_host_preference_weights host_preference_weights[4];
+    long latency_tier_delta;
+    long quality_tier_delta;
+};
+struct s_network_configuration {
+    s_bandwidth_configuration bandwidth;
+    long upstream_bandwidth_absolute_minimum_bps[17];
+    long machine_capacity_bandwidth_thresholds[17];
+    long player_capacity_bandwidth_thresholds[17];
+    long maximum_player_count;
+    long maximum_map_editor_player_count;
+    long maximum_theater_player_count;
+    long maximum_players_per_peer;
+    long qos_quality_scale;
+    long allow_mismatched_peer_properties;
+    long require_matching_peer_properties;
+    struct {
+        long disable_bad_client_anticheating;
+        long bandwidth_per_player;
+    } observer;
+};
+
+// Managed session + invite lobby boundary structs.
+struct s_online_managed_session {
+    unsigned long flags;
+    unsigned long secondary_flags;
+    unsigned long modification_time;
+    long platform;
+    struct { unsigned __int64 players[16]; } desired;
+};
+struct s_online_session_manager_globals {
+    s_online_managed_session sessions[1];
+};
+
+enum {
+    PORT_INVITE_SESSION_SIZE = 60,
+    PORT_INVITE_CLASS_NONE = 0,
+    PORT_INVITE_CLASS_SYSTEM_LINK = 1,
+    PORT_INVITE_CLASS_LIVE = 2,
+};
+struct port_invite_lobby {
+    unsigned char session[PORT_INVITE_SESSION_SIZE];
+    int session_class;
+    bool host;
+};
+
+// Per-room POD controller state.
+struct H3NetworkLobby {
+    unsigned int magic;
+    unsigned int version;
+    unsigned int now_ms;
+    unsigned int rng_seed;
+    unsigned int nonce_lo;
+    unsigned int nonce_hi;
+    int max_players_per_peer;
+    int map_id;
+    int max_teams;
+    unsigned char teams_enabled;
+    unsigned char allow_bot_eviction;
+    unsigned char peer_joining_in_progress;
+    unsigned char pad0;
+    s_transport_session_description description;
+    c_network_session session;
+    c_network_session_parameters parameters;
+    long last_countdown;
+    unsigned long last_countdown_update;
+    int last_boot_reason;
+    int last_migrated_from_peer;
+    int last_migrated_to_peer;
+    int last_invite_valid;
+    int last_invite_class;
+    int last_invite_is_host;
+    s_transport_session_description last_invite_desc;
+};
+
+// Per-call stack-bound execution context (never persisted across calls).
+struct c_game_variant {
+    unsigned long flags;
+    long m_game_engine_index;
+};
+struct c_map_variant {
+    bool m_built_in;
+};
+struct levels_map_datum {
+    unsigned long flags;
+    long maximum_teams[11];
+};
+using s_datum = levels_map_datum;
+struct s_level_globals {
+    long map_levels;
+    long multiplayer_levels;
+};
+struct s_networking_join_data {
+    e_network_join_queue_mode join_queue_mode;
+};
+struct s_controller_record {
+    long user_index;
+};
+struct s_controller_globals {
+    s_controller_record controllers[4];
+};
+struct s_network_session_interface_user_record {
+    long state;
+    s_player_identifier key[1];
+};
+struct s_network_session_interface_globals {
+    s_network_session_interface_user_record users[4];
+};
+struct s_game_globals_storage {
+    bool in_progress;
+    bool initializing;
+    bool map_active;
+    struct { long game_mode; } options;
+};
+using game_globals_storage = s_game_globals_storage;
+struct c_life_cycle_state_manager {
+    c_network_session *m_active_squad_session;
+    c_network_session *get_active_squad_session() { return m_active_squad_session; }
+};
+struct s_network_life_cycle_globals {
+    bool initialized;
+    c_life_cycle_state_manager manager;
+};
+struct s_bink_globals {
+    bool active;
+    bool enabled;
+};
+struct s_window_manager {
+    float m_fade;
+};
+
+struct CallContext {
+    H3NetworkLobby *lobby;
+    c_network_observer observer;
+    c_network_message_gateway gateway;
+    s_online_session_manager_globals online_sessions;
+    s_network_configuration config;
+    s_level_globals level_globals;
+    s_networking_join_data join_data;
+    s_controller_globals controller_globals;
+    s_network_session_interface_globals interface_globals;
+    s_game_globals_storage game_globals_val;
+    s_network_life_cycle_globals life_cycle_globals;
+    s_bink_globals bink;
+    s_window_manager window_mgr;
+    c_game_variant game_variant;
+    s_transport_secure_address pending_incoming_addr;
+    bool has_pending_incoming_addr;
+    e_network_join_refuse_reason last_refuse_reason;
+    port_invite_lobby invite_out;
+    long requester_peer_index;
+    bool use_requester_peer;
+};
+
+#if defined(__wasm__)
+static CallContext *g_active_ctx = nullptr;
+#else
+static thread_local CallContext *g_active_ctx = nullptr;
+#endif
+
+// Bind global names referenced by @source routines to the stack-local CallContext.
+#define g_network_configuration (g_active_ctx->config)
+#define online_session_manager_globals (g_active_ctx->online_sessions)
+#define g_level_globals (g_active_ctx->level_globals)
+#define g_network_join_data (g_active_ctx->join_data)
+#define g_controller_globals (g_active_ctx->controller_globals)
+#define g_network_session_interface_globals (g_active_ctx->interface_globals)
+#define game_globals (&g_active_ctx->game_globals_val)
+#define g_network_life_cycle_globals (g_active_ctx->life_cycle_globals)
+#define bink_globals (g_active_ctx->bink)
+#define g_window_manager (g_active_ctx->window_mgr)
+
+// Platform boundary callbacks mapped to the active room's POD state.
+static inline unsigned long network_time_get() { return g_active_ctx->lobby->now_ms; }
+static inline unsigned long network_session_state_time_get() { return g_active_ctx->lobby->now_ms; }
+static inline long network_time_since(unsigned long t) { return (long)(g_active_ctx->lobby->now_ms - t); }
+static inline long network_time_since_inline(unsigned long t) { return (long)(g_active_ctx->lobby->now_ms - t); }
+static inline unsigned long *get_local_random_seed_address() {
+    static_assert(sizeof(unsigned long) == sizeof(unsigned int), "32-bit unsigned long");
+    return reinterpret_cast<unsigned long *>(&g_active_ctx->lobby->rng_seed);
+}
+
+// @source source/math/random_math.h|static __forceinline unsigned long random_seed_next|}
+// @source source/math/random_math_range.h|static __forceinline short random_range|}
+
+static inline bool transport_secure_address_compare(const s_transport_secure_address *a,
+                                                    const s_transport_secure_address *b) {
+    if (memcmp(a->identifier, b->identifier, 6) != 0) return false;
+    bool a_ina_zero = (a->ina[0] | a->ina[1] | a->ina[2] | a->ina[3]) == 0;
+    bool b_ina_zero = (b->ina[0] | b->ina[1] | b->ina[2] | b->ina[3]) == 0;
+    return a_ina_zero || b_ina_zero || memcmp(a->ina, b->ina, 4) == 0;
+}
+static inline bool transport_secure_address_get(s_transport_secure_address *out) {
+    if (!g_active_ctx) return false;
+    const c_network_session_membership &m = g_active_ctx->lobby->session.m_session_membership;
+    if (m.m_local_peer_index >= 0 && m.m_local_peer_index < 16 && m.is_peer_valid(m.m_local_peer_index)) {
+        *out = *m.get_peer_address(m.m_local_peer_index);
+    } else {
+        *out = g_active_ctx->lobby->description.secure_address;
+    }
+    return true;
+}
+static inline bool transport_secure_address_retrieve(const transport_address *, e_transport_platform,
+                                                     s_transport_secure_address *out) {
+    if (!g_active_ctx || !g_active_ctx->has_pending_incoming_addr) return false;
+    *out = g_active_ctx->pending_incoming_addr;
+    return true;
+}
+static inline void managed_session_modify_slot_counts(long, long, long, bool, bool) {}
+static inline void managed_session_remove_players(long, const unsigned __int64 *, long) {}
+static inline void managed_session_get_id(long, s_transport_secure_identifier *out) {
+    *out = g_active_ctx->lobby->description.secure_identifier;
+}
+static inline s_online_managed_session *online_session_get(long) { return &g_active_ctx->online_sessions.sessions[0]; }
+static inline void remove_from_player_list(unsigned __int64 *, long, const unsigned __int64 *, long) {}
+static inline void operation_flag_set(unsigned long &f, long b, bool v) {
+    if (v) f |= (1UL << b); else f &= ~(1UL << b);
+}
+static inline void session_flag_set(unsigned long &f, long b, bool v) {
+    if (v) f |= (1UL << b); else f &= ~(1UL << b);
+}
+static inline bool managed_session_get_security_information(long index, bool, s_transport_session_description *desc,
+                                                            e_transport_platform *platform) {
+    if (index < 0 || !g_active_ctx) return false;
+    if (desc) *desc = g_active_ctx->lobby->description;
+    if (platform) *platform = _transport_platform_xenon;
+    return true;
+}
+static inline void multiplayer_game_hopper_build_calculated_stats(const s_queried_player_global_statistics *,
+                                                                  const s_queried_player_hopper_statistics *,
+                                                                  s_calculated_player_statistics *out) {
+    memset(out, 0, sizeof(*out));
+}
+static inline bool network_owner_entry_is_pending(c_network_session_membership *, long) { return false; }
+static inline bool simulation_starting_up() { return false; }
+static inline char *user_interface_game_settings_try_and_get_map_variant() { return nullptr; }
+static inline const c_game_variant *user_interface_game_settings_get_game_variant() {
+    return &g_active_ctx->game_variant;
+}
+static inline const s_saved_film_description *user_interface_game_settings_get_film() { return nullptr; }
+static inline bool user_interface_session_parameters_are_valid_for_ui_game_mode(c_network_session_parameters *) {
+    return false;
+}
+static inline bool saved_film_can_load(long, const char *) { return false; }
+static inline void network_squad_session_set_film(const s_saved_film_description *) {}
+static inline void network_join_flush_join_queue() {}
+static inline bool network_observer_is_peer_joining() { return g_active_ctx->lobby->peer_joining_in_progress != 0; }
+static inline bool online_local_xuid_is_online_enabled() { return true; }
+static inline unsigned short life_cycle_handler_pre_game_get_current_hopper_identifier() { return 0xffff; }
+static inline s_game_globals_storage *tls_game_globals() { return &g_active_ctx->game_globals_val; }
+static inline bool game_in_progress() { return false; }
+static inline long user_interface_networking_get_current_location() { return _gui_location_pregame_lobby; }
+static inline void port_invite_set_squad(const port_invite_lobby *lobby) { g_active_ctx->invite_out = *lobby; }
+static inline void port_update_check_on_menu_state(int, int, int) {}
+static inline bool levels_try_and_get_datum(long, long map_id, s_datum *out) {
+    if (map_id == _map_id_none) return false;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 11; ++i) out->maximum_teams[i] = g_active_ctx->lobby->max_teams;
+    return true;
+}
+static inline bool network_life_cycle_session_get_map(e_campaign_id *campaign_id, e_map_id *map_id) {
+    if (campaign_id) *campaign_id = _campaign_id_none;
+    if (map_id) *map_id = (e_map_id)g_active_ctx->lobby->map_id;
+    return g_active_ctx->lobby->map_id != _map_id_none;
+}
+static inline e_network_game_start_mode network_squad_session_get_start_mode() {
+    const auto &slot = g_active_ctx->lobby->parameters.m_parameters.start_mode;
+    return slot.get_allowed() ? *slot.get() : _network_game_start_mode_none;
+}
+
+using s_network_session = c_network_session;
+static inline bool network_life_cycle_in_session(s_network_session **out) {
+    *out = &g_active_ctx->lobby->session;
+    return true;
+}
+static inline bool network_life_cycle_in_squad_session(s_network_session **out) {
+    *out = &g_active_ctx->lobby->session;
+    return true;
+}
+static inline c_network_session_parameters::s_network_session_parameters_internal *
+network_session_interface_parameters(s_network_session *session) {
+    return &session->get_session_parameters()->m_parameters;
+}
+static bool lc_squad_local_peer_is_leader_impl() {
+    const auto &m = g_active_ctx->lobby->session.m_session_membership;
+    long peer = g_active_ctx->use_requester_peer ? g_active_ctx->requester_peer_index : m.m_local_peer_index;
+    return m.has_membership() && peer == m.leader_peer_index();
+}
+
+// ---------------------------------------------------------------------------
+// Bot helpers from port/app/features/bot_lobby.cpp
+// ---------------------------------------------------------------------------
+
+// @source port/app/features/bot_lobby.cpp|bool bot_is_virtual_peer(const s_transport_secure_address &addr)|}
+// @source port/app/features/bot_lobby.cpp|bool bot_is_bot_xuid(unsigned __int64 xuid)|}
+// @source port/app/features/bot_lobby.cpp|bool bot_session_has_virtual_bots(const c_network_session *session)|}
+// @source port/app/features/bot_lobby.cpp|long bot_session_real_peer_count(const c_network_session *session)|}
+
+extern "C" long network_session_get_maximum_player_count(const c_network_session *session);
+
+// Bot eviction for incoming human peers, matching port/app/features/bot_lobby.cpp
+// bot_lobby_make_room_for_humans (operated purely on POD session membership
+// without the PC UI global g_lobby table).
+static bool bot_lobby_make_room_for_humans(c_network_session *session, long needed_peers, long needed_players) {
+    if (!g_active_ctx || !g_active_ctx->lobby->allow_bot_eviction) return false;
+    if (!session || !session->established() || !session->is_host()) return false;
+    if (session->m_session_type != _network_session_type_squad) return false;
+    if (session->get_session_parameters()->m_parameters.session_mode.get() != _network_session_mode_idle) return false;
+
+    c_network_session_membership *membership = &session->m_session_membership;
+    long max_peers = 16;
+    const c_network_session_parameters *settings = session->get_session_parameters();
+    if (settings && settings->m_parameters.session_size.get_allowed())
+        max_peers = settings->m_parameters.session_size.m_data.maximum_peer_count;
+    long max_players = network_session_get_maximum_player_count(session);
+    if (max_players <= 0 || max_players > 16) max_players = 16;
+
+    long over_players = (membership->m_current_membership.player_count + needed_players) - max_players;
+    long over_peers = (membership->m_current_membership.peer_count + needed_peers) - max_peers;
+    if (over_players <= 0 && over_peers <= 0) return false;
+
+    bool changed = false;
+    for (long p = 15; p >= 0 && (over_players > 0 || over_peers > 0); --p) {
+        if (!membership->is_peer_valid(p)) continue;
+        const s_network_session_peer *vp = membership->get_peer(p);
+        if (!vp || !bot_is_virtual_peer(vp->secure_address)) continue;
+        long removed_players = vp->player_count;
+        membership->remove_peer(p);
+        changed = true;
+        over_peers -= 1;
+        over_players -= removed_players;
+    }
+    return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 c_network_session_membership routines (@source)
+// ---------------------------------------------------------------------------
+
+// @source source/networking/session/network_session_membership.cpp|#define k_network_maximum_machines_per_session|
+// @source source/networking/session/network_session_membership.cpp|#define BIT_VECTOR_TEST_FLAG|
+// @source source/networking/session/network_session_membership.cpp|static __forceinline void set_membership_flag|}
+// @source source/networking/session/network_session_membership.cpp|static __forceinline bool test_peer_property|}
+// @source source/networking/session/network_session_membership.cpp|__forceinline void c_network_session_membership::clear()|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::set_slot_counts(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::reset_membership()|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::reset_transmitted_membership_state()|}
+// @source source/networking/session/network_session_membership.cpp|bool c_network_session_membership::add_peer(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::remove_peer(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_peer_from_secure_address(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_first_peer(void) const|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_next_peer(long peer_index) const|}
+extern "C" long
+// @source source/networking/session/network_session_membership.cpp|network_session_membership_get_common_determinism_version(|block
+static __forceinline long
+// @source source/networking/session/network_session_membership.cpp|network_session_membership_find_observer_channel(c_network_observer *observer,|}
+// @source source/networking/session/network_session_membership.cpp|bool c_network_session_membership::add_peer_internal(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::remove_peer_internal(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::set_peer_address(|}
+// @source source/networking/session/network_session_membership.cpp|extern "C" bool network_session_membership_is_synchronized(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_player_from_identifier(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::find_or_add_player(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::remove_player(|}
+// @source source/networking/session/network_session_membership.cpp|s_network_session_player *c_network_session_membership::add_player_internal(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::remove_player_internal(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::set_player_properties(|}
+// @source source/networking/session/network_session_membership.cpp|bool c_network_session_membership::does_player_exist(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_first_player(void) const|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_next_player(long player_index) const|}
+// @source source/networking/session/network_session_membership.cpp|bool c_network_session_membership::peer_property_flag_test(|}
+// @source source/networking/session/network_session_membership.cpp|bool c_network_session_membership::peer_property_flag_test_any_peer(|}
+// @source source/networking/session/network_session_membership.cpp|void c_network_session_membership::update_player_configuration_from_host(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::find_player_in_player_add_queue(|}
+// @source source/networking/session/network_session_membership.cpp|template <class T> unsigned long fast_checksum(|}
+// @source source/networking/session/network_session_membership.cpp|long c_network_session_membership::get_peer_from_incoming_address(|}
+// @source source/networking/session/network_session.cpp|void c_network_session_membership::set_peer_properties(|}
+// @source source/networking/logic/life_cycle/life_cycle_manager.cpp|bool c_network_session_membership::all_peers_established() const|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_matchmaking_find_and_assemble_match.cpp|long c_network_session_membership::get_established_peer_count() const|}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 session parameter setters (@source)
+// ---------------------------------------------------------------------------
+
+// @source source/networking/session/network_session.cpp|__forceinline bool c_network_session_parameter_session_size::set_max_peer_count(|}
+// @source source/networking/session/network_session_parameters_session.cpp|bool c_network_session_parameter_session_size::set_max_player_count(|}
+// @source source/networking/session/network_session_parameters_game.cpp|bool c_network_session_parameter_countdown_timer::set(|}
+// @source source/networking/session/network_session_parameters_game.cpp|bool c_network_session_parameter_countdown_timer::request_change(|}
+// @source source/networking/session/network_session_parameters_game.cpp|bool c_network_session_parameter_countdown_timer::handle_change_request_payload(|}
+// @source source/networking/session/network_session_parameters_game.cpp|bool c_network_session_parameter_countdown_timer::set_internal(|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|bool c_network_session_parameter_game_start_status::set(|}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 join gates, slot/peer selection, boot & leadership (@source)
+// ---------------------------------------------------------------------------
+
+static __forceinline const s_network_session_privacy_mode *
+// @source source/networking/session/network_session.cpp|network_session_limit_block_get_limits(const c_generic_network_session_parameter|}
+// @source source/networking/session/network_session.cpp|extern "C" long network_session_get_maximum_player_count(|}
+static __forceinline const s_network_session_privacy_mode *
+// @source source/networking/session/network_session.cpp|network_session_host_peer_get_status(const c_generic_network_session_parameter|}
+// @source source/networking/session/network_session.cpp|extern "C" long network_session_get_join_refuse_reason(|}
+// @source source/networking/session/network_session.cpp|bool c_network_session::session_is_full(|}
+// @source source/networking/session/network_session.cpp|static __forceinline bool network_session5_peer_valid(|}
+static __forceinline const s_player_add_queue_entry *
+// @source source/networking/session/network_session.cpp|network_session5_queue_entry(const c_network_session_membership *membership,|}
+// @source source/networking/session/network_session.cpp|e_network_join_refuse_reason c_network_session::can_accept_player_join_request(|}
+// @source source/networking/session/network_session.cpp|static __forceinline bool network_session7_join_allowed_by_privacy(|}
+// @source source/networking/session/network_session.cpp|static __forceinline bool network_session7_player_identifier_is_valid(|}
+// @source source/networking/session/network_session.cpp|void c_network_session::join_accept(|}
+e_network_join_refuse_reason
+// @source source/networking/session/network_session.cpp|c_network_session::can_accept_join_request(|}
+// @source source/networking/session/network_session.cpp|void c_network_session::boot_peer(|}
+// @source source/networking/session/network_session.cpp|bool c_network_session::leader_request_boot_machine(|}
+// @source source/networking/session/network_session.cpp|bool c_network_session::leader_request_delegate_leadership(|}
+
+void c_network_session::acknowledge_join_request(const transport_address *, e_network_join_refuse_reason reason) {
+    if (g_active_ctx) g_active_ctx->last_refuse_reason = reason;
+}
+void c_network_session::abort_pending_join(unsigned __int64 join_nonce) {
+    if (join_nonce == 0) return;
+    for (long p = m_session_membership.get_first_peer(); p != -1;) {
+        long next = m_session_membership.get_next_peer(p);
+        if (m_session_membership.get_peer(p)->join_nonce == join_nonce &&
+            p != m_session_membership.host_peer_index()) {
+            m_session_membership.remove_peer(p);
+        }
+        p = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 host scoring & handoff state (@source)
+// ---------------------------------------------------------------------------
+
+// @source source/networking/logic/network_bandwidth.cpp|long network_bandwidth_get_estimated_maximum_machine_capacity_of_bandwidth(|}
+// @source source/networking/session/network_session_host.cpp|static __forceinline bool network_session_host_peer_connection_ready(|}
+// @source source/networking/session/network_session_host.cpp|static __forceinline long network_bandwidth_get_estimated_desired_machine_capacity_of_bandwidth(|}
+static __forceinline unsigned long
+// @source source/networking/session/network_session_host.cpp|network_session_host_compute_peer_score(c_network_session *session,|}
+// @source source/networking/session/network_session_host.cpp|static __forceinline void network_session_host_log_score_key(|}
+s_network_session_find_host
+// @source source/networking/session/network_session_host.cpp|c_network_session::find_good_peer_to_be_host(|}
+// @source source/networking/session/network_session_state.cpp|static __forceinline void change_local_state_inline(|}
+// @source source/networking/session/network_session_state.cpp|void c_network_session::change_local_state_host_established()|}
+// @source source/networking/session/network_session_state.cpp|static inline bool network_session_state_is_virtual_bot_peer(|}
+// @source source/networking/session/network_session_state.cpp|void c_network_session::change_local_state_host_handoff(|}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 team assignment & team picker (@source)
+// ---------------------------------------------------------------------------
+
+// Upstream note: source/networking/logic/network_session_interface.cpp:2336 has
+// `team_player_counts[desired_team_index]` inside the `else if (requested_team_index != -1 ...)`
+// branch where `desired_team_index` can be -1 (stack OOB UB). We import the entire
+// routine in two adjacent @source slices replacing only that single UB index with
+// `requested_team_index`.
+// @source source/networking/logic/network_session_interface.cpp|extern "C" void network_session_update_team_assignments(|else if (requested_team_index != -1 && requested_team_index < maximum_team_count)
+            else if (requested_team_index != -1 && requested_team_index < maximum_team_count)
+            {
+                if (team_player_counts[requested_team_index] == 0)
+                    used_team_count++;
+// @source source/networking/logic/network_session_interface.cpp|                team_player_counts[requested_team_index]++;|}
+
+// @source source/networking/network_team_picker.cpp|class c_network_team_picker_player|}
+;
+// @source source/networking/network_team_picker.cpp|class c_network_team_picker_squad|}
+;
+// @source source/networking/network_team_picker.cpp|class c_network_team_picker_group|}
+;
+// @source source/networking/network_team_picker.cpp|class c_network_team_picker_team|}
+;
+// @source source/networking/network_team_picker.cpp|class c_game_teams|}
+;
+// @source source/networking/network_team_picker.cpp|class c_round_team_picker|}
+;
+// @source source/networking/network_team_picker.cpp|static __forceinline long network_team_picker_minimum_team_value|}
+// @source source/networking/network_team_picker.cpp|static __forceinline long network_team_picker_maximum_team_value|}
+// @source source/networking/network_team_picker.cpp|c_network_team_picker_player::c_network_team_picker_player()|}
+// @source source/networking/network_team_picker.cpp|inline void c_network_team_picker_squad::add_player|}
+// @source source/networking/network_team_picker.cpp|c_network_team_picker_group::c_network_team_picker_group()|}
+// @source source/networking/network_team_picker.cpp|void c_network_team_picker_group::add_squad|}
+// @source source/networking/network_team_picker.cpp|__forceinline void c_game_teams::add_squad|}
+// @source source/networking/network_team_picker.cpp|__forceinline void c_network_team_picker_squad::remove_player(|}
+// @source source/networking/network_team_picker.cpp|__forceinline void c_network_team_picker_squad::remove_players|}
+// @source source/networking/network_team_picker.cpp|void c_network_team_picker_group::remove_squad|}
+// @source source/networking/network_team_picker.cpp|void c_network_team_picker_group::remove_biggest_and_most_skillfull|}
+// @source source/networking/network_team_picker.cpp|long c_game_teams::get_max_total_skill_level_imbalance() const|}
+// @source source/networking/network_team_picker.cpp|long c_game_teams::get_maximum_team_imbalance() const|}
+// @source source/networking/network_team_picker.cpp|bool c_round_team_picker::pick_teams(|}
+// @source source/networking/network_team_picker.cpp|bool c_round_team_picker::teams_valid(|}
+// @source source/networking/network_team_picker.cpp|static __forceinline int network_team_picker_smallest_and_less_skillfull|}
+// @source source/networking/network_team_picker.cpp|void c_round_team_picker::distribute_group_to_teams|}
+// @source source/networking/network_team_picker.cpp|bool c_round_team_picker::get_squad_to_break_up|}
+// @source source/networking/network_team_picker.cpp|bool network_team_picker_pick_teams(|}
+
+// ---------------------------------------------------------------------------
+// Original Halo 3 map load status, pre-game start gates & countdown (@source)
+// ---------------------------------------------------------------------------
+
+// Custom games branch of multiplayer_game_is_playable (multiplayer_game_hopper.cpp:1580..1601).
+static e_session_game_start_error multiplayer_game_is_playable(unsigned short, bool, bool,
+                                                               const c_network_session_membership *membership,
+                                                               unsigned short *out_player_error_mask) {
+    long error = 0;
+    unsigned short player_error_mask = 0;
+// @source source/game/multiplayer_game_hopper.cpp|        for (long peer_index = (membership)->get_first_peer(); peer_index != -1;|            if (player_error_mask != 0)
+            if (player_error_mask != 0)
+                error = _session_game_start_error_maximum_multiplayer_split_screen_exceeded;
+        }
+    if (out_player_error_mask) *out_player_error_mask = player_error_mask;
+    return (e_session_game_start_error)error;
+}
+
+// @source source/networking/logic/network_session_interface.cpp|static __forceinline long membership_slot_get_valid_value|}
+// @source source/networking/logic/network_session_interface.cpp|static __forceinline const s_player_identifier *countdown_timer_get_delayed_culprit|}
+// @source source/networking/logic/network_session_interface.cpp|bool network_squad_session_set_countdown_timer(|}
+// @source source/networking/logic/network_session_interface.cpp|long network_squad_session_get_countdown_timer(void)|}
+// @source source/networking/logic/network_session_interface.cpp|extern "C" long network_squad_session_get_countdown_delayed_culprit(void)|}
+// @source source/networking/logic/network_session_interface.cpp|static __forceinline unsigned long network_session_interface_peer_mask_to_player_mask|}
+// @source source/networking/logic/network_session_interface.cpp|extern "C" long network_life_cycle_session_get_map_load_status(|}
+
+static __forceinline c_network_session_parameters::s_network_session_parameters_internal *
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|life_cycle_handler_pre_game_get_session_parameters(c_network_session *session)|}
+static __forceinline long
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|life_cycle_handler_pre_game_countdown_timer_get_valid_value(const c_network_session_parameter_countdown_timer *slot)|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|static __forceinline s_networking_join_data *life_cycle_handler_pre_game_join_data()|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|static __forceinline void life_cycle_handler_pre_game_add_peer_players(|}
+
+#define LIFE_CYCLE_PRE_GAME_MAXIMUM_CAMPAIGN_LOCAL_PLAYERS 2
+
+class c_life_cycle_state_handler_pre_game {
+public:
+    c_life_cycle_state_manager *m_manager;
+    long m_last_countdown;
+    unsigned long m_last_countdown_update;
+    c_life_cycle_state_manager *get_manager() { return m_manager; }
+    void leader_update_countdown();
+    void host_update_countdown();
+    void squad_game_start_status_update();
+};
+
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|void c_life_cycle_state_handler_pre_game::leader_update_countdown()|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|void c_life_cycle_state_handler_pre_game::host_update_countdown()|}
+// @source source/networking/logic/life_cycle/life_cycle_handler_pre_game.cpp|void c_life_cycle_state_handler_pre_game::squad_game_start_status_update()|}
+
+static long ui_get_session_game_start_status_impl(long *out_error, unsigned long *out_mask) {
+    const auto &slot = g_active_ctx->lobby->parameters.m_parameters.game_start_status;
+    if (!slot.get_allowed()) return 0;
+    if (out_error) *out_error = slot.m_data.error;
+    if (out_mask) *out_mask = slot.m_data.player_error_mask;
+    return slot.m_data.status;
+}
+static inline long user_interface_squad_get_countdown_timer() { return network_squad_session_get_countdown_timer(); }
+
+// @source source/interface/user_interface_session.cpp|static __forceinline long user_interface_session_controller_user_index|}
+// @source source/interface/user_interface_session.cpp|bool user_interface_squad_start_countdown_timer(|}
+// @source source/interface/user_interface_session.cpp|bool user_interface_squad_stop_countdown_timer(|}
+
+// ---------------------------------------------------------------------------
+// Original port/app/features/invite_lobby.cpp lobby description logic (@source)
+// ---------------------------------------------------------------------------
+
+// @source port/app/features/invite_lobby.cpp|extern "C" void invite_lobby_update(void)|}
+
+// ---------------------------------------------------------------------------
+// Configuration initialization from network_configuration.cpp (@source slices)
+// ---------------------------------------------------------------------------
+
+static void init_network_config(s_network_configuration *block, int max_players_per_peer) {
+    memset(block, 0, sizeof(*block));
+// @source source/networking/network_configuration.cpp|    block->bandwidth.latency_tier_threshold = 0;|    block->matchmaking_host_minimum_machine_capacity = 8;
+    block->maximum_player_count = 4;
+    block->maximum_map_editor_player_count = 8;
+    block->maximum_theater_player_count = 4;
+    block->qos_quality_scale = 50;
+    block->observer.disable_bad_client_anticheating = 0;
+    block->observer.bandwidth_per_player = 0xa000;
+    block->maximum_players_per_peer = max_players_per_peer;
+}
+
+// Privacy-to-slot-count update from c_network_session::idle() (network_session.cpp:2593..2633).
+static void sync_privacy_slot_counts(c_network_session *session) {
+    if (!session->established() || session->session_type() != _network_session_type_squad) return;
+    c_network_session_parameters *m_session_parameters = session->get_session_parameters();
+    c_network_session_membership &m_session_membership = session->m_session_membership;
+    auto *this_session = session;
+    (void)this_session;
+    long public_slot_count = 0;
+    long private_slot_count = 0;
+    bool friends_only = false;
+    long maximum_player_count = 0;
+    if (m_session_parameters->m_parameters.session_size.get_allowed()) {
+        maximum_player_count = network_session_get_maximum_player_count(session);
+        if (maximum_player_count < 0) maximum_player_count = 0;
+    }
+    if (m_session_parameters->m_parameters.privacy_mode.get_allowed()) {
+        const s_network_session_privacy_mode *privacy = m_session_parameters->m_parameters.privacy_mode.get();
+        if (privacy->closed_mode == 0 && !privacy->is_closed_by_user) {
+// @source source/networking/session/network_session.cpp|switch (privacy->privacy_mode)|block
+        }
+    }
+    if (m_session_membership.m_current_membership.private_slot_count != public_slot_count ||
+        m_session_membership.m_current_membership.public_slot_count != private_slot_count ||
+        m_session_membership.m_current_membership.friends_only != friends_only) {
+        m_session_membership.set_slot_counts(public_slot_count, private_slot_count, friends_only);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack-local runtime guard (rebinds transient pointers on entry, clears on exit)
+// ---------------------------------------------------------------------------
+
+static constexpr unsigned int k_lobby_magic = 0x48334C42u; // "H3LB"
+static constexpr unsigned int k_lobby_version = 1u;
+
+struct RuntimeGuard {
+    CallContext ctx;
+    CallContext *prev;
+
+    explicit RuntimeGuard(H3NetworkLobby *lobby) : prev(g_active_ctx) {
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.lobby = lobby;
+        ctx.last_refuse_reason = _network_join_refuse_reason_none;
+        ctx.requester_peer_index = -1;
+        ctx.use_requester_peer = false;
+        init_network_config(&ctx.config, lobby->max_players_per_peer > 0 ? lobby->max_players_per_peer : 1);
+        ctx.game_variant.flags = lobby->teams_enabled ? 1u : 0u;
+        ctx.game_variant.m_game_engine_index = 1;
+        ctx.life_cycle_globals.initialized = true;
+        ctx.life_cycle_globals.manager.m_active_squad_session = &lobby->session;
+        ctx.controller_globals.controllers[0].user_index = 0;
+        ctx.controller_globals.controllers[1].user_index = -1;
+        ctx.controller_globals.controllers[2].user_index = -1;
+        ctx.controller_globals.controllers[3].user_index = -1;
+
+        // Rebuild ephemeral observer channel table for established non-bot remote peers.
+        ctx.observer.clear();
+        for (long p = 0; p < 16; ++p) {
+            if (!lobby->session.m_session_membership.is_peer_valid(p)) continue;
+            long ch = lobby->session.m_session_membership.m_peer_channels[p].observer_channel_index;
+            if (ch >= 0 && ch < 32) {
+                ctx.observer.m_channel_observers[ch].state = 7;
+                ctx.observer.m_channel_observers[ch].owner_flags = 1u << lobby->session.m_session_index;
+                ctx.observer.m_channel_observers[ch].secure_identifier =
+                    lobby->session.m_session_membership.m_current_membership.peers[p].secure_address;
+            }
+        }
+
+        // Bind transient pointers for the duration of this C-ABI call only.
+        lobby->session.m_observer = &ctx.observer;
+        lobby->session.m_message_gateway = &ctx.gateway;
+        lobby->session.m_session_parameters = &lobby->parameters;
+        lobby->session.m_session_membership.m_session = &lobby->session;
+        lobby->parameters.m_session = &lobby->session;
+
+        g_active_ctx = &ctx;
+    }
+
+    ~RuntimeGuard() {
+        // Guarantee zero live pointers remain in serialized POD bytes.
+        H3NetworkLobby *lobby = ctx.lobby;
+        lobby->session.m_observer = nullptr;
+        lobby->session.m_message_gateway = nullptr;
+        lobby->session.m_session_parameters = nullptr;
+        lobby->session.m_session_membership.m_session = nullptr;
+        lobby->parameters.m_session = nullptr;
+        g_active_ctx = prev;
+    }
+};
+
+static inline bool is_valid_lobby(const H3NetworkLobby *lobby) {
+    return lobby != nullptr && lobby->magic == k_lobby_magic && lobby->version == k_lobby_version;
+}
+
+static unsigned __int64 next_room_nonce(H3NetworkLobby *lobby) {
+    unsigned __int64 n = (static_cast<unsigned __int64>(lobby->nonce_hi) << 32) | lobby->nonce_lo;
+    n = n * 6364136223846793005ULL + 1442695040888963407ULL;
+    if (n == 0) n = 1;
+    lobby->nonce_lo = static_cast<unsigned int>(n & 0xffffffffu);
+    lobby->nonce_hi = static_cast<unsigned int>(n >> 32);
+    return n;
+}
+
+static void refresh_start_status_and_invite(H3NetworkLobby *lobby) {
+    c_life_cycle_state_handler_pre_game pre_game;
+    pre_game.m_manager = &g_active_ctx->life_cycle_globals.manager;
+    pre_game.m_last_countdown = lobby->last_countdown;
+    pre_game.m_last_countdown_update = lobby->last_countdown_update;
+    if (lobby->session.established() && lobby->session.is_host()) {
+        sync_privacy_slot_counts(&lobby->session);
+        pre_game.squad_game_start_status_update();
+    }
+    invite_lobby_update();
+    lobby->last_invite_class = g_active_ctx->invite_out.session_class;
+    lobby->last_invite_is_host = g_active_ctx->invite_out.host ? 1 : 0;
+    lobby->last_invite_valid = (g_active_ctx->invite_out.session_class != PORT_INVITE_CLASS_NONE) ? 1 : 0;
+    memcpy(&lobby->last_invite_desc, g_active_ctx->invite_out.session, sizeof(lobby->last_invite_desc));
+}
+
+static void refresh_all_peer_connectivity_masks(c_network_session_membership *membership) {
+    unsigned short valid_mask = static_cast<unsigned short>(membership->get_peer_valid_mask());
+    for (long p = membership->get_first_peer(); p != -1; p = membership->get_next_peer(p)) {
+        auto &props = membership->get_peer(p)->properties;
+        props.connectivity.peer_connectivity_mask = valid_mask;
+        props.connectivity.peer_probe_mask = valid_mask;
+    }
+}
+
+static void populate_requester_interface_user(H3NetworkLobby *lobby, int requester_peer_index) {
+    g_active_ctx->requester_peer_index = requester_peer_index;
+    g_active_ctx->use_requester_peer = true;
+    g_active_ctx->interface_globals.users[0].state = 0;
+    memset(&g_active_ctx->interface_globals.users[0].key[0], 0, sizeof(s_player_identifier));
+    const auto &m = lobby->session.m_session_membership;
+    if (requester_peer_index >= 0 && requester_peer_index < 16 && m.is_peer_valid(requester_peer_index)) {
+        long pi = m.get_peer(requester_peer_index)->user_player_indices[0];
+        if (pi != -1 && m.is_player_valid(pi)) {
+            g_active_ctx->interface_globals.users[0].state = 1;
+            g_active_ctx->interface_globals.users[0].key[0] = *m.get_player_identifier(pi);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public POD Snapshot Structs
+// ---------------------------------------------------------------------------
+
+struct H3LobbySummary {
+    int local_state;
+    int session_mode;
+    int session_class;
+    int update_number;
+    unsigned int membership_checksum;
+    int host_peer_index;
+    int leader_peer_index;
+    int peer_count;
+    int player_count;
+    int real_peer_count;
+    int established_peer_count;
+    int max_peers;
+    int max_players;
+    int public_slots;
+    int private_slots;
+    int friends_only;
+    int game_start_status;
+    int game_start_error;
+    unsigned int player_error_mask;
+    int map_load_progress;
+    int countdown_running;
+    int countdown_seconds;
+    int countdown_delayed_reason;
+    int countdown_culprit_player_index;
+    int all_peers_established;
+    int all_peers_squad_ready;
+    int is_synchronized;
+    unsigned int valid_peer_mask;
+    unsigned int valid_player_mask;
+    int last_join_refuse_reason;
+    int last_migrated_from_peer;
+    int last_migrated_to_peer;
+};
+
+struct H3LobbyPlayerInfo {
+    int valid;
+    int player_index;
+    int peer_index;
+    int peer_user_index;
+    int connection_state;
+    int team_index;
+    int user_team_index;
+    int desired_team_index;
+    int is_host;
+    int is_leader;
+    int is_bot;
+    int is_ready;
+    int map_status;
+    int map_progress;
+    unsigned long long xuid;
+    unsigned char player_id[8];
+    unsigned char secure_addr[36];
+};
+static_assert(sizeof(H3LobbySummary) == 128, "lobby_summary_abi_size");
+static_assert(sizeof(H3LobbyPlayerInfo) == 112, "lobby_player_info_abi_size");
+
+// Scratch buffer for zero-allocator JS/Cloudflare Worker stateless execution.
+// Caller copies room bytes in, invokes C-ABI, copies updated bytes out.
+alignas(8) static unsigned char s_scratch_arena[2 * sizeof(H3NetworkLobby) + 4096];
+
+} // namespace network_lobby
+
+// ---------------------------------------------------------------------------
+// Exported C-ABI
+// ---------------------------------------------------------------------------
+
+using network_lobby::H3NetworkLobby;
+using network_lobby::H3LobbySummary;
+using network_lobby::H3LobbyPlayerInfo;
+
+extern "C" {
+
+unsigned int h3_lobby_state_size() {
+    return static_cast<unsigned int>(sizeof(H3NetworkLobby));
+}
+
+unsigned int h3_lobby_state_align() {
+    return static_cast<unsigned int>(alignof(H3NetworkLobby));
+}
+
+void *h3_lobby_scratch_ptr() {
+    return network_lobby::s_scratch_arena;
+}
+
+unsigned int h3_lobby_scratch_capacity() {
+    return static_cast<unsigned int>(sizeof(network_lobby::s_scratch_arena));
+}
+
+int h3_lobby_validate(const H3NetworkLobby *lobby) {
+    if (!network_lobby::is_valid_lobby(lobby)) return 0;
+    const auto &m = lobby->session.m_session_membership.m_current_membership;
+    if (m.peer_count < 0 || m.peer_count > 16) return 0;
+    if (m.player_count < 0 || m.player_count > 16) return 0;
+    if (m.peer_count > 0 && (m.host_peer_index < 0 || m.host_peer_index >= 16)) return 0;
+    return 1;
+}
+
+unsigned int h3_lobby_membership_checksum(const H3NetworkLobby *lobby) {
+    if (!network_lobby::is_valid_lobby(lobby)) return 0;
+    return static_cast<unsigned int>(
+        network_lobby::fast_checksum<network_lobby::s_network_session_shared_membership>(
+            ~0UL, &lobby->session.m_session_membership.m_current_membership));
+}
+
+int h3_lobby_reset(H3NetworkLobby *lobby, unsigned int now_ms, unsigned int rng_seed, int max_players,
+                   int max_players_per_peer, int session_class, int map_id, int teams_enabled, int max_teams) {
+    using namespace network_lobby;
+    if (!lobby) return 0;
+    memset(lobby, 0, sizeof(*lobby));
+    lobby->magic = k_lobby_magic;
+    lobby->version = k_lobby_version;
+    lobby->now_ms = now_ms;
+    lobby->rng_seed = rng_seed ? rng_seed : 0x1170343u;
+    lobby->nonce_lo = lobby->rng_seed ^ 0x9e3779b9u;
+    lobby->nonce_hi = 0x48334c42u;
+
+    int clamped_max_players = PIN(max_players > 0 ? max_players : 8, 1, 16);
+    int clamped_per_peer = PIN(max_players_per_peer > 0 ? max_players_per_peer : 1, 1, 4);
+    int clamped_max_teams = PIN(max_teams > 0 ? max_teams : 8, 1, 8);
+    lobby->max_players_per_peer = clamped_per_peer;
+    lobby->map_id = map_id;
+    lobby->teams_enabled = teams_enabled ? 1 : 0;
+    lobby->max_teams = clamped_max_teams;
+    lobby->allow_bot_eviction = 1;
+    lobby->last_countdown = -1;
+    lobby->last_countdown_update = 0;
+    lobby->last_boot_reason = _network_session_boot_reason_none;
+    lobby->last_migrated_from_peer = -1;
+    lobby->last_migrated_to_peer = -1;
+
+    // Deterministic 60-byte transport session description (XNKID / XNADDR / XNKEY).
+    unsigned __int64 sid = next_room_nonce(lobby);
+    memcpy(lobby->description.secure_identifier.key_identifier, &sid, 8);
+    unsigned __int64 k0 = next_room_nonce(lobby);
+    unsigned __int64 k1 = next_room_nonce(lobby);
+    memcpy(lobby->description.secure_key.key_exchange_key, &k0, 8);
+    memcpy(lobby->description.secure_key.key_exchange_key + 8, &k1, 8);
+
+    RuntimeGuard guard(lobby);
+    c_network_session &s = lobby->session;
+    s.m_session_type = _network_session_type_squad;
+    s.m_session_index = _network_observer_owner_squad;
+    s.m_session_class = (e_network_session_class)session_class;
+    s.m_managed_session_index = 0;
+    s.m_local_state = _network_session_state_none;
+    s.m_join_refuse_reason = _network_join_refuse_reason_none;
+    s.m_host_join_nonce = next_room_nonce(lobby);
+    s.m_session_membership.reset_membership();
+
+    lobby->parameters.clear();
+    lobby->parameters.set_initial_update_received();
+    lobby->parameters.m_parameters.session_mode.set(_network_session_mode_idle);
+    lobby->parameters.m_parameters.session_size.set_max_peer_count(clamped_max_players);
+    lobby->parameters.m_parameters.session_size.set_max_player_count(clamped_max_players);
+    s_network_session_privacy_mode privacy{};
+    privacy.privacy_mode =
+        (session_class == _network_session_class_xbox_live) ? _network_game_privacy_friends_only : _network_game_privacy_open;
+    privacy.closed_mode = 0;
+    privacy.maximum_player_count = clamped_max_players;
+    privacy.is_closed_by_user = false;
+    lobby->parameters.m_parameters.privacy_mode.set(&privacy);
+    lobby->parameters.m_parameters.ui_game_mode.set(_gui_game_mode_custom_games);
+    lobby->parameters.m_parameters.start_mode.set(_network_game_start_mode_custom_game);
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_configure(H3NetworkLobby *lobby, int privacy_mode, int closed_mode, int is_closed_by_user,
+                       int max_players, int map_id, int ui_game_mode, int teams_enabled, int max_teams,
+                       unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby)) return 0;
+    lobby->now_ms = now_ms;
+    if (map_id != -2) lobby->map_id = map_id;
+    if (teams_enabled >= 0) lobby->teams_enabled = teams_enabled ? 1 : 0;
+    if (max_teams > 0) lobby->max_teams = PIN(max_teams, 1, 8);
+
+    RuntimeGuard guard(lobby);
+    auto &params = lobby->parameters.m_parameters;
+    if (max_players > 0) {
+        int clamped = PIN(max_players, 1, 16);
+        params.session_size.set_max_peer_count(clamped);
+        params.session_size.set_max_player_count(clamped);
+    }
+    s_network_session_privacy_mode privacy = params.privacy_mode.m_data;
+    if (privacy_mode >= 0 && privacy_mode <= 2) privacy.privacy_mode = (e_network_game_privacy)privacy_mode;
+    if (closed_mode >= 0) privacy.closed_mode = closed_mode;
+    if (is_closed_by_user >= 0) privacy.is_closed_by_user = is_closed_by_user != 0;
+    if (max_players > 0) privacy.maximum_player_count = PIN(max_players, 1, 16);
+    params.privacy_mode.set(&privacy);
+
+    if (ui_game_mode >= -1) params.ui_game_mode.set((e_gui_game_mode)ui_game_mode);
+
+    if (lobby->session.established()) {
+        network_session_update_team_assignments(&lobby->session, lobby->teams_enabled != 0,
+                                                lobby->teams_enabled, false, lobby->max_teams);
+    }
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_set_bot_eviction(H3NetworkLobby *lobby, int enabled) {
+    if (!network_lobby::is_valid_lobby(lobby)) return 0;
+    lobby->allow_bot_eviction = enabled ? 1 : 0;
+    return 1;
+}
+
+int h3_lobby_set_peer_joining_flag(H3NetworkLobby *lobby, int joining) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby)) return 0;
+    lobby->peer_joining_in_progress = joining ? 1 : 0;
+    RuntimeGuard guard(lobby);
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_get_invite_description(H3NetworkLobby *lobby, void *out_60_bytes, int *out_session_class,
+                                    int *out_is_host) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby)) return 0;
+    RuntimeGuard guard(lobby);
+    invite_lobby_update();
+    if (out_session_class) *out_session_class = g_active_ctx->invite_out.session_class;
+    if (out_is_host) *out_is_host = g_active_ctx->invite_out.host ? 1 : 0;
+    if (g_active_ctx->invite_out.session_class == PORT_INVITE_CLASS_NONE) return 0;
+    if (out_60_bytes) memcpy(out_60_bytes, g_active_ctx->invite_out.session, PORT_INVITE_SESSION_SIZE);
+    return 1;
+}
+
+int h3_lobby_can_join(H3NetworkLobby *lobby, const unsigned char *secure_addr_36, const unsigned char *player_id_8,
+                      unsigned long long xuid, int is_bot, int is_online_enabled, int is_guest) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !secure_addr_36 || !player_id_8) return _network_join_refuse_reason_address_invalid;
+    RuntimeGuard guard(lobby);
+
+    // First peer initializes the host session; verify non-empty player id and privacy.
+    if (!lobby->session.established()) {
+        s_player_identifier pid{};
+        memcpy(pid.data, player_id_8, 8);
+        if (!network_session7_player_identifier_is_valid(&pid)) return _network_join_refuse_reason_player_count_zero;
+        if (!network_session7_join_allowed_by_privacy(&lobby->session)) return 5;
+        return _network_join_refuse_reason_none;
+    }
+
+    s_network_session_join_request req{};
+    req.join_nonce = 1;
+    req.join_party_nonce = 1;
+    req.joining_peer_count = 1;
+    memcpy(&req.joining_peers[0].address, secure_addr_36, sizeof(s_transport_secure_address));
+    req.joining_peers[0].network_version = 11855;
+    req.joining_peers[0].player_indices[0] = 0;
+    req.joining_peers[0].player_indices[1] = -1;
+    req.joining_peers[0].player_indices[2] = -1;
+    req.joining_peers[0].player_indices[3] = -1;
+    req.joining_player_count = 1;
+    memcpy(req.joining_players[0].player_identifier.data, player_id_8, 8);
+    req.joining_players[0].player_xuid = xuid;
+    req.joining_players[0].is_silver_or_gold_live = is_online_enabled != 0;
+    req.joining_players[0].is_online_enabled = is_online_enabled != 0;
+    req.joining_players[0].is_guest = is_guest != 0;
+    req.joining_players[0].is_bot = is_bot != 0;
+
+    return lobby->session.can_accept_join_request(&req);
+}
+
+int h3_lobby_join_peer(H3NetworkLobby *lobby, const unsigned char *secure_addr_36, const unsigned char *player_id_8,
+                       unsigned long long xuid, int is_bot, int is_online_enabled, int is_guest, int desired_team,
+                       unsigned int now_ms, int *out_peer_index, int *out_player_index) {
+    using namespace network_lobby;
+    if (out_peer_index) *out_peer_index = -1;
+    if (out_player_index) *out_player_index = -1;
+    if (!is_valid_lobby(lobby) || !secure_addr_36 || !player_id_8) return _network_join_refuse_reason_address_invalid;
+    lobby->now_ms = now_ms;
+
+    RuntimeGuard guard(lobby);
+    c_network_session &s = lobby->session;
+    c_network_session_membership &m = s.m_session_membership;
+
+    s_transport_secure_address addr{};
+    memcpy(&addr, secure_addr_36, sizeof(addr));
+    s_player_identifier pid{};
+    memcpy(pid.data, player_id_8, 8);
+
+    // Case 1: Empty session -> create host session with peer 0 as host + leader
+    // (mirrors c_network_session::create_host_session).
+    if (!s.established()) {
+        if (is_bot || bot_is_virtual_peer(addr)) {
+            s.m_join_refuse_reason = _network_join_refuse_reason_rejected_by_host;
+            return _network_join_refuse_reason_rejected_by_host;
+        }
+        if (!network_session7_player_identifier_is_valid(&pid)) {
+            s.m_join_refuse_reason = _network_join_refuse_reason_player_count_zero;
+            return _network_join_refuse_reason_player_count_zero;
+        }
+        if (!network_session7_join_allowed_by_privacy(&s)) {
+            s.m_join_refuse_reason = (e_network_join_refuse_reason)5;
+            return 5;
+        }
+
+        lobby->description.secure_address = addr;
+        unsigned __int64 party_nonce = next_room_nonce(lobby);
+        if (!m.add_peer(0, _network_session_peer_state_established, 11855, &addr, party_nonce, s.m_host_join_nonce)) {
+            return _network_join_refuse_reason_too_many_observers;
+        }
+        m.set_host_peer_index(0);
+        m.set_local_peer_index(0);
+        m.set_leader_peer_index(0);
+        s.change_local_state_host_established();
+
+        e_network_join_refuse_reason refuse = s.can_accept_player_join_request(
+            &pid, 0, 0, xuid, is_online_enabled != 0, is_guest != 0, false, false);
+        if (refuse != _network_join_refuse_reason_none) {
+            m.reset_membership();
+            s.m_local_state = _network_session_state_none;
+            s.m_join_refuse_reason = refuse;
+            return refuse;
+        }
+
+        long pi = m.find_or_add_player(0, 0, &pid, xuid, is_online_enabled != 0, is_online_enabled != 0,
+                                       is_guest != 0, false, false);
+        if (pi == -1) {
+            m.reset_membership();
+            s.m_local_state = _network_session_state_none;
+            return _network_join_refuse_reason_player_add_failed;
+        }
+
+        // Populate System Link custom game defaults on host peer & player.
+        s_network_session_peer_properties props = m.get_peer(0)->properties;
+        props.map_id = lobby->map_id;
+        props.map_status = (lobby->map_id != _map_id_none) ? 4 : 0;
+        props.map_progress = (lobby->map_id != _map_id_none) ? 100 : 0;
+        props.has_gamestate_bonus = true;
+        props.downstream_bandwidth = 0xa00000;
+        props.upstream_bandwidth = 0xa00000;
+        props.nat_type = 1;
+        props.connection_quality = 100;
+        props.connectivity_badness = 0;
+        props.connectivity.latency_average_msec = 20;
+        props.determinism_version = 11855;
+        props.determinism_compatible_version = 11855;
+        props.status_flags.set(_network_session_peer_properties_status_squad_ready_bit, true);
+        m.set_peer_properties(0, &props);
+
+        s_player_configuration_from_client cfg = m.get_player(pi)->configuration.client;
+        cfg.is_content_creator = true;
+        cfg.guest = true; // Halo 3's client.guest==true means NOT restricted from custom content (see pre_game.cpp:781)
+        cfg.ready = true;
+        cfg.desired_team_index = (desired_team >= 0 && desired_team < 8) ? (signed char)desired_team : -1;
+        m.set_player_properties(pi, 1, _controller_index_0, &cfg, 0);
+
+        refresh_all_peer_connectivity_masks(&m);
+        network_session_update_team_assignments(&s, lobby->teams_enabled != 0, lobby->teams_enabled, false,
+                                                lobby->max_teams);
+        refresh_start_status_and_invite(lobby);
+        s.m_join_refuse_reason = _network_join_refuse_reason_none;
+        if (out_peer_index) *out_peer_index = 0;
+        if (out_player_index) *out_player_index = (int)pi;
+        return _network_join_refuse_reason_none;
+    }
+
+    // Case 2: Joining an established host session via original c_network_session::join_accept!
+    s_network_session_join_request req{};
+    req.join_nonce = next_room_nonce(lobby);
+    req.join_party_nonce = next_room_nonce(lobby);
+    req.joining_peer_count = 1;
+    req.joining_peers[0].address = addr;
+    req.joining_peers[0].network_version = 11855;
+    req.joining_peers[0].player_indices[0] = 0;
+    req.joining_peers[0].player_indices[1] = -1;
+    req.joining_peers[0].player_indices[2] = -1;
+    req.joining_peers[0].player_indices[3] = -1;
+    req.joining_player_count = 1;
+    req.joining_players[0].player_identifier = pid;
+    req.joining_players[0].player_xuid = xuid;
+    req.joining_players[0].is_silver_or_gold_live = is_online_enabled != 0;
+    req.joining_players[0].is_online_enabled = is_online_enabled != 0;
+    req.joining_players[0].is_guest = true; // not restricted from custom maps unless explicitly flagged
+    req.joining_players[0].is_bot = (is_bot != 0) || bot_is_virtual_peer(addr);
+
+    // Note: if caller explicitly passed is_guest != 0 meaning "guest account" (which
+    // Halo 3 tracks as client.guest==false in custom content checks), preserve that only
+    // when requested; default browser peers pass is_guest=0 -> allowed.
+    if (is_guest != 0) req.joining_players[0].is_guest = false;
+
+    // Bots must NOT evict other bots; temporarily suppress eviction when the joiner is a bot.
+    unsigned char saved_evict = lobby->allow_bot_eviction;
+    if (req.joining_players[0].is_bot) lobby->allow_bot_eviction = 0;
+
+    // Set up incoming address mapping so join_accept's get_peer_from_incoming_address resolves cleanly.
+    g_active_ctx->pending_incoming_addr = addr;
+    g_active_ctx->has_pending_incoming_addr = true;
+    g_active_ctx->last_refuse_reason = _network_join_refuse_reason_none;
+    transport_address dummy_addr{};
+
+    // For virtual bots, join_accept's trailing `channel != -1` check would refuse because
+    // add_peer_internal intentionally skips observer allocation for virtual bots!
+    // Run exact can_accept_join_request + slot selection for bots, and full join_accept for humans.
+    e_network_join_refuse_reason refuse = _network_join_refuse_reason_none;
+    long peer_index = -1;
+    long player_index = -1;
+
+    if (req.joining_players[0].is_bot) {
+        refuse = s.can_accept_join_request(&req);
+        if (refuse == _network_join_refuse_reason_none) {
+            if (m.get_peer_from_secure_address(&addr) != -1) {
+                refuse = _network_join_refuse_reason_address_invalid;
+            } else {
+                for (long i = 0; i < 16; ++i) {
+                    if (!m.m_current_membership.valid_peer_mask.test(i)) {
+                        peer_index = i;
+                        break;
+                    }
+                }
+                if (peer_index == -1) {
+                    refuse = _network_join_refuse_reason_squad_full;
+                } else {
+                    m.add_peer(peer_index, _network_session_peer_state_established, 11855, &addr,
+                               req.join_party_nonce, req.join_nonce);
+                    player_index = m.find_or_add_player(peer_index, 0, &pid, xuid, false, false, true, true, false);
+                }
+            }
+        }
+    } else {
+        s.join_accept(&req, &dummy_addr);
+        refuse = g_active_ctx->last_refuse_reason;
+        if (refuse == _network_join_refuse_reason_none) {
+            peer_index = m.get_peer_from_secure_address(&addr);
+            if (peer_index != -1) {
+                m.set_peer_connection_state(peer_index, _network_session_peer_state_established);
+                player_index = m.get_peer(peer_index)->user_player_indices[0];
+            } else {
+                refuse = _network_join_refuse_reason_address_invalid;
+            }
+        }
+    }
+
+    lobby->allow_bot_eviction = saved_evict;
+    g_active_ctx->has_pending_incoming_addr = false;
+    s.m_join_refuse_reason = refuse;
+
+    if (refuse != _network_join_refuse_reason_none) {
+        return refuse;
+    }
+
+    // Initialize default System Link peer & player properties for the newly joined peer.
+    s_network_session_peer_properties props = m.get_peer(peer_index)->properties;
+    props.map_id = lobby->map_id;
+    props.map_status = (lobby->map_id != _map_id_none) ? 4 : 0;
+    props.map_progress = (lobby->map_id != _map_id_none) ? 100 : 0;
+    props.has_gamestate_bonus = true;
+    props.downstream_bandwidth = 0xa00000;
+    props.upstream_bandwidth = 0xa00000;
+    props.nat_type = 1;
+    props.connection_quality = 100;
+    props.connectivity_badness = 0;
+    props.connectivity.latency_average_msec = 20;
+    props.determinism_version = 11855;
+    props.determinism_compatible_version = 11855;
+    props.status_flags.set(_network_session_peer_properties_status_squad_ready_bit, true);
+    m.set_peer_properties(peer_index, &props);
+
+    if (player_index != -1) {
+        s_player_configuration_from_client cfg = m.get_player(player_index)->configuration.client;
+        cfg.is_content_creator = true;
+        cfg.guest = (is_guest == 0);
+        cfg.ready = true;
+        cfg.bot = req.joining_players[0].is_bot;
+        cfg.desired_team_index = (desired_team >= 0 && desired_team < 8) ? (signed char)desired_team : -1;
+        m.set_player_properties(player_index, 1, _controller_index_0, &cfg, 0);
+    }
+
+    refresh_all_peer_connectivity_masks(&m);
+    network_session_update_team_assignments(&s, lobby->teams_enabled != 0, lobby->teams_enabled, false,
+                                            lobby->max_teams);
+    refresh_start_status_and_invite(lobby);
+    if (out_peer_index) *out_peer_index = (int)peer_index;
+    if (out_player_index) *out_player_index = (int)player_index;
+    return _network_join_refuse_reason_none;
+}
+
+int h3_lobby_set_peer_connection_state(H3NetworkLobby *lobby, int peer_index, int connection_state) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || peer_index < 0 || peer_index >= 16) return 0;
+    if (!lobby->session.m_session_membership.is_peer_valid(peer_index)) return 0;
+    RuntimeGuard guard(lobby);
+    lobby->session.m_session_membership.set_peer_connection_state(
+        peer_index, (e_network_session_peer_state)connection_state);
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_set_peer_metrics(H3NetworkLobby *lobby, int peer_index, int latency_avg_msec, int downstream_bps,
+                              int nat_type, int connection_quality, int connectivity_badness,
+                              unsigned int connectivity_mask, unsigned int probe_mask) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || peer_index < 0 || peer_index >= 16) return 0;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(peer_index)) return 0;
+    RuntimeGuard guard(lobby);
+    s_network_session_peer_properties props = m.get_peer(peer_index)->properties;
+    props.connectivity.latency_average_msec = latency_avg_msec;
+    props.downstream_bandwidth = downstream_bps;
+    props.upstream_bandwidth = downstream_bps;
+    props.nat_type = nat_type;
+    props.connection_quality = (unsigned long)connection_quality;
+    props.connectivity_badness = connectivity_badness;
+    if (connectivity_mask != 0xffffffffu)
+        props.connectivity.peer_connectivity_mask = (unsigned short)connectivity_mask;
+    if (probe_mask != 0xffffffffu)
+        props.connectivity.peer_probe_mask = (unsigned short)probe_mask;
+    m.set_peer_properties(peer_index, &props);
+    return 1;
+}
+
+int h3_lobby_set_peer_map_status(H3NetworkLobby *lobby, int peer_index, int map_id, int map_status, int map_progress,
+                                 int squad_ready) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || peer_index < 0 || peer_index >= 16) return 0;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(peer_index)) return 0;
+    RuntimeGuard guard(lobby);
+    s_network_session_peer_properties props = m.get_peer(peer_index)->properties;
+    props.map_id = map_id;
+    props.map_status = map_status;
+    props.map_progress = PIN(map_progress, 0, 100);
+    if (squad_ready >= 0) {
+        props.status_flags.set(_network_session_peer_properties_status_squad_ready_bit, squad_ready != 0);
+    }
+    m.set_peer_properties(peer_index, &props);
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_select_best_host(H3NetworkLobby *lobby, int host_preference, int prefer_current_host,
+                              int exclude_current_host, unsigned int excluded_peer_mask, int *out_second_host) {
+    using namespace network_lobby;
+    if (out_second_host) *out_second_host = -1;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return -1;
+    RuntimeGuard guard(lobby);
+    s_network_session_find_host res = lobby->session.find_good_peer_to_be_host(
+        (e_bandwidth_configuration_host_preference)PIN(host_preference, 0, 2), prefer_current_host != 0,
+        exclude_current_host != 0, false, NONE, (long)excluded_peer_mask, 0, false);
+    if (out_second_host) *out_second_host = res.second_host_peer_index;
+    return res.host_peer_index;
+}
+
+int h3_lobby_migrate_host(H3NetworkLobby *lobby, int target_peer_index, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return -1;
+    lobby->now_ms = now_ms;
+    RuntimeGuard guard(lobby);
+    c_network_session &s = lobby->session;
+    c_network_session_membership &m = s.m_session_membership;
+    long old_host = m.host_peer_index();
+    long new_host = target_peer_index;
+
+    if (new_host == -1) {
+        s.change_local_state_host_handoff(-1, true, false, false);
+        s_network_session_find_host res = s.find_good_peer_to_be_host(
+            _bandwidth_configuration_host_preference_quality, false, true, true, NONE, (1L << old_host), 0, false);
+        new_host = res.host_peer_index;
+    }
+    if (new_host < 0 || new_host >= 16 || !m.is_peer_valid(new_host) ||
+        bot_is_virtual_peer(*m.get_peer_address(new_host))) {
+        s.change_local_state_host_established();
+        return -1;
+    }
+
+    m.set_host_peer_index(new_host);
+    m.set_local_peer_index(new_host);
+    m.m_peer_channels[new_host].observer_channel_index = -1;
+    m.increment_update();
+    lobby->description.secure_address = *m.get_peer_address(new_host);
+    s.change_local_state_host_established();
+    lobby->last_migrated_from_peer = (int)old_host;
+    lobby->last_migrated_to_peer = (int)new_host;
+    refresh_start_status_and_invite(lobby);
+    return (int)new_host;
+}
+
+int h3_lobby_leave_peer(H3NetworkLobby *lobby, int peer_index, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || peer_index < 0 || peer_index >= 16) return -1;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(peer_index)) return (int)m.host_peer_index();
+    lobby->now_ms = now_ms;
+
+    RuntimeGuard guard(lobby);
+    c_network_session &s = lobby->session;
+    long old_host = m.host_peer_index();
+    bool host_leaving = (peer_index == old_host);
+    long elected_host = old_host;
+
+    if (host_leaving) {
+        // Run original Halo 3 host election before removing the departing host peer.
+        s_network_session_find_host res = s.find_good_peer_to_be_host(
+            _bandwidth_configuration_host_preference_quality, false, true, true, NONE, (1L << peer_index), 0, false);
+        elected_host = res.host_peer_index;
+        if (elected_host == peer_index) elected_host = -1;
+    }
+
+    m.remove_peer(peer_index);
+
+    if (host_leaving) {
+        if (elected_host != -1 && m.is_peer_valid(elected_host)) {
+            m.set_host_peer_index(elected_host);
+            m.set_local_peer_index(elected_host);
+            m.m_peer_channels[elected_host].observer_channel_index = -1;
+            lobby->description.secure_address = *m.get_peer_address(elected_host);
+            s.change_local_state_host_established();
+            lobby->last_migrated_from_peer = (int)old_host;
+            lobby->last_migrated_to_peer = (int)elected_host;
+        } else {
+            // No remaining established human peers -> disband session and clear any bots.
+            m.reset_membership();
+            s.m_local_state = _network_session_state_none;
+            lobby->last_migrated_from_peer = (int)old_host;
+            lobby->last_migrated_to_peer = -1;
+            refresh_start_status_and_invite(lobby);
+            return -1;
+        }
+    }
+
+    // Ensure virtual bot peers never hold party leadership while humans remain.
+    long leader = m.leader_peer_index();
+    if (leader >= 0 && leader < 16 && m.is_peer_valid(leader) && bot_is_virtual_peer(*m.get_peer_address(leader))) {
+        m.set_leader_peer_index(m.host_peer_index());
+    }
+
+    refresh_all_peer_connectivity_masks(&m);
+    network_session_update_team_assignments(&s, lobby->teams_enabled != 0, lobby->teams_enabled, false,
+                                            lobby->max_teams);
+    refresh_start_status_and_invite(lobby);
+    return (int)m.host_peer_index();
+}
+
+int h3_lobby_boot_peer(H3NetworkLobby *lobby, int requester_peer_index, int target_peer_index, int boot_reason,
+                       unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return 0;
+    if (requester_peer_index < 0 || requester_peer_index >= 16 || target_peer_index < 0 || target_peer_index >= 16)
+        return 0;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(requester_peer_index) || !m.is_peer_valid(target_peer_index)) return 0;
+    if (requester_peer_index == target_peer_index) return 0;
+    lobby->now_ms = now_ms;
+
+    RuntimeGuard guard(lobby);
+    // Only leader (leader_request_boot_machine) or host (host_boot_machine) can boot.
+    bool is_leader = (requester_peer_index == m.leader_peer_index());
+    bool is_host = (requester_peer_index == m.host_peer_index());
+    if (!is_leader && !is_host) return 0;
+
+    e_network_session_boot_reason reason = (e_network_session_boot_reason)boot_reason;
+    if (target_peer_index == m.host_peer_index()) {
+        // Booting current host triggers leave/host migration.
+        lobby->last_boot_reason = boot_reason;
+        return h3_lobby_leave_peer(lobby, target_peer_index, now_ms) >= -1 ? 1 : 0;
+    }
+
+    if (is_leader && is_host) {
+        s_transport_secure_address target_addr = *m.get_peer_address(target_peer_index);
+        if (!lobby->session.leader_request_boot_machine(&target_addr, reason)) return 0;
+    } else {
+        lobby->session.boot_peer(target_peer_index, reason);
+    }
+
+    lobby->last_boot_reason = boot_reason;
+    refresh_all_peer_connectivity_masks(&m);
+    network_session_update_team_assignments(&lobby->session, lobby->teams_enabled != 0, lobby->teams_enabled, false,
+                                            lobby->max_teams);
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_delegate_leader(H3NetworkLobby *lobby, int requester_peer_index, int new_leader_peer_index) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return 0;
+    if (requester_peer_index < 0 || requester_peer_index >= 16 || new_leader_peer_index < 0 ||
+        new_leader_peer_index >= 16)
+        return 0;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(requester_peer_index) || !m.is_peer_valid(new_leader_peer_index)) return 0;
+    if (bot_is_virtual_peer(*m.get_peer_address(new_leader_peer_index))) return 0;
+    if (requester_peer_index != m.leader_peer_index()) return 0;
+    if (new_leader_peer_index == m.leader_peer_index()) return 0;
+
+    RuntimeGuard guard(lobby);
+    if (requester_peer_index == m.host_peer_index()) {
+        s_transport_secure_address addr = *m.get_peer_address(new_leader_peer_index);
+        return lobby->session.leader_request_delegate_leadership(&addr) ? 1 : 0;
+    }
+    m.set_leader_peer_index(new_leader_peer_index);
+    return 1;
+}
+
+int h3_lobby_set_player_desired_team(H3NetworkLobby *lobby, int player_index, int desired_team_index) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || player_index < 0 || player_index >= 16) return -1;
+    auto &m = lobby->session.m_session_membership;
+    if (!m.is_player_valid(player_index)) return -1;
+
+    RuntimeGuard guard(lobby);
+    s_network_session_player *pl = m.get_player(player_index);
+    s_player_configuration_from_client cfg = pl->configuration.client;
+    cfg.desired_team_index =
+        (desired_team_index >= 0 && desired_team_index < 8) ? (signed char)desired_team_index : -1;
+    m.set_player_properties(player_index, pl->desired_configuration_version + 1,
+                            (e_controller_index)pl->controller_index, &cfg, pl->voice_settings);
+    network_session_update_team_assignments(&lobby->session, lobby->teams_enabled != 0, lobby->teams_enabled, false,
+                                            lobby->max_teams);
+    refresh_start_status_and_invite(lobby);
+    return (int)m.get_player(player_index)->configuration.host.team_index;
+}
+
+int h3_lobby_pick_balanced_teams(H3NetworkLobby *lobby, int team_count, int max_team_size, int max_imbalance,
+                                 int keep_squads_together, int skill_polish, int random_polish) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return 0;
+    auto &m = lobby->session.m_session_membership;
+    if (m.get_player_count() <= 0 || team_count < 1 || team_count > 8) return 0;
+
+    RuntimeGuard guard(lobby);
+    s_network_team_picker_player picker_players[16];
+    long slot_map[16];
+    long assignments[16];
+    long count = 0;
+    unsigned __int64 squad_nonces[16];
+    long squad_nonce_count = 0;
+
+    for (long pi = m.get_first_player(); pi != -1; pi = m.get_next_player(pi)) {
+        const s_network_session_player *pl = m.get_player(pi);
+        unsigned __int64 pnonce = m.get_peer(pl->peer_index)->party_nonce;
+        long squad_idx = -1;
+        for (long s = 0; s < squad_nonce_count; ++s) {
+            if (squad_nonces[s] == pnonce) {
+                squad_idx = s;
+                break;
+            }
+        }
+        if (squad_idx == -1) {
+            squad_idx = squad_nonce_count;
+            squad_nonces[squad_nonce_count++] = pnonce;
+        }
+        picker_players[count].squad_index = squad_idx;
+        picker_players[count].peer_index = pl->peer_index;
+        picker_players[count].skill_level = MAX(1L, pl->configuration.client.global_statistics.highest_skill);
+        slot_map[count] = pi;
+        assignments[count] = -1;
+        count++;
+    }
+
+    long imbalance = 0;
+    int eff_max_team_size = max_team_size > 0 ? max_team_size : ((count + team_count - 1) / team_count);
+    bool ok = network_team_picker_pick_teams(team_count, 0, eff_max_team_size, max_imbalance,
+                                             keep_squads_together != 0, random_polish != 0, true, skill_polish != 0,
+                                             count, picker_players, &imbalance, assignments);
+    if (!ok) return 0;
+
+    for (long i = 0; i < count; ++i) {
+        s_network_session_player *pl = m.get_player(slot_map[i]);
+        pl->configuration.client.desired_team_index = (signed char)assignments[i];
+        pl->configuration.host.user_team_index = assignments[i];
+        pl->configuration.host.team_index = assignments[i];
+    }
+    m.increment_update();
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+int h3_lobby_start_countdown(H3NetworkLobby *lobby, int requester_peer_index, int countdown_seconds,
+                             int minimum_seconds, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return 0;
+    lobby->now_ms = now_ms;
+    RuntimeGuard guard(lobby);
+    refresh_start_status_and_invite(lobby);
+    populate_requester_interface_user(lobby, requester_peer_index);
+    long cd = countdown_seconds > 0 ? countdown_seconds : 6;
+    long min_cd = minimum_seconds >= 0 ? minimum_seconds : 4;
+    bool ok = user_interface_squad_start_countdown_timer(_controller_index_0, cd, min_cd);
+    if (ok) {
+        const auto &slot = lobby->parameters.m_parameters.countdown_timer;
+        lobby->last_countdown = life_cycle_handler_pre_game_countdown_timer_get_valid_value(&slot);
+        lobby->last_countdown_update = now_ms;
+    }
+    refresh_start_status_and_invite(lobby);
+    return ok ? 1 : 0;
+}
+
+int h3_lobby_stop_countdown(H3NetworkLobby *lobby, int requester_peer_index, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby) || !lobby->session.established()) return 0;
+    lobby->now_ms = now_ms;
+    RuntimeGuard guard(lobby);
+    refresh_start_status_and_invite(lobby);
+    populate_requester_interface_user(lobby, requester_peer_index);
+    bool ok = user_interface_squad_stop_countdown_timer(_controller_index_0, 6, false);
+    if (ok) {
+        const auto &slot = lobby->parameters.m_parameters.countdown_timer;
+        lobby->last_countdown = life_cycle_handler_pre_game_countdown_timer_get_valid_value(&slot);
+        lobby->last_countdown_update = now_ms;
+    }
+    refresh_start_status_and_invite(lobby);
+    return ok ? 1 : 0;
+}
+
+int h3_lobby_tick(H3NetworkLobby *lobby, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby)) return _network_session_mode_none;
+    lobby->now_ms = now_ms;
+    RuntimeGuard guard(lobby);
+
+    c_network_session &s = lobby->session;
+    if (s.established() && s.is_host()) {
+        sync_privacy_slot_counts(&s);
+
+        c_life_cycle_state_handler_pre_game pre_game;
+        pre_game.m_manager = &g_active_ctx->life_cycle_globals.manager;
+        pre_game.m_last_countdown = lobby->last_countdown;
+        pre_game.m_last_countdown_update = lobby->last_countdown_update;
+
+        pre_game.squad_game_start_status_update();
+        if (s.get_session_parameters()->m_parameters.session_mode.get() == _network_session_mode_idle) {
+            pre_game.leader_update_countdown();
+            pre_game.host_update_countdown();
+        }
+        pre_game.squad_game_start_status_update();
+
+        lobby->last_countdown = pre_game.m_last_countdown;
+        lobby->last_countdown_update = pre_game.m_last_countdown_update;
+    }
+    refresh_start_status_and_invite(lobby);
+    return (int)lobby->parameters.m_parameters.session_mode.get();
+}
+
+int h3_lobby_return_to_pregame(H3NetworkLobby *lobby, unsigned int now_ms) {
+    using namespace network_lobby;
+    if (!is_valid_lobby(lobby)) return 0;
+    lobby->now_ms = now_ms;
+    RuntimeGuard guard(lobby);
+    lobby->parameters.m_parameters.session_mode.set(_network_session_mode_idle);
+    lobby->parameters.m_parameters.countdown_timer.set(false, 0, _network_game_countdown_delayed_reason_none, nullptr);
+    lobby->last_countdown = -1;
+    lobby->last_countdown_update = now_ms;
+    refresh_start_status_and_invite(lobby);
+    return 1;
+}
+
+void h3_lobby_get_summary(const H3NetworkLobby *lobby, H3LobbySummary *out) {
+    using namespace network_lobby;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->host_peer_index = -1;
+    out->leader_peer_index = -1;
+    out->countdown_seconds = -1;
+    out->countdown_culprit_player_index = -1;
+    out->last_migrated_from_peer = -1;
+    out->last_migrated_to_peer = -1;
+    if (!is_valid_lobby(lobby)) return;
+
+    // Bind read-only call context for original query methods.
+    H3NetworkLobby *mut = const_cast<H3NetworkLobby *>(lobby);
+    RuntimeGuard guard(mut);
+    const c_network_session &s = lobby->session;
+    const c_network_session_membership &m = s.m_session_membership;
+    const auto &p = lobby->parameters.m_parameters;
+
+    out->local_state = (int)s.m_local_state;
+    out->session_mode = (int)p.session_mode.get();
+    out->session_class = (int)s.m_session_class;
+    out->update_number = (int)m.update_number();
+    out->membership_checksum = static_cast<unsigned int>(
+        fast_checksum<s_network_session_shared_membership>(~0UL, &m.m_current_membership));
+    out->host_peer_index = (int)m.host_peer_index();
+    out->leader_peer_index = (int)m.leader_peer_index();
+    out->peer_count = (int)m.get_peer_count();
+    out->player_count = (int)m.get_player_count();
+    out->real_peer_count = (int)bot_session_real_peer_count(&s);
+    out->established_peer_count = (int)m.get_established_peer_count();
+    out->max_peers = p.session_size.get_allowed() ? (int)p.session_size.m_data.maximum_peer_count : 16;
+    out->max_players = (int)network_session_get_maximum_player_count(&s);
+    // Note: in Halo 3's set_slot_counts(public_slot_count, private_slot_count, friends_only),
+    // the first parameter is stored in private_slot_count and the second in public_slot_count.
+    out->public_slots = (int)m.public_slot_count();
+    out->private_slots = (int)m.private_slot_count();
+    out->friends_only = m.m_current_membership.friends_only ? 1 : 0;
+
+    if (p.game_start_status.get_allowed()) {
+        out->game_start_status = (int)p.game_start_status.m_data.status;
+        out->game_start_error = (int)p.game_start_status.m_data.error;
+        out->player_error_mask = p.game_start_status.m_data.player_error_mask;
+        out->map_load_progress = p.game_start_status.m_data.map_load_progress;
+    }
+
+    long cd = network_squad_session_get_countdown_timer();
+    out->countdown_running = (cd >= 0) ? 1 : 0;
+    out->countdown_seconds = (int)cd;
+    out->countdown_delayed_reason = (int)p.countdown_timer.m_data.reason;
+    out->countdown_culprit_player_index = (int)network_squad_session_get_countdown_delayed_culprit();
+
+    out->all_peers_established = (m.get_peer_count() > 0 && m.all_peers_established()) ? 1 : 0;
+    out->all_peers_squad_ready =
+        (m.get_peer_count() > 0 &&
+         m.peer_property_flag_test(_peer_property_flag_test_all,
+                                   _network_session_peer_properties_status_squad_ready_bit))
+            ? 1
+            : 0;
+    out->is_synchronized = (m.get_peer_count() > 0 && network_session_membership_is_synchronized(&m)) ? 1 : 0;
+    out->valid_peer_mask = (unsigned int)m.get_peer_valid_mask();
+    out->valid_player_mask = (unsigned int)m.get_player_valid_mask();
+    out->last_join_refuse_reason = (int)s.m_join_refuse_reason;
+    out->last_migrated_from_peer = lobby->last_migrated_from_peer;
+    out->last_migrated_to_peer = lobby->last_migrated_to_peer;
+}
+
+int h3_lobby_get_player_info(const H3NetworkLobby *lobby, int player_index, H3LobbyPlayerInfo *out) {
+    using namespace network_lobby;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->player_index = -1;
+    out->peer_index = -1;
+    out->peer_user_index = -1;
+    out->team_index = -1;
+    out->user_team_index = -1;
+    out->desired_team_index = -1;
+    if (!is_valid_lobby(lobby) || player_index < 0 || player_index >= 16) return 0;
+    const auto &m = lobby->session.m_session_membership;
+    if (!m.is_player_valid(player_index)) return 0;
+
+    const s_network_session_player *pl = m.get_player(player_index);
+    const s_network_session_peer *pr = m.get_peer(pl->peer_index);
+    out->valid = 1;
+    out->player_index = player_index;
+    out->peer_index = (int)pl->peer_index;
+    out->peer_user_index = (int)pl->peer_user_index;
+    out->connection_state = (int)pr->connection_state;
+    out->team_index = (int)pl->configuration.host.team_index;
+    out->user_team_index = (int)pl->configuration.host.user_team_index;
+    out->desired_team_index = (int)pl->configuration.client.desired_team_index;
+    out->is_host = (pl->peer_index == m.host_peer_index()) ? 1 : 0;
+    out->is_leader = (pl->peer_index == m.leader_peer_index()) ? 1 : 0;
+    out->is_bot = (pl->configuration.client.bot || bot_is_virtual_peer(pr->secure_address)) ? 1 : 0;
+    out->is_ready =
+        pr->properties.status_flags.test(_network_session_peer_properties_status_squad_ready_bit) ? 1 : 0;
+    out->map_status = (int)pr->properties.map_status;
+    out->map_progress = (int)pr->properties.map_progress;
+    out->xuid = pl->configuration.client.xuid;
+    memcpy(out->player_id, pl->identifier.data, 8);
+    memcpy(out->secure_addr, &pr->secure_address, 36);
+    return 1;
+}
+
+int h3_lobby_get_peer_player_index(const H3NetworkLobby *lobby, int peer_index) {
+    if (!network_lobby::is_valid_lobby(lobby) || peer_index < 0 || peer_index >= 16) return -1;
+    const auto &m = lobby->session.m_session_membership;
+    if (!m.is_peer_valid(peer_index)) return -1;
+    return (int)m.get_peer(peer_index)->user_player_indices[0];
+}
+
+} // extern "C"
+
+#undef g_network_configuration
+#undef online_session_manager_globals
+#undef g_level_globals
+#undef g_network_join_data
+#undef g_controller_globals
+#undef g_network_session_interface_globals
+#undef game_globals
+#undef g_network_life_cycle_globals
+#undef bink_globals
+#undef g_window_manager
+#undef LIFE_CYCLE_PRE_GAME_MAXIMUM_CAMPAIGN_LOCAL_PLAYERS
+#undef wchar_t
+#ifdef H3_LOBBY_DEFINED_64BIT
+#undef HALO3_64BIT
+#undef H3_LOBBY_DEFINED_64BIT
+#endif
+#ifdef H3_LOBBY_DEFINED_BOTS
+#undef HALO3_BOTS_ENABLED
+#undef H3_LOBBY_DEFINED_BOTS
+#endif
+#ifdef H3_LOBBY_DEFINED_NO_AUTO_HOPPER
+#undef HALO3_NO_AUTO_HOPPER
+#undef H3_LOBBY_DEFINED_NO_AUTO_HOPPER
+#endif
+#ifdef H3_LOBBY_DEFINED_NONE
+#undef NONE
+#undef H3_LOBBY_DEFINED_NONE
+#endif
+#ifdef H3_LOBBY_DEFINED_FLAG
+#undef FLAG
+#undef H3_LOBBY_DEFINED_FLAG
+#endif
+#ifdef H3_LOBBY_DEFINED_TEST_BIT
+#undef TEST_BIT
+#undef H3_LOBBY_DEFINED_TEST_BIT
+#endif
+#ifdef H3_LOBBY_DEFINED_NUMBEROF
+#undef NUMBEROF
+#undef H3_LOBBY_DEFINED_NUMBEROF
+#endif

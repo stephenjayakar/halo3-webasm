@@ -1,0 +1,229 @@
+// Lift volumes, source/physics/havok_component.cpp. A query maps the current
+// shape callback and body to a two-object header table for the duration of
+// one update. No TLS or persistent pointers. The level and portable tags use
+// linear forces only. Angular alignment and two-way forces fail closed.
+namespace map_phantom {
+using phantom_bridge::calculate_acceleration_magnitude;
+struct real_point3d { float x, y, z; };
+struct real_matrix3x3 { real_vector3d forward, left, up; };
+struct real_matrix4x3 { float scale; real_matrix3x3 rotation; real_point3d position; };
+struct real_quaternion { float i, j, k, w; };
+struct object_marker { real_matrix4x3 matrix; };
+struct s_tag_block { void *address; };
+template<typename T> static T *tag_block_get_element(s_tag_block *b, long i) {
+    return &static_cast<T *>(b->address)[i];
+}
+// @source source/physics/physics_model_definition_types.h|struct s_physics_model_phantom_type|}
+;
+// @source source/physics/havok_component.cpp|struct s_havok_phantom_activity|}
+;
+struct s_physics_model_phantom { long fallback_name, name; short phantom_type_index; unsigned char proxy_collision_group, runtime_collision_group; };
+static_assert(sizeof(s_physics_model_phantom_type) == 0x68 && sizeof(s_physics_model_phantom) == 12);
+struct object_datum {
+    long havok_component_index, definition_index;
+    unsigned long physics_flags, damage_flags;
+    struct { long player_index, last_in_phantom_volume_time; } unit;
+    struct { unsigned long flags; } biped, creature;
+    short physics_reconnect_time;
+};
+using unit_datum=object_datum;
+using biped_datum=object_datum;
+using creature_datum=object_datum;
+struct s_object_header { object_datum *datum; long object_type; };
+struct Data { s_object_header *data; };
+struct s_physics_model_definition {
+    struct { long index; } model;
+    long physics_model_index;
+    s_tag_block phantoms, phantom_types;
+};
+using s_object_definition=s_physics_model_definition;
+using s_model_definition=s_physics_model_definition;
+struct Clock { float tick_length; long time; };
+struct Constants { float gravity; };
+struct phys_entity { bool is_body_active() const { return true; } };
+static constexpr real_vector3d zero{}, up{0,0,1};
+static constexpr auto global_up3d=&up;
+static constexpr auto global_zero_vector3d=&zero;
+static long datum_index_to_absolute_index(long i) { return i; }
+// @source source/physics/havok_component.cpp|static __forceinline void *havok_component_tag_block_element(|}
+// @source source/physics/havok_component.cpp|static __forceinline bool havok_component_phantom_test(const s_physics_model_phantom_type|}
+// @source source/physics/havok_component.cpp|static __forceinline bool havok_component_object_damaged(|}
+// @source source/objects/objects.cpp|static __forceinline void objects_physics_flags_set(|}
+// @source source/objects/objects.cpp|static __forceinline bool objects_physics_flags_test(|}
+
+// Shape contacts are provided by the host. The character is a simple
+// shape phantom with no rigid body. The other adapter exposes one body
+// per hit so the update addresses that specific body with index zero.
+struct c_havok_component {
+    struct Query {
+        real_vector3d velocity;
+        real_point3d center;
+        float mass, gravity;
+        long object_type, size, player_index, rigid_body_index;
+        unsigned long physics_flags, damage_flags;
+        long tick, accelerated;
+        float maximum_scale;
+    };
+    struct Field {
+        s_physics_model_phantom_type type;
+        real_point3d marker;
+        real_vector3d forward;
+    };
+// @source source/physics/havok_component_class.h|struct s_body_in_phantom|block
+    ;
+    long m_object_index;
+    c_havok_component *components;
+    Query *target;
+    s_physics_model_definition *tags;
+    object_marker marker_world;
+    Clock *game_time_globals;
+    Constants *g_physics_constants;
+    Data *object_header_data;
+    phys_entity source;
+    c_havok_component *havok_component_get(long i) { return &components[i]; }
+    s_object_header *object_header_get(long i) { return &object_header_data->data[i]; }
+    object_datum *object_get(long i) { return object_header_get(i)->datum; }
+    object_datum *object_get_and_verify_type(long i, long) { return object_get(i); }
+    void *tag_get(long, long) { return tags; }
+    long get_object_index() const { return m_object_index; }
+    long get_maximum_rigid_body_size() const { return target->size; }
+    long get_rigid_body_count() const { return target->rigid_body_index+1; }
+    float get_rigid_body_mass(long) const { return target->mass; }
+    bool get_rigid_body_is_fixed(long) const { return m_object_index==0; }
+    bool get_rigid_body_is_keyframed(long) const { return false; }
+    bool get_rigid_body_has_infinite_inertia_tensor(long) const { return false; }
+    phys_entity *havok_component_get_rigid_body(long) { return &source; }
+    void get_rigid_body_angular_velocity(long,real_vector3d *out) const { *out=zero; }
+    void get_rigid_body_linear_velocity(long,real_vector3d *out) const { *out=target->velocity; }
+    void get_rigid_body_center_of_mass(long,real_point3d *out) const { *out=target->center; }
+    void set_rigid_body_linear_velocity(long,const real_vector3d *v) { target->velocity=*v; }
+    void set_rigid_body_angular_velocity(long,const real_vector3d *) {}
+    bool object_get_markers_by_string_id(long,long,object_marker *out,long) {
+        *out=marker_world;
+        return true;
+    }
+    void object_get_world_matrix(long,real_matrix4x3 *out) { *out=marker_world.matrix; }
+    void object_get_center_of_mass(long i,real_point3d *out) {
+        *out=i==0 ? marker_world.matrix.position : target->center;
+    }
+    void object_get_velocities(long,real_vector3d *v,real_vector3d *w) {
+        *v=target->velocity;
+        *w=zero;
+    }
+    void object_set_velocities_internal(long,const real_vector3d *v,const real_vector3d *,bool) {
+        if (v) target->velocity=*v;
+    }
+    void object_set_velocities(long,const real_vector3d *,const real_vector3d *) { __builtin_trap(); }
+    void havok_object_set_velocities(long,const real_vector3d *,const real_vector3d *,bool) {}
+    // Only the shape-phantom path (no rigid bodies) calls this, so
+    // havok.cpp::havok_object_apply_acceleration has no controlling body.
+    bool havok_object_apply_acceleration(long,long,const real_point3d *,const real_vector3d *,
+        const real_vector3d *,long *,real_vector3d *,real_vector3d *) { return false; }
+    void object_in_early_mover_detach(long) { __builtin_trap(); }
+    void get_rigid_body_transform(long,real_matrix4x3 *) const { __builtin_trap(); }
+    static void matrix3x3_transpose(...) { __builtin_trap(); }
+    static void matrix3x3_multiply(...) { __builtin_trap(); }
+    static void matrix3x3_rotation_to_quaternion(...) { __builtin_trap(); }
+    static void quaternion_to_angle_and_vector(...) { __builtin_trap(); }
+    static void limit3d(...) { __builtin_trap(); }
+// @source source/objects/objects.cpp|void object_apply_acceleration(long object_index, long unknown,|}
+    void rigid_body_apply_acceleration(long,const real_vector3d *);
+// @source source/physics/havok_component.cpp|bool entity_belongs_in_phantom(long|}
+// @source source/physics/havok_component.cpp|bool entity_should_update_in_phantom(long|}
+
+    bool update_phantom(long,bool,const s_body_in_phantom &,bool,float &,bool &,bool &,bool &);
+};
+// @source source/physics/havok_component.cpp|void c_havok_component::rigid_body_apply_acceleration(long rigid_body_index, const real_vector3d *acceleration)|}
+static_assert(sizeof(c_havok_component::Field)==128 && sizeof(c_havok_component::Query)==68);
+// @source source/physics/havok_component.cpp|static __forceinline real_vector3d *havok_component_phantom_subtract(|static __forceinline short havok_component_muffin_random_range
+
+extern "C" unsigned long h3_phantom_begin(unsigned long flags) {
+    object_datum data{};
+    object_datum *object=&data;
+    object->physics_flags=flags;
+// @source source/objects/objects.cpp|objects_physics_flags_set(&object->physics_flags, 15, objects_physics_flags_test(object, 16));|objects_physics_flags_set(&object->physics_flags, 16, false);
+// @source source/objects/objects.cpp|objects_physics_flags_set(&object->physics_flags, 16, false);|
+    return object->physics_flags;
+}
+
+extern "C" bool h3_phantom_update(const c_havok_component::Field *field,c_havok_component::Query *query) {
+    if (field->type.angular_acceleration || (field->type.flags & (1UL<<28)) ||
+        query->object_type<0 || query->object_type>13 || query->rigid_body_index < -1 ||
+        query->rigid_body_index > 0) return false;
+    Clock clock{::game_time_globals->tick_length, query->tick};
+    Constants constants{query->gravity};
+    object_datum objects[2]{};
+    objects[0].physics_flags=1UL << 17;
+    objects[1].havok_component_index=1;
+    objects[1].physics_flags=query->physics_flags;
+    objects[1].damage_flags=query->damage_flags;
+    objects[1].unit.player_index=query->player_index;
+    s_object_header headers[2]={{&objects[0],-1},{&objects[1],query->object_type}};
+    Data data{headers};
+    s_physics_model_phantom shape{};
+    auto type=field->type;
+    s_physics_model_definition tags{{0},0,{&shape},{&type}};
+    c_havok_component components[2]{};
+    auto &source=components[0];
+    components[1].m_object_index=1;
+    components[1].target=query;
+    source.target=query;
+    source.components=components;
+    source.tags=&tags;
+    source.marker_world.matrix.rotation.forward=field->forward;
+    source.marker_world.matrix.position=field->marker;
+    source.game_time_globals=&clock;
+    source.g_physics_constants=&constants;
+    source.object_header_data=&data;
+    c_havok_component::s_body_in_phantom body{};
+    body.rigid_body_index=(signed char)query->rigid_body_index;
+    body.object_index=1;
+    body.reference_count=1;
+    if (!source.entity_belongs_in_phantom(0,1,body.rigid_body_index,0)) return false;
+    bool accelerated=false, updated=false, active=false;
+    bool result=source.update_phantom(0,true,body,false,query->maximum_scale,accelerated,updated,active);
+    query->physics_flags=objects[1].physics_flags;
+    if (accelerated) query->accelerated=1;
+    return result;
+}
+} // namespace map_phantom
+
+namespace map_phantom {
+namespace projectile {
+struct projectile_definition { unsigned long targeting_flags; };
+extern "C" bool h3_lift_projectile_eligible(unsigned long flags) {
+    projectile_definition tag{flags};
+    auto tag_get=[&](long,long){return &tag;};
+    long definition_index=0;
+// @source source/physics/havok_component.cpp|projectile_definition *definition = (projectile_definition *)tag_get('proj', definition_index);|return ((definition->targeting_flags >> 10) & 1) != 0;
+// @source source/physics/havok_component.cpp|return ((definition->targeting_flags >> 10) & 1) != 0;|
+}
+}
+namespace equipment {
+static constexpr float k_real_half=0.5f;
+struct Time { long ticks_per_second; };
+static constexpr Time time{30};
+static constexpr auto game_time_globals=&time;
+// @source source/items/equipment.cpp|static __forceinline long equipment_seconds_to_ticks_round(|}
+struct c_havok_component { bool enabled; };
+struct Equipment { struct { struct { long havok_component_index; } object; } item; long activation_time; };
+struct Definition { float phantom_duration; };
+extern "C" bool h3_lift_equipment_active(long tick,long activation,float duration) {
+    Equipment data{{{0}},activation};
+    auto equipment=&data;
+    Definition def{duration};
+    auto definition=&def;
+    c_havok_component live{};
+    auto game_time_get=[&](){return tick;};
+    auto havok_component_get=[&](long){return &live;};
+    auto object_set_at_rest=[](long,bool){};
+    auto havok_component_update_phantom_state=[](c_havok_component *obj,bool force){obj->enabled=force;};
+    long equipment_index=0;
+    bool phantoms_updated=false;
+// @source source/items/equipment.cpp|long duration_ticks = equipment_seconds_to_ticks_round(definition->phantom_duration);|phantoms_updated = true;
+        phantoms_updated=true;
+    }
+    return phantoms_updated && live.enabled;
+}
+}
+} // namespace map_phantom

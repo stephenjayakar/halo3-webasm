@@ -1,0 +1,1136 @@
+// Halo 3 multiplayer powerup pickup, player trait schedule & expiry, respawn
+// grace traits, active camouflage trait enforcement, and overshield/shield
+// overcharge, decay, recharge, resistance, and stun rules compiled directly
+// from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/rasterizer/rasterizer_states.cpp: rasterizer_states_mode_5_slope_scale_bias
+// - source/game/multiplayer_powerup_flavor_types.h: e_multiplayer_powerup_flavor
+// - source/objects/object_damage_flags.h: e_object_damage_flags
+// - source/game/player_traits.h: player trait enums & c_player_traits classes
+// - source/game/game_engine_player_traits.cpp:
+//   c_player_trait_movement::{get_speed, get_gravity, set},
+//   c_player_trait_shield_vitality::{set, get_damage_resistance_percentage,
+//   get_shield_recharge_rate_percentage},
+//   c_player_trait_weapons::{set, get_damage_modifier_percentage,
+//   set_initial_primary_weapon_absolute_index, set_initial_secondary_weapon_absolute_index},
+//   c_player_trait_appearance::set,
+//   c_player_trait_sensors::{set, get_motion_tracker_range},
+//   c_player_traits::{initialize, set},
+//   game_engine_player_traits_get_recently_spawned_grace_period_seconds,
+//   game_engine_player_traits_ticks_to_seconds,
+//   game_engine_player_traits_is_multiplayer,
+//   game_engine_player_traits_get_powerup_duration_seconds,
+//   game_engine_add_powerup_traits,
+//   game_engine_apply_respawn_player_traits,
+//   game_engine_player_traits_apply_shield_setting,
+//   game_engine_apply_shield_vitality_traits,
+//   game_engine_apply_weapons_traits,
+//   game_engine_apply_movement_traits,
+//   game_engine_player_traits_apply_sensor_traits,
+//   game_engine_apply_player_traits,
+//   game_engine_assemble_player_traits,
+//   k_player_traits_good_camo_maximum,
+//   game_engine_player_traits_is_predicted,
+//   game_engine_player_traits_set_camo_maximum,
+//   game_engine_apply_appearance_traits
+// - source/game/game_engine_assault.cpp:
+//   game_powerups_game_is_multiplayer, game_powerups_current_game_variant,
+//   game_powerups_player_traits_clear, game_get_powerup_traits
+// - source/game/game_engine_default.cpp:
+//   c_game_engine::assemble_baseline_traits_for_player,
+//   game_engine_default_player_update_recharging
+// - source/game/game_engine_slayer.cpp:
+//   c_slayer_engine::apply_game_engine_traits_for_player
+// - source/game/game_engine.cpp:
+//   game_engine_player_has_shield, game_engine_player_grants_infinite_ammo,
+//   game_engine_20_player_clear_shield,
+//   game_engine_update_player (trait assemble + no-shield clear + grace_ticks)
+// - source/game/players.cpp:
+//   player_pickup_powerup,
+//   players_set_camo_maximum, players_camo_active, players_camo_held,
+//   player_update_invisibility,
+//   player_handle_death (powerup_times clear),
+//   spawn shield vitality init & respawn grace_ticks init
+// - source/units/units.cpp:
+//   unit_active_camouflage_enable, unit_active_camouflage_disable
+// - source/objects/objects.cpp:
+//   c_player_trait_shield_vitality::get_maximum_shield_vitality
+// - source/objects/damage.cpp:
+//   damage_player_is_immune_to_headshot, damage_shield_max_resistance,
+//   compute_adjusted_body_damage resistance scaling,
+//   shield damage resistance scaling, shield stun recharge-rate scaling,
+//   object_damage_update shield overcharge / overshield decay / recharge / stun
+
+#pragma push_macro("NONE")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("_rotl")
+#undef NONE
+#undef FLAG
+#undef TEST_BIT
+#undef _rotl
+
+#define NONE (-1)
+#define FLAG(b) (1u << (b))
+#define TEST_BIT(f, b) ((((f) >> (b)) & 1u) != 0)
+
+// Template overloads avoid colliding with bridge.cpp.in's non-template
+// `simulation_action_object_update(long, unsigned)` while still resolving
+// global `::` calls from imported decomp routines both standalone and linked.
+template <typename T>
+static __forceinline void simulation_action_object_update(long, T) {}
+template <typename T>
+static __forceinline void simulation_action_game_engine_player_update(short, T) {}
+template <typename A, typename B, typename C, typename D>
+static __forceinline void object_destroy_internal(long, A, B, C, D) {}
+
+namespace powerup_traits_bridge {
+
+static __forceinline unsigned long rotl32(unsigned long v, int shift) {
+    unsigned int s = (unsigned int)(shift & 31);
+    return s == 0 ? v : ((v << s) | (v >> (32u - s)));
+}
+#define _rotl(v, s) rotl32((unsigned long)(v), (s))
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+
+// @source source/rasterizer/rasterizer_states.cpp|const float rasterizer_states_mode_5_slope_scale_bias =|;
+
+// @source source/game/multiplayer_powerup_flavor_types.h|enum e_multiplayer_powerup_flavor|#endif
+
+// @source source/objects/object_damage_flags.h|enum e_object_damage_flags|#endif
+
+class c_bitstream;
+struct s_game_engine_player_traits;
+
+// @source source/game/player_traits.h|enum e_damage_resistance_percentage_setting|static_assert(sizeof(c_player_trait_shield_vitality)
+
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_movement::get_speed() const|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_movement::get_gravity() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_shield_vitality::set(const c_player_trait_shield_vitality *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|static const float k_damage_resistance_default_percentage =|;
+// @source source/game/game_engine_player_traits.cpp|static const float k_damage_resistance_maximum_percentage =|;
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_shield_vitality::get_damage_resistance_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_shield_vitality::get_shield_recharge_rate_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set(const c_player_trait_weapons *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_weapons::get_damage_modifier_percentage() const|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set_initial_primary_weapon_absolute_index(char index, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_weapons::set_initial_secondary_weapon_absolute_index(char index, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_movement::set(const c_player_trait_movement *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_appearance::set(const c_player_trait_appearance *source, bool force)|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_trait_sensors::set(const c_player_trait_sensors *source, bool force)|}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+// @source source/game/game_engine_player_traits.cpp|float c_player_trait_sensors::get_motion_tracker_range() const|}
+#pragma clang diagnostic pop
+// @source source/game/game_engine_player_traits.cpp|void c_player_traits::initialize()|}
+// @source source/game/game_engine_player_traits.cpp|void c_player_traits::set(const c_player_traits *source, bool force)|}
+
+// @source source/objects/objects.cpp|float c_player_trait_shield_vitality::get_maximum_shield_vitality() const|}
+
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+
+enum e_unit_camo_flags {
+    _unit_flag_active_camouflage = 3,
+    _unit_flag_active_camouflage_hold = 4,
+};
+
+enum e_chud_message_context {
+    _chud_message_context_self = 0,
+};
+
+struct s_unit_flags_wrapper {
+    unsigned long word;
+    void set(unsigned long bit, bool value) {
+        if (value)
+            word |= (1ul << bit);
+        else
+            word &= ~(1ul << bit);
+    }
+};
+
+// Matches crate::source::Camouflage (20 bytes) byte-for-byte.
+struct CamoStateC {
+    float active_camouflage;
+    float active_camouflage_target;
+    float active_camouflage_regrowth;
+    float active_camouflage_secondary_fade;
+    unsigned int unit_flags;
+};
+static_assert(sizeof(CamoStateC) == 20, "CamoStateC must match Camouflage");
+
+struct s_unit_inner {
+    long player_index;
+    long team;
+    float active_camouflage;
+    float active_camouflage_target;
+    float active_camouflage_regrowth;
+    float active_camouflage_secondary_fade;
+    union {
+        unsigned long unit_flags;
+        s_unit_flags_wrapper m_unit_flags;
+    };
+};
+
+struct s_object_inner {
+    long object_type;
+    long definition_index;
+    float maximum_shield_vitality;
+    float shield_vitality;
+    short shield_stun_ticks;
+    short damage_recharge_flags;
+    union {
+        unsigned long damage_flags;
+        c_flags_no_init<e_object_damage_flags, unsigned long, 32> m_damage_flags;
+    };
+};
+
+struct unit_datum {
+    union {
+        s_object_inner object;
+        struct {
+            long object_type;
+            long definition_index;
+            float maximum_shield_vitality;
+            float shield_vitality;
+            short shield_stun_ticks;
+            short damage_recharge_flags;
+            union {
+                unsigned long damage_flags;
+                c_flags_no_init<e_object_damage_flags, unsigned long, 32> m_damage_flags;
+            };
+        };
+    };
+    s_unit_inner unit;
+    float maximum_body_vitality, body_vitality;
+    short body_stun_ticks;
+};
+using object_datum = unit_datum;
+using s_damage_object_datum = unit_datum;
+
+struct s_object_header {
+    unsigned char flags;
+    object_datum *datum;
+};
+
+struct s_tag_block_stub {
+    void *address;
+};
+struct s_item_stub {
+    long picked_up_message;
+};
+struct s_equipment_definition {
+    s_item_stub item;
+    s_tag_block_stub equipment_types[2];
+};
+
+struct player_host_config {
+    long team;
+    long team_index;
+};
+struct player_config {
+    player_host_config host;
+};
+
+struct player_datum {
+    unsigned long flags;
+    long unit_index;
+    short grace_ticks;
+    unsigned char b2ae;
+    long invisibility_time;
+    float invisibility_duration;
+    player_config configuration;
+    c_player_traits traits;
+    union {
+        struct {
+            long powerup_times[3];
+            long respawn_target_player_index;
+        };
+        long powerup_and_respawn_times[4];
+    };
+};
+
+struct c_game_engine_map_override_options {
+    c_player_traits m_red_powerup_traits;
+    c_player_traits m_blue_powerup_traits;
+    c_player_traits m_yellow_powerup_traits;
+    const c_player_traits *get_red_powerup_traits() const { return &m_red_powerup_traits; }
+    const c_player_traits *get_blue_powerup_traits() const { return &m_blue_powerup_traits; }
+    const c_player_traits *get_yellow_powerup_traits() const { return &m_yellow_powerup_traits; }
+};
+
+struct c_game_engine_base_variant {
+    c_game_engine_map_override_options m_map_override_options;
+    const c_game_engine_map_override_options *get_map_override_options() const {
+        return &m_map_override_options;
+    }
+};
+
+struct c_game_variant {
+    c_player_traits base_player_traits;
+    c_player_traits respawn_player_traits;
+    unsigned char respawn_player_traits_duration_seconds;
+    unsigned char red_powerup_duration_seconds;
+    unsigned char blue_powerup_duration_seconds;
+    unsigned char yellow_powerup_duration_seconds;
+    c_game_engine_base_variant active_variant;
+    const c_game_engine_base_variant *get_active_variant() const { return &active_variant; }
+};
+
+struct c_game_engine_slayer_variant {
+    c_player_traits m_leader_traits;
+};
+
+struct game_options {
+    long game_mode;
+    long game_simulation;
+    c_game_variant game_variant;
+};
+
+struct s_game_globals_stub {
+    game_options options;
+};
+
+struct game_time_globals_definition {
+    long time;
+    float tick_length;
+    long ticks_per_second;
+};
+
+struct s_data_array_stub {
+    player_datum *data;
+    long count;
+};
+
+struct s_player_mapping_stub {
+    long local_player_count;
+};
+
+struct s_event {};
+struct player_iterator {
+    long player_index;
+    long controller_index;
+};
+
+struct s_damage_owner {
+    long team;
+    long player_index;
+    long object_index;
+};
+
+struct s_tag_ref_stub {
+    long index;
+};
+
+struct s_model_damage_info {
+    unsigned long flags;
+    float shield_recharge_rate;
+    float shield_stun_time;
+    s_tag_ref_stub shield_recharge_effect;
+    float body_recharge_rate, body_recharge_fraction;
+};
+
+struct character_vitality_properties {
+    float shield_recharge_rate;
+    float body_recharge_rate, body_recharge_fraction;
+};
+
+struct s_damage_definition_stub {
+    unsigned long flags;
+};
+
+// Thread-local/per-call scratch state (fully initialized on every extern "C" call).
+#if defined(__wasm__)
+#define POWERUP_STATE static
+#else
+#define POWERUP_STATE static thread_local
+#endif
+POWERUP_STATE s_game_globals_stub g_game_globals{};
+POWERUP_STATE s_game_globals_stub *game_globals = &g_game_globals;
+POWERUP_STATE game_time_globals_definition g_time_globals{1, 1.0f / 30.0f, 30};
+POWERUP_STATE game_time_globals_definition *game_time_globals = &g_time_globals;
+POWERUP_STATE player_datum g_players[2];
+POWERUP_STATE s_data_array_stub g_player_data{g_players, 2};
+POWERUP_STATE s_data_array_stub *player_data = &g_player_data;
+POWERUP_STATE unit_datum g_units[2];
+POWERUP_STATE s_object_header g_pickup_header{};
+POWERUP_STATE object_datum g_pickup_object{};
+POWERUP_STATE long g_pickup_flavor = 0;
+POWERUP_STATE s_equipment_definition g_pickup_equip_def{};
+POWERUP_STATE c_game_engine_slayer_variant g_slayer_variant{};
+POWERUP_STATE c_game_engine_slayer_variant *slayer_variant = &g_slayer_variant;
+POWERUP_STATE s_player_mapping_stub g_player_mapping{0};
+POWERUP_STATE s_player_mapping_stub *player_mapping_globals = &g_player_mapping;
+POWERUP_STATE bool g_has_teams = false;
+POWERUP_STATE bool g_is_leader = false;
+POWERUP_STATE bool g_is_predicted = false;
+POWERUP_STATE bool g_shield_cleared = false;
+POWERUP_STATE bool g_camo_enabled_event = false;
+POWERUP_STATE bool g_camo_disabled_event = false;
+POWERUP_STATE bool g_recharge_started = false;
+POWERUP_STATE bool g_shield_restored = false;
+
+static __forceinline long datum_index_to_absolute_index(long index) { return index & 0xffff; }
+#undef POWERUP_STATE
+static __forceinline s_game_globals_stub *tls_game_globals() { return game_globals; }
+static __forceinline game_time_globals_definition *tls_game_time_globals() { return game_time_globals; }
+static __forceinline game_time_globals_definition *damage_update_get_game_time() { return game_time_globals; }
+static __forceinline s_data_array_stub *tls_player_data() { return player_data; }
+static __forceinline bool game_engine_running() { return true; }
+static __forceinline bool current_game_engine_entry() { return true; }
+static __forceinline bool game_is_multiplayer() { return game_globals->options.game_mode == 2; }
+static __forceinline bool game_uses_predicted_simulation() { return g_is_predicted; }
+static __forceinline bool game_engine_has_teams() { return g_has_teams; }
+static __forceinline float game_tick_length() { return game_time_globals->tick_length; }
+static __forceinline float damage_tick_rate() { return (float)game_time_globals->ticks_per_second; }
+static __forceinline const c_game_variant *current_game_variant() {
+    return game_globals->options.game_mode == 2 ? &game_globals->options.game_variant : nullptr;
+}
+static __forceinline c_game_variant *game_engine_player_traits_current_game_variant_deref() {
+    game_options *options = &tls_game_globals()->options;
+    return options->game_mode == 2 ? &options->game_variant : nullptr;
+}
+static __forceinline player_datum *player_get(long index) { return &g_players[index & 0xffff]; }
+static __forceinline unit_datum *object_get(long index) { return &g_units[index & 0xffff]; }
+static __forceinline unit_datum *unit_get(long index) { return &g_units[index & 0xffff]; }
+static __forceinline unit_datum *game_engine_20_unit_get(long index) { return &g_units[index & 0xffff]; }
+static __forceinline s_object_header *object_header_get(long) { return &g_pickup_header; }
+static __forceinline s_equipment_definition *players_powerup_definition_get(const object_datum *) {
+    return &g_pickup_equip_def;
+}
+template <typename T>
+static __forceinline T *datum_get(s_data_array_stub *arr, long index) {
+    return &arr->data[index & 0xffff];
+}
+static __forceinline void *datum_try_and_get(s_data_array_stub *arr, long index) {
+    long abs_idx = index & 0xffff;
+    if (index < 0 || abs_idx >= arr->count) return nullptr;
+    return &arr->data[abs_idx];
+}
+static __forceinline long game_engine_get_player_place(long) { return g_is_leader ? 0 : 1; }
+static __forceinline bool game_engine_are_teams_tied() { return false; }
+static __forceinline long game_engine_find_team_place(long) { return g_is_leader ? 0 : 1; }
+static __forceinline float game_difficulty_get_team_value(short, e_game_team) { return 1.0f; }
+static __forceinline void damage_compute_damage_owner_from_object_index(long, s_damage_owner *owner) {
+    owner->team = -1;
+    owner->player_index = -1;
+    owner->object_index = -1;
+}
+static __forceinline void effect_new_from_object(long, const s_damage_owner *, long, long, float, float, long, long, long) {
+    g_recharge_started = true;
+}
+static __forceinline void damage_update_restore_shield(long object_index) {
+    s_damage_object_datum *object = object_get(object_index);
+    if (object->m_damage_flags.test(_damage_shield_depleted)) {
+        object->m_damage_flags.set(_damage_shield_depleted, false);
+        g_shield_restored = true;
+    }
+}
+static __forceinline void data_mining_event_initialize(s_event *, long, const char *, long, const char *) {}
+static __forceinline bool players14_iterator_next(player_iterator *) { return false; }
+static __forceinline bool players14_invalid_controller(long) { return true; }
+static __forceinline void chud_messaging_post(long, long, e_chud_message_context) {}
+static __forceinline void projectile_play_pickup_sound(long, long) {}
+static __forceinline void simulation_action_pickup_powerup(long, long) {}
+static __forceinline long players_spawn_grace_period_seconds() {
+    const c_game_variant *v = current_game_variant();
+    return v ? (long)v->respawn_player_traits_duration_seconds : 0;
+}
+static __forceinline long players_spawn_seconds_as_ticks(long seconds) {
+    return (long)((float)seconds * (float)game_time_globals->ticks_per_second + 0.5f);
+}
+
+namespace game_simulation {
+static __forceinline bool game_is_predicted() { return g_is_predicted; }
+} // namespace game_simulation
+
+// Active camouflage enable/disable imported verbatim from units.cpp.
+static __forceinline void note_camo_enable() { g_camo_enabled_event = true; }
+static __forceinline void note_camo_disable() { g_camo_disabled_event = true; }
+
+// @source source/units/units.cpp|void unit_active_camouflage_enable(long unit_index, float transition_time, bool hold)|}
+// @source source/units/units.cpp|void unit_active_camouflage_disable(long unit_index, float transition_time)|}
+
+static __forceinline player_datum *game_engine_player_traits_get_player(long player_index) {
+    return &((player_datum *)tls_player_data()->data)[datum_index_to_absolute_index(player_index)];
+}
+static __forceinline long game_engine_player_traits_time_get() {
+    return tls_game_time_globals()->time;
+}
+
+// Forward declarations for game_engine_assemble_player_traits.
+void game_engine_apply_appearance_traits(long player_index, const c_player_trait_appearance *traits);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+// @source source/game/game_engine_assault.cpp|static __forceinline bool game_powerups_game_is_multiplayer()|static __forceinline long assault_object_get_ultimate_parent
+
+// @source source/game/game_engine_player_traits.cpp|static __forceinline long game_engine_player_traits_get_recently_spawned_grace_period_seconds()|}
+// @source source/game/game_engine_player_traits.cpp|static __forceinline float game_engine_player_traits_ticks_to_seconds(float ticks)|}
+// @source source/game/game_engine_player_traits.cpp|static __forceinline bool game_engine_player_traits_is_multiplayer()|}
+// @source source/game/game_engine_player_traits.cpp|static __forceinline float game_engine_player_traits_get_powerup_duration_seconds(e_multiplayer_powerup_flavor flavor)|}
+#pragma clang diagnostic pop
+// @source source/game/game_engine_player_traits.cpp|void game_engine_add_powerup_traits(long player_index, c_player_traits *traits)|}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpointer-arith"
+static __forceinline player_datum *respawn_player_get_adapter(long player_index) {
+    return &g_players[datum_index_to_absolute_index(player_index)];
+}
+#pragma clang diagnostic pop
+
+struct s_player_data_byte_view {
+    char *data;
+};
+static s_player_data_byte_view g_player_data_bytes{};
+static __forceinline s_player_data_byte_view *respawn_tls_player_data() {
+    g_player_data_bytes.data = (char *)g_players;
+    return &g_player_data_bytes;
+}
+
+// Note: game_engine_apply_respawn_player_traits indexes tls_player_data()->data
+// as bytes (`+ absolute_index * sizeof(player_datum)`), so scope byte-view here.
+namespace respawn_traits_scope {
+static __forceinline s_player_data_byte_view *tls_player_data() { return respawn_tls_player_data(); }
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_respawn_player_traits(long player_index, const c_player_traits *traits)|}
+} // namespace respawn_traits_scope
+using respawn_traits_scope::game_engine_apply_respawn_player_traits;
+
+// @source source/game/game_engine_player_traits.cpp|template <typename t_enum, typename t_storage, long k_minimum, long k_maximum>|}
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_shield_vitality_traits(long player_index, const c_player_trait_shield_vitality *traits)|}
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_weapons_traits(long player_index, const c_player_trait_weapons *traits)|}
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_movement_traits(long player_index, const c_player_trait_movement *traits)|}
+// @source source/game/game_engine_player_traits.cpp|static __forceinline void game_engine_player_traits_apply_sensor_traits(|}
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_player_traits(long player_index, const c_player_traits *traits)|}
+
+class c_game_engine {
+public:
+    void assemble_baseline_traits_for_player(long player_index, c_player_traits *traits) const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const;
+};
+// @source source/game/game_engine_default.cpp|void c_game_engine::assemble_baseline_traits_for_player(long player_index, c_player_traits *traits) const|}
+// @source source/game/game_engine_default.cpp|static __forceinline bool game_engine_default_player_update_recharging(const player_datum *player)|}
+
+class c_slayer_engine {
+public:
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const;
+};
+// @source source/game/game_engine_slayer.cpp|void c_slayer_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const|}
+
+static c_slayer_engine g_slayer_engine{};
+void c_game_engine::apply_game_engine_traits_for_player(long player_index, c_player_traits *player_traits) const {
+    g_slayer_engine.apply_game_engine_traits_for_player(player_index, player_traits);
+}
+static c_game_engine g_engine_instance{};
+static __forceinline const c_game_engine *current_game_engine() { return &g_engine_instance; }
+static __forceinline const c_game_engine *game_engine_get() { return &g_engine_instance; }
+
+// @source source/game/game_engine_player_traits.cpp|void game_engine_assemble_player_traits(long player_index)|}
+
+// @source source/game/game_engine_player_traits.cpp|const float k_player_traits_good_camo_maximum =|;
+// @source source/game/game_engine_player_traits.cpp|static __forceinline bool game_engine_player_traits_is_predicted()|}
+// @source source/game/game_engine_player_traits.cpp|static __forceinline void game_engine_player_traits_set_camo_maximum(long unit_index, float maximum)|}
+// @source source/game/game_engine_player_traits.cpp|void game_engine_apply_appearance_traits(long player_index, const c_player_trait_appearance *traits)|}
+
+// @source source/game/game_engine.cpp|bool game_engine_player_has_shield(long player_index)|}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wtautological-constant-out-of-range-compare"
+// @source source/game/game_engine.cpp|bool game_engine_player_grants_infinite_ammo(long player_index)|}
+#pragma clang diagnostic pop
+// @source source/game/game_engine.cpp|static __forceinline void game_engine_20_player_clear_shield(long player_index)|}
+
+// @source source/objects/damage.cpp|static __forceinline bool damage_player_is_immune_to_headshot(long player_index)|}
+// @source source/objects/damage.cpp|static const float damage_shield_max_resistance =|;
+
+// @source source/game/players.cpp|void player_pickup_powerup(long player_index, long object_index)|}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+// @source source/game/players.cpp|static __forceinline void players_set_camo_maximum(long unit_index, float maximum)|static __forceinline unit_datum *players_pickup_outer_unit
+#pragma clang diagnostic pop
+
+static void clear_powerups_on_death_impl(player_datum *same_player) {
+    long zero = 0;
+// @source source/game/players.cpp|same_player->powerup_times[0] = zero;|long game_engine_index =
+}
+
+static void init_spawn_shield_impl(player_datum *player, unit_datum *next) {
+    if (current_game_engine() != 0)
+// @source source/game/players.cpp|next->object.shield_vitality = player->traits.m_shield_vitality_traits.get_maximum_shield_vitality();|;
+}
+
+static void init_spawn_grace_impl(player_datum *player) {
+// @source source/game/players.cpp|long grace_seconds = players_spawn_grace_period_seconds();|if (game_globals->options.game_mode == 1
+}
+
+static void update_player_traits_and_clear_shield_impl(long player_index) {
+    player_datum *player = player_get(player_index);
+    float shield_before = (player->unit_index != NONE) ? object_get(player->unit_index)->shield_vitality : 0.0f;
+// @source source/game/game_engine.cpp|game_engine_assemble_player_traits(player_index);|if (!thread_state_test()
+    if (player->unit_index != NONE && shield_before > 0.0f && object_get(player->unit_index)->shield_vitality == 0.0f &&
+        !game_engine_player_has_shield(player_index)) {
+        g_shield_cleared = true;
+    }
+}
+
+// @source source/objects/damage.cpp|static const float damage_shield_quarter =|;
+static float compute_vampirism_percentage(const player_datum *ally) {
+    float transfer = 0.0f;
+// @source source/objects/damage.cpp|switch ((long)ally->traits.m_shield_vitality_traits.m_vampirism - 1)|block
+    return transfer;
+}
+
+static float compute_body_resistance_multiplier(const player_datum *player) {
+    float resistance_multiplier = 1.0f;
+// @source source/objects/damage.cpp|if (player)|block
+    return resistance_multiplier;
+}
+
+static float compute_shield_resistance_multiplier(const player_datum *player, bool ignores_resistance) {
+    const float k_damage_cone_epsilon = 0.0001f;
+    s_damage_definition_stub def{ignores_resistance ? 0x100000ul : 0ul};
+    const s_damage_definition_stub *damage_definition = &def;
+    float factor = 1.0f;
+    float resist = player ? player->traits.m_shield_vitality_traits.get_damage_resistance_percentage() : 0.0f;
+// @source source/objects/damage.cpp|if (!(damage_definition->flags & 0x100000) && !(resist <= k_damage_cone_epsilon))|block
+    return factor;
+}
+
+static short compute_shield_stun_ticks(const player_datum *player, float base_stun_time) {
+    float fv12 = base_stun_time;
+    if (player != 0) {
+// @source source/objects/damage.cpp|float rate =|;
+// @source source/objects/damage.cpp|if (!(rate <= 0.0f))|;
+    }
+    return (short)(long)(game_time_globals->ticks_per_second * fv12 + 0.5f);
+}
+
+
+// Preserve both contiguous object_damage_update branches in a single tick.
+struct BodyStepC {
+    float vitality, maximum, recharge_rate, recharge_fraction;
+    short stun, padding;
+};
+static_assert(sizeof(BodyStepC)==20);
+static bool step_shield_damage_update_impl(long object_index, const s_model_damage_info *damage_info) {
+    s_damage_object_datum *object = object_get(object_index);
+    const character_vitality_properties *vitality = nullptr;
+    bool update = false;
+// @source source/objects/damage.cpp|float maximum_shield = 1.0f;|if (object->maximum_body_vitality > 0.0f && !object->m_damage_flags.test(_object_damage_body_depleted_bit))
+    return update;
+}
+
+// POD structs matching crates/h3-sim/src/swat.rs & powerup_traits.rs.
+struct PowerupPlayerTraitsC {
+    unsigned char damage_resistance;
+    unsigned char shield_recharge_rate;
+    unsigned char vampirism;
+    unsigned char headshot_immunity;
+    unsigned char shield_multiplier;
+    unsigned char damage_modifier;
+    signed char initial_primary_weapon;
+    signed char initial_secondary_weapon;
+    short grenade_count;
+    unsigned char recharging_grenades;
+    unsigned char infinite_ammo;
+    unsigned char weapon_pickup;
+    unsigned char speed;
+    unsigned char gravity;
+    unsigned char vehicle_usage;
+    unsigned char active_camo;
+    unsigned char waypoint;
+    unsigned char aura;
+    unsigned char forced_change_color;
+    unsigned short motion_tracker;
+    unsigned short motion_tracker_range;
+};
+
+struct PowerupResolvedTraitsC {
+    float damage_resistance;
+    float body_damage_scale;
+    float shield_recharge_rate;
+    float max_shield_vitality;
+    float damage_modifier;
+    float speed;
+    float gravity;
+    float motion_tracker_range;
+    float vampirism;
+    unsigned char has_shield;
+    unsigned char headshot_immune;
+    unsigned char infinite_ammo;
+    unsigned char recharging_grenades;
+    unsigned char weapon_pickup_allowed;
+    unsigned char vehicle_usage;
+    unsigned char active_camo;
+    unsigned char waypoint;
+    unsigned char motion_tracker_mode;
+    unsigned char forced_change_color;
+    unsigned char _pad[2];
+};
+static_assert(sizeof(PowerupResolvedTraitsC) == 48);
+
+struct PowerupTraitConfigC {
+    PowerupPlayerTraitsC base_player_traits;
+    PowerupPlayerTraitsC leader_traits;
+    PowerupPlayerTraitsC red_powerup_traits;
+    PowerupPlayerTraitsC blue_powerup_traits;
+    PowerupPlayerTraitsC yellow_powerup_traits;
+    PowerupPlayerTraitsC respawn_player_traits;
+    unsigned char red_powerup_duration_seconds;
+    unsigned char blue_powerup_duration_seconds;
+    unsigned char yellow_powerup_duration_seconds;
+    unsigned char respawn_player_traits_duration_seconds;
+    unsigned char teams_enabled;
+    unsigned char _pad[3];
+};
+
+struct PowerupScheduleC {
+    int powerup_times[3];
+    short grace_ticks;
+    unsigned char initial_spawn_flag;
+    unsigned char _pad;
+    unsigned int player_flags;
+    int invisibility_time;
+    float invisibility_duration;
+};
+
+struct PowerupUpdateResultC {
+    PowerupPlayerTraitsC traits;
+    PowerupResolvedTraitsC resolved;
+    int active_powerup_flavor;
+    unsigned int powerup_remaining_ticks;
+    unsigned char shield_cleared;
+    unsigned char camo_enabled_event;
+    unsigned char camo_disabled_event;
+    unsigned char _pad;
+};
+
+struct ShieldStateC {
+    float shield_vitality;
+    float maximum_shield_vitality;
+    short shield_stun_ticks;
+    unsigned short _pad;
+    unsigned int damage_flags;
+};
+
+struct ShieldStepResultC {
+    unsigned char updated;
+    unsigned char recharge_started;
+    unsigned char shield_full;
+    unsigned char shield_restored;
+};
+
+static c_player_traits from_pod(const PowerupPlayerTraitsC &p) {
+    c_player_traits t;
+    t.clear();
+    t.m_shield_vitality_traits.set_damage_resistance_percentage_setting(p.damage_resistance, true);
+    t.m_shield_vitality_traits.set_shield_recharge_rate_percentage_setting(p.shield_recharge_rate, true);
+    t.m_shield_vitality_traits.set_vampirism_percentage_setting(p.vampirism, true);
+    t.m_shield_vitality_traits.set_headshot_immunity_setting(p.headshot_immunity, true);
+    t.m_shield_vitality_traits.set_shield_multiplier_setting(p.shield_multiplier, true);
+    t.m_weapon_traits.set_damage_modifier_percentage_setting(p.damage_modifier, true);
+    t.m_weapon_traits.set_initial_primary_weapon_absolute_index((char)p.initial_primary_weapon, true);
+    t.m_weapon_traits.set_initial_secondary_weapon_absolute_index((char)p.initial_secondary_weapon, true);
+    t.m_weapon_traits.set_initial_grenade_count_setting(p.grenade_count, true);
+    t.m_weapon_traits.set_recharging_grenades_setting(p.recharging_grenades, true);
+    t.m_weapon_traits.set_infinite_ammo_setting(p.infinite_ammo, true);
+    t.m_weapon_traits.set_weapon_pickup_allowed_setting(p.weapon_pickup, true);
+    t.m_movement_traits.set_speed_setting(p.speed, true);
+    t.m_movement_traits.set_gravity_setting(p.gravity, true);
+    t.m_movement_traits.set_vehicle_usage_setting(p.vehicle_usage, true);
+    t.m_appearance_traits.set_active_camo_setting(p.active_camo, true);
+    t.m_appearance_traits.set_waypoint_setting(p.waypoint, true);
+    t.m_appearance_traits.set_aura_setting(p.aura, true);
+    t.m_appearance_traits.set_forced_change_color_setting(p.forced_change_color, true);
+    t.m_sensor_traits.set_motion_tracker_setting(p.motion_tracker, true);
+    t.m_sensor_traits.set_motion_tracker_range_setting(p.motion_tracker_range, true);
+    return t;
+}
+
+static PowerupPlayerTraitsC to_pod(const c_player_traits &t) {
+    PowerupPlayerTraitsC p{};
+    p.damage_resistance = (unsigned char)t.m_shield_vitality_traits.m_damage_resistance.m_storage;
+    p.shield_recharge_rate = (unsigned char)t.m_shield_vitality_traits.m_shield_recharge_rate.m_storage;
+    p.vampirism = (unsigned char)t.m_shield_vitality_traits.m_vampirism.m_storage;
+    p.headshot_immunity = (unsigned char)t.m_shield_vitality_traits.m_headshot_immunity.m_storage;
+    p.shield_multiplier = (unsigned char)t.m_shield_vitality_traits.m_shield_multiplier.m_storage;
+    p.damage_modifier = (unsigned char)t.m_weapon_traits.m_damage_modifier.m_storage;
+    p.initial_primary_weapon = (signed char)t.m_weapon_traits.m_initial_primary_weapon;
+    p.initial_secondary_weapon = (signed char)t.m_weapon_traits.m_initial_secondary_weapon;
+    p.grenade_count = (short)t.m_weapon_traits.m_grenade_count.m_storage;
+    p.recharging_grenades = (unsigned char)t.m_weapon_traits.m_recharging_grenades.m_storage;
+    p.infinite_ammo = (unsigned char)t.m_weapon_traits.m_infinite_ammo.m_storage;
+    p.weapon_pickup = (unsigned char)t.m_weapon_traits.m_weapon_pickup.m_storage;
+    p.speed = (unsigned char)t.m_movement_traits.m_speed.m_storage;
+    p.gravity = (unsigned char)t.m_movement_traits.m_gravity.m_storage;
+    p.vehicle_usage = (unsigned char)t.m_movement_traits.m_vehicle_usage.m_storage;
+    p.active_camo = (unsigned char)t.m_appearance_traits.m_active_camo.m_storage;
+    p.waypoint = (unsigned char)t.m_appearance_traits.m_waypoint.m_storage;
+    p.aura = (unsigned char)t.m_appearance_traits.m_aura.m_storage;
+    p.forced_change_color = (unsigned char)t.m_appearance_traits.m_forced_change_color.m_storage;
+    p.motion_tracker = (unsigned short)t.m_sensor_traits.m_motion_tracker.m_storage;
+    p.motion_tracker_range = (unsigned short)t.m_sensor_traits.m_motion_tracker_range.m_storage;
+    return p;
+}
+
+static PowerupResolvedTraitsC evaluate_player_0() {
+    const c_player_traits &t = g_players[0].traits;
+    PowerupResolvedTraitsC r{};
+    r.damage_resistance = t.m_shield_vitality_traits.get_damage_resistance_percentage();
+    r.body_damage_scale = compute_body_resistance_multiplier(&g_players[0]);
+    r.shield_recharge_rate = t.m_shield_vitality_traits.get_shield_recharge_rate_percentage();
+    r.max_shield_vitality = t.m_shield_vitality_traits.get_maximum_shield_vitality();
+    r.damage_modifier = t.m_weapon_traits.get_damage_modifier_percentage();
+    r.speed = t.m_movement_traits.get_speed();
+    r.gravity = t.m_movement_traits.get_gravity();
+    r.motion_tracker_range = t.m_sensor_traits.get_motion_tracker_range();
+    r.vampirism = compute_vampirism_percentage(&g_players[0]);
+    r.has_shield = game_engine_player_has_shield(0) ? 1 : 0;
+    r.headshot_immune = damage_player_is_immune_to_headshot(0) ? 1 : 0;
+    r.infinite_ammo = game_engine_player_grants_infinite_ammo(0) ? 1 : 0;
+    r.recharging_grenades = game_engine_default_player_update_recharging(&g_players[0]) ? 1 : 0;
+    r.weapon_pickup_allowed = t.m_weapon_traits.get_weapon_pickup_allowed() ? 1 : 0;
+    r.vehicle_usage = (unsigned char)t.m_movement_traits.m_vehicle_usage.m_storage;
+    r.active_camo = (unsigned char)t.m_appearance_traits.m_active_camo.m_storage;
+    r.waypoint = (unsigned char)t.m_appearance_traits.m_waypoint.m_storage;
+    r.motion_tracker_mode = (unsigned char)t.m_sensor_traits.m_motion_tracker.m_storage;
+    r.forced_change_color = (unsigned char)t.m_appearance_traits.m_forced_change_color.m_storage;
+    return r;
+}
+
+static void load_config(const PowerupTraitConfigC &cfg, int tick_hz, int game_time, bool is_predicted, bool is_leader) {
+    g_time_globals.time = game_time;
+    g_time_globals.ticks_per_second = tick_hz > 0 ? tick_hz : 30;
+    g_time_globals.tick_length = 1.0f / (float)g_time_globals.ticks_per_second;
+    g_is_predicted = is_predicted;
+    g_has_teams = cfg.teams_enabled != 0;
+    g_is_leader = is_leader;
+
+    g_game_globals.options.game_mode = 2;
+    g_game_globals.options.game_simulation = is_predicted ? 4 : 1;
+    c_game_variant &v = g_game_globals.options.game_variant;
+    v.base_player_traits = from_pod(cfg.base_player_traits);
+    v.respawn_player_traits = from_pod(cfg.respawn_player_traits);
+    v.respawn_player_traits_duration_seconds = cfg.respawn_player_traits_duration_seconds;
+    v.red_powerup_duration_seconds = cfg.red_powerup_duration_seconds;
+    v.blue_powerup_duration_seconds = cfg.blue_powerup_duration_seconds;
+    v.yellow_powerup_duration_seconds = cfg.yellow_powerup_duration_seconds;
+    v.active_variant.m_map_override_options.m_red_powerup_traits = from_pod(cfg.red_powerup_traits);
+    v.active_variant.m_map_override_options.m_blue_powerup_traits = from_pod(cfg.blue_powerup_traits);
+    v.active_variant.m_map_override_options.m_yellow_powerup_traits = from_pod(cfg.yellow_powerup_traits);
+    g_slayer_variant.m_leader_traits = from_pod(cfg.leader_traits);
+}
+
+static void load_schedule(player_datum &p, const PowerupScheduleC &s) {
+    p.powerup_times[0] = s.powerup_times[0];
+    p.powerup_times[1] = s.powerup_times[1];
+    p.powerup_times[2] = s.powerup_times[2];
+    p.respawn_target_player_index = NONE;
+    p.grace_ticks = s.grace_ticks;
+    p.b2ae = s.initial_spawn_flag;
+    p.flags = s.player_flags;
+    p.invisibility_time = s.invisibility_time;
+    p.invisibility_duration = s.invisibility_duration;
+}
+
+static void store_schedule(const player_datum &p, PowerupScheduleC &s) {
+    s.powerup_times[0] = (int)p.powerup_times[0];
+    s.powerup_times[1] = (int)p.powerup_times[1];
+    s.powerup_times[2] = (int)p.powerup_times[2];
+    s.grace_ticks = p.grace_ticks;
+    s.initial_spawn_flag = p.b2ae;
+    s.player_flags = (unsigned int)p.flags;
+    s.invisibility_time = (int)p.invisibility_time;
+    s.invisibility_duration = p.invisibility_duration;
+}
+
+static void load_camo(unit_datum &u, const CamoStateC &c) {
+    u.unit.active_camouflage = c.active_camouflage;
+    u.unit.active_camouflage_target = c.active_camouflage_target;
+    u.unit.active_camouflage_regrowth = c.active_camouflage_regrowth;
+    u.unit.active_camouflage_secondary_fade = c.active_camouflage_secondary_fade;
+    u.unit.unit_flags = c.unit_flags;
+}
+
+static void store_camo(const unit_datum &u, CamoStateC &c) {
+    c.active_camouflage = u.unit.active_camouflage;
+    c.active_camouflage_target = u.unit.active_camouflage_target;
+    c.active_camouflage_regrowth = u.unit.active_camouflage_regrowth;
+    c.active_camouflage_secondary_fade = u.unit.active_camouflage_secondary_fade;
+    c.unit_flags = (unsigned int)u.unit.unit_flags;
+}
+
+static void query_active_powerup(const player_datum &p, int *out_flavor, unsigned int *out_remaining_ticks) {
+    long latest_time = 0;
+    e_multiplayer_powerup_flavor latest = (e_multiplayer_powerup_flavor)NONE;
+    for (e_multiplayer_powerup_flavor f = _multiplayer_powerup_flavor_red;
+         f < k_multiplayer_powerup_flavor_count;
+         f = (e_multiplayer_powerup_flavor)(f + 1)) {
+        if (p.powerup_times[f] > latest_time) {
+            latest_time = p.powerup_times[f];
+            latest = f;
+        }
+    }
+    *out_flavor = NONE;
+    *out_remaining_ticks = 0;
+    if (latest >= 0 && latest < k_multiplayer_powerup_flavor_count) {
+        long dt_ticks = game_time_globals->time - p.powerup_times[latest];
+        float elapsed = game_engine_player_traits_ticks_to_seconds((float)dt_ticks);
+        float duration = game_engine_player_traits_get_powerup_duration_seconds(latest);
+        if (elapsed <= duration) {
+            *out_flavor = (int)latest;
+            long max_ticks = (long)(duration * (float)game_time_globals->ticks_per_second + 0.5f);
+            long rem = max_ticks - dt_ticks;
+            *out_remaining_ticks = rem > 0 ? (unsigned int)rem : 0u;
+        }
+    }
+}
+
+} // namespace powerup_traits_bridge
+
+extern "C" void h3_powerup_pickup(
+    powerup_traits_bridge::PowerupScheduleC *schedule,
+    short *shield_stun_ticks,
+    int flavor,
+    int game_time,
+    unsigned char header_flags,
+    int has_unit,
+    int is_predicted) {
+    using namespace powerup_traits_bridge;
+    if (flavor < 0 || flavor >= k_multiplayer_powerup_flavor_count) return;
+    g_time_globals.time = game_time;
+    g_is_predicted = is_predicted != 0;
+    g_players[0] = player_datum{};
+    load_schedule(g_players[0], *schedule);
+    g_players[0].unit_index = has_unit ? 0 : NONE;
+
+    g_units[0] = unit_datum{};
+    if (shield_stun_ticks) g_units[0].shield_stun_ticks = *shield_stun_ticks;
+
+    g_pickup_flavor = flavor;
+    g_pickup_equip_def.item.picked_up_message = 0;
+    g_pickup_equip_def.equipment_types[0].address = nullptr;
+    g_pickup_equip_def.equipment_types[1].address = &g_pickup_flavor;
+    g_pickup_header.flags = header_flags;
+    g_pickup_header.datum = &g_pickup_object;
+
+    player_pickup_powerup(0, 0);
+
+    store_schedule(g_players[0], *schedule);
+    if (shield_stun_ticks && has_unit) *shield_stun_ticks = g_units[0].shield_stun_ticks;
+}
+
+extern "C" void h3_powerup_clear_on_death(powerup_traits_bridge::PowerupScheduleC *schedule) {
+    using namespace powerup_traits_bridge;
+    g_players[0] = player_datum{};
+    load_schedule(g_players[0], *schedule);
+    clear_powerups_on_death_impl(&g_players[0]);
+    store_schedule(g_players[0], *schedule);
+}
+
+extern "C" void h3_powerup_init_on_spawn(
+    const powerup_traits_bridge::PowerupTraitConfigC *cfg,
+    powerup_traits_bridge::PowerupScheduleC *schedule,
+    int is_leader,
+    int is_initial_spawn,
+    int tick_hz,
+    int game_time,
+    powerup_traits_bridge::PowerupPlayerTraitsC *out_traits,
+    powerup_traits_bridge::PowerupResolvedTraitsC *out_resolved,
+    float *out_shield_vitality) {
+    using namespace powerup_traits_bridge;
+    load_config(*cfg, tick_hz, game_time, false, is_leader != 0);
+    g_players[0] = player_datum{};
+    load_schedule(g_players[0], *schedule);
+    g_players[0].unit_index = 0;
+    g_players[0].flags = is_initial_spawn ? (g_players[0].flags | 8ul) : (g_players[0].flags & ~8ul);
+    g_players[0].traits.initialize();
+    g_units[0] = unit_datum{};
+
+    init_spawn_grace_impl(&g_players[0]);
+    g_players[0].flags &= ~8ul;
+    game_engine_assemble_player_traits(0);
+    init_spawn_shield_impl(&g_players[0], &g_units[0]);
+
+    store_schedule(g_players[0], *schedule);
+    *out_traits = to_pod(g_players[0].traits);
+    *out_resolved = evaluate_player_0();
+    if (out_shield_vitality) *out_shield_vitality = g_units[0].shield_vitality;
+}
+
+extern "C" void h3_powerup_update_player(
+    const powerup_traits_bridge::PowerupTraitConfigC *cfg,
+    const powerup_traits_bridge::PowerupPlayerTraitsC *prev_traits,
+    powerup_traits_bridge::PowerupScheduleC *schedule,
+    float *shield_vitality,
+    powerup_traits_bridge::CamoStateC *camo_state,
+    int has_unit,
+    int is_leader,
+    int run_invisibility_update,
+    int tick_hz,
+    int game_time,
+    powerup_traits_bridge::PowerupUpdateResultC *out) {
+    using namespace powerup_traits_bridge;
+    load_config(*cfg, tick_hz, game_time, false, is_leader != 0);
+    g_shield_cleared = false;
+    g_camo_enabled_event = false;
+    g_camo_disabled_event = false;
+
+    g_players[0] = player_datum{};
+    load_schedule(g_players[0], *schedule);
+    g_players[0].unit_index = has_unit ? 0 : NONE;
+    if (prev_traits) {
+        g_players[0].traits = from_pod(*prev_traits);
+    } else {
+        g_players[0].traits.initialize();
+    }
+
+    g_units[0] = unit_datum{};
+    if (shield_vitality) g_units[0].shield_vitality = *shield_vitality;
+    bool prev_camo_active = false;
+    if (camo_state) {
+        load_camo(g_units[0], *camo_state);
+        prev_camo_active = players_camo_active(0);
+    }
+
+    update_player_traits_and_clear_shield_impl(0);
+
+    if (run_invisibility_update && has_unit && camo_state) {
+        player_update_invisibility(0);
+    }
+
+    bool post_camo_active = camo_state ? players_camo_active(0) : false;
+    if (!prev_camo_active && post_camo_active) g_camo_enabled_event = true;
+    if (prev_camo_active && !post_camo_active) g_camo_disabled_event = true;
+
+    store_schedule(g_players[0], *schedule);
+    if (shield_vitality && has_unit) *shield_vitality = g_units[0].shield_vitality;
+    if (camo_state && has_unit) store_camo(g_units[0], *camo_state);
+
+    PowerupUpdateResultC res{};
+    res.traits = to_pod(g_players[0].traits);
+    res.resolved = evaluate_player_0();
+    query_active_powerup(g_players[0], &res.active_powerup_flavor, &res.powerup_remaining_ticks);
+    res.shield_cleared = g_shield_cleared ? 1 : 0;
+    res.camo_enabled_event = g_camo_enabled_event ? 1 : 0;
+    res.camo_disabled_event = g_camo_disabled_event ? 1 : 0;
+    *out = res;
+}
+
+extern "C" void h3_powerup_step_vitality(
+    const powerup_traits_bridge::PowerupPlayerTraitsC *active_traits,
+    powerup_traits_bridge::ShieldStateC *shield,
+    float base_shield_recharge_rate,
+    unsigned int damage_info_flags,
+    int tick_hz,
+    int is_multiplayer,
+    int has_player,
+    int is_predicted,
+    powerup_traits_bridge::ShieldStepResultC *out, powerup_traits_bridge::BodyStepC *body) {
+    using namespace powerup_traits_bridge;
+    g_time_globals.ticks_per_second = tick_hz > 0 ? tick_hz : 30;
+    g_time_globals.tick_length = 1.0f / (float)g_time_globals.ticks_per_second;
+    g_game_globals.options.game_mode = is_multiplayer ? 2 : 1;
+    g_is_predicted = is_predicted != 0;
+    g_recharge_started = false;
+    g_shield_restored = false;
+
+    g_players[0] = player_datum{};
+    if (active_traits) {
+        g_players[0].traits = from_pod(*active_traits);
+    } else {
+        g_players[0].traits.initialize();
+    }
+
+    g_units[0] = unit_datum{};
+    g_units[0].object_type = 0; // biped (FLAG(0) & 0x1003 != 0)
+    g_units[0].unit.player_index = has_player ? 0 : NONE;
+    g_units[0].unit.team = _game_team_none;
+    g_units[0].maximum_shield_vitality = shield->maximum_shield_vitality;
+    g_units[0].shield_vitality = shield->shield_vitality;
+    g_units[0].shield_stun_ticks = shield->shield_stun_ticks;
+    g_units[0].damage_flags = shield->damage_flags;
+
+    float max_shield_expected = has_player && is_multiplayer
+                                    ? g_players[0].traits.m_shield_vitality_traits.get_maximum_shield_vitality()
+                                    : 1.0f;
+    float prev_shield = g_units[0].shield_vitality;
+
+    s_model_damage_info dmg_info{};
+    dmg_info.flags = damage_info_flags;
+    dmg_info.shield_recharge_rate = base_shield_recharge_rate;
+    dmg_info.shield_recharge_effect.index = 0;
+
+    if (body) {
+        g_units[0].maximum_body_vitality = body->maximum;
+        g_units[0].body_vitality = body->vitality;
+        g_units[0].body_stun_ticks = body->stun;
+        dmg_info.body_recharge_rate = body->recharge_rate;
+        dmg_info.body_recharge_fraction = body->recharge_fraction;
+    }
+    bool updated = step_shield_damage_update_impl(0, &dmg_info);
+    if (body) {
+        body->vitality = g_units[0].body_vitality;
+        body->stun = g_units[0].body_stun_ticks;
+    }
+
+    shield->shield_vitality = g_units[0].shield_vitality;
+    shield->shield_stun_ticks = g_units[0].shield_stun_ticks;
+    shield->damage_flags = (unsigned int)g_units[0].damage_flags;
+
+    ShieldStepResultC res{};
+    res.updated = updated ? 1 : 0;
+    res.recharge_started = g_recharge_started ? 1 : 0;
+    res.shield_full = (prev_shield < max_shield_expected && max_shield_expected > 0.0f &&
+                       g_units[0].shield_vitality >= max_shield_expected)
+                          ? 1
+                          : 0;
+    res.shield_restored = g_shield_restored ? 1 : 0;
+    *out = res;
+}
+
+extern "C" void h3_powerup_step_shield(
+    const powerup_traits_bridge::PowerupPlayerTraitsC *active_traits,
+    powerup_traits_bridge::ShieldStateC *shield,
+    float base_shield_recharge_rate,
+    unsigned int damage_info_flags,
+    int tick_hz,
+    int is_multiplayer,
+    int has_player,
+    int is_predicted,
+    powerup_traits_bridge::ShieldStepResultC *out) {
+    h3_powerup_step_vitality(active_traits, shield, base_shield_recharge_rate, damage_info_flags, tick_hz, is_multiplayer, has_player, is_predicted, out, nullptr);
+}
+
+extern "C" float h3_powerup_shield_damage_resistance(
+    const powerup_traits_bridge::PowerupPlayerTraitsC *victim_traits,
+    int ignores_resistance) {
+    using namespace powerup_traits_bridge;
+    g_players[0] = player_datum{};
+    g_players[0].traits = from_pod(*victim_traits);
+    return compute_shield_resistance_multiplier(&g_players[0], ignores_resistance != 0);
+}
+
+extern "C" short h3_powerup_shield_stun_ticks(
+    const powerup_traits_bridge::PowerupPlayerTraitsC *victim_traits,
+    float base_stun_time,
+    int tick_hz) {
+    using namespace powerup_traits_bridge;
+    g_time_globals.ticks_per_second = tick_hz > 0 ? tick_hz : 30;
+    g_time_globals.tick_length = 1.0f / (float)g_time_globals.ticks_per_second;
+    g_players[0] = player_datum{};
+    g_players[0].traits = from_pod(*victim_traits);
+    return compute_shield_stun_ticks(&g_players[0], base_stun_time);
+}
+
+#pragma pop_macro("_rotl")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("NONE")

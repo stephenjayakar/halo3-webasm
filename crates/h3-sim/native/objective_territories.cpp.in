@@ -1,0 +1,910 @@
+// Halo 3 Territories (engine_type 8) authority controller compiled directly
+// from the supplied decompilation via @source.
+//
+// Imported routines:
+// - source/cseries/cseries_wrapped.h: c_flags_no_init, c_flags, c_enum
+// - source/game/game_engine_kill_flags_types.h: e_game_engine_kill_flags
+// - source/game/game_engine_area_set.cpp:
+//   c_area::{set_selected, is_selected}, game_engine_area_set_key_byte,
+//   c_area_set_compare_by_order_index
+// - source/game/game_engine_team.cpp:
+//   game_engine_is_team_designator_valid, game_engine_next_team,
+//   game_engine_team_index_to_team_designator, game_engine_next_active_team,
+//   game_engine_next_inactive_team, game_engine_build_valid_team_mapping
+// - source/game/game_engine_territories.cpp:
+//   c_territories_engine::{get_score_to_win_round, initialize_for_new_map,
+//   initialize_for_new_round, get_time_left_in_ticks, get_defending_team_index,
+//   apply_game_engine_traits_for_player, update, player_killed_player,
+//   should_end_round}, update_sudden_death, c_area_set<s_territory_data, 8>::
+//   {initialize, update_areas}, adjust_statborg_team_stat, capture_territory,
+//   update_territory
+
+#ifndef MAX
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+
+namespace objective_territories {
+
+#if defined(__wasm__)
+#define TERR_TLS static
+#else
+#define TERR_TLS static thread_local
+#endif
+
+#ifndef NONE
+#define NONE (-1)
+#endif
+
+static __forceinline void *memset(void *dst, int val, unsigned long n) {
+    return __builtin_memset(dst, val, n);
+}
+static __forceinline void *memcpy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
+static __forceinline unsigned int _rotl(unsigned int value, int shift) {
+    unsigned int s = (unsigned int)shift & 31u;
+    return s == 0 ? value : (value << s) | (value >> (32u - s));
+}
+
+// Freestanding qsort adapter for c_area_set::update_areas using the imported comparator.
+static void qsort(void *base, unsigned long nmemb, unsigned long size,
+                  int (*compar)(const void *, const void *)) {
+    char *arr = (char *)base;
+    char tmp[16];
+    for (unsigned long i = 1; i < nmemb; ++i) {
+        memcpy(tmp, arr + i * size, size);
+        unsigned long j = i;
+        while (j > 0 && compar(arr + (j - 1) * size, tmp) > 0) {
+            memcpy(arr + j * size, arr + (j - 1) * size, size);
+            --j;
+        }
+        memcpy(arr + j * size, tmp, size);
+    }
+}
+
+// @source source/cseries/cseries_wrapped.h|template <typename t_enum, typename t_storage, long k_count> class c_flags_no_init|#endif
+// @source source/game/game_engine_kill_flags_types.h|enum e_game_engine_kill_flags|#endif
+
+enum e_game_team : long {
+    _game_team_none = -1,
+};
+
+enum e_multiplayer_team_designator : long {
+    _multiplayer_team_designator_none = 8,
+};
+
+enum e_game_engine_type : long {
+    _game_engine_territories = 8,
+};
+
+enum e_multiplayer_object_data_flags : long {
+    _multiplayer_object_data_flag_selected = 8,
+};
+
+enum e_statborg_entry : long {
+    _statborg_entry_score = 0,
+    _statborg_entry_territories_owned = 8,
+    _statborg_entry_territories_captures = 9,
+    _statborg_entry_territories_ousts = 10,
+};
+
+enum e_game_results_statistic : long {
+    _game_results_statistic_territories_time_in_territory = 43,
+    _game_results_statistic_territories_captures = 45,
+};
+
+struct real_rgb_color {
+    float red, green, blue;
+};
+struct real_argb_color {
+    float alpha;
+    real_rgb_color rgb;
+};
+
+template <typename t_type, long k_count>
+struct c_static_array {
+    t_type m_storage[k_count];
+    __forceinline t_type &operator[](long index) { return m_storage[index]; }
+    __forceinline const t_type &operator[](long index) const { return m_storage[index]; }
+    __forceinline t_type *begin() { return m_storage; }
+    __forceinline t_type *end() { return m_storage + k_count; }
+};
+
+struct s_multiplayer_object_boundary_geometry_data {
+    long type;
+    long shader;
+    float width;
+    float depth;
+    float height;
+    float neg_height;
+    float matrix_pad[13];
+    float radius;
+};
+static_assert(sizeof(s_multiplayer_object_boundary_geometry_data) == 0x50,
+              "territories_boundary_geometry_size");
+
+struct s_multiplayer_object_properties {
+    c_flags_no_init<e_multiplayer_object_data_flags, short, 12> flags;
+    short team_designator;
+    signed char spawn_sequence;
+    char pad[3];
+};
+
+struct object_datum {
+    short scenario_datum_index;
+    short map_variant_index;
+    long multiplayer_data_offset;
+    s_multiplayer_object_properties multiplayer_properties;
+};
+
+struct s_object_header {
+    short identifier;
+    unsigned short flags;
+    unsigned char object_type;
+    unsigned char pad[3];
+    void *datum;
+};
+
+struct s_data_array {
+    char *data;
+    long size;
+    long first_unallocated;
+};
+
+class c_area {
+public:
+    void set_selected(bool selected);
+    bool is_selected() const;
+    __forceinline long get_object_index() const { return m_object_index; }
+    __forceinline void set_object_index(long object_index) { m_object_index = object_index; }
+
+    s_multiplayer_object_boundary_geometry_data m_boundary_geometry;
+    real_argb_color m_color;
+    long m_object_index;
+};
+static_assert(sizeof(c_area) == 0x64, "territories_area_size");
+
+struct s_territory_data : c_area {
+    unsigned short capture_progress[8];
+    unsigned char capturing_teams[8];
+    long team_designator;
+    long flags;
+    __forceinline s_territory_data() {
+        m_object_index = -1;
+        team_designator = 8;
+        for (long index = 0; index < 8; ++index) capturing_teams[index] = 0;
+        for (long index = 0; index < 8; ++index) capture_progress[index] = 0;
+        flags = 0;
+    }
+    long get_object_index() const { return m_object_index; }
+};
+static_assert(sizeof(s_territory_data) == 0x84, "territories_data_size");
+
+struct s_territory_area_set {
+    s_territory_data areas[8];
+    long count;
+    long maximum_count, types, area_flags;
+    __forceinline s_territory_area_set() {
+        count = 0;
+        maximum_count = 8;
+        types = 0;
+        area_flags = 0;
+    }
+    s_territory_data *begin() { return areas; }
+    s_territory_data *end() { return areas + count; }
+    long get_area_count() const { return count; }
+    s_territory_data &operator[](long index) { return areas[index]; }
+    const s_territory_data &operator[](long index) const { return areas[index]; }
+};
+
+struct s_territories_globals : s_territory_area_set {
+    static __forceinline void *operator new(__SIZE_TYPE__, void *p) noexcept { return p; }
+    long defending_team;
+    long sudden_death_timer, ending_timer;
+    __forceinline s_territories_globals() {
+        defending_team = -1;
+        sudden_death_timer = -1;
+        ending_timer = -1;
+    }
+};
+static_assert(sizeof(s_territories_globals) == 0x43c, "territories_globals_size");
+
+template <class t_area, long k_area_count>
+class c_area_set {
+public:
+    __forceinline t_area *begin() { return m_areas.begin(); }
+    __forceinline t_area *end() { return m_areas.begin() + m_area_count; }
+    __forceinline long get_absolute_index(t_area *area) { return (long)(area - &m_areas[0]); }
+    void initialize(long maximum_count_value, long area_type_flags_value,
+                    e_multiplayer_team_designator team_designator);
+    void update_areas();
+
+    c_static_array<t_area, k_area_count> m_areas;
+    long m_area_count;
+    long m_team_designator;
+    long m_area_type_flags;
+    long m_area_flags;
+};
+static_assert(sizeof(c_area_set<s_territory_data, 8>) == sizeof(s_territory_area_set),
+              "territories_area_set_layout");
+
+struct c_player_traits {
+    int applied_mask;
+    void set(const c_player_traits *source, bool) {
+        if (source) applied_mask |= source->applied_mask;
+    }
+};
+
+struct c_game_engine_miscellaneous_options {
+    long round_time_limit_minutes;
+    long get_round_time_limit_minutes() const { return round_time_limit_minutes; }
+};
+
+class c_game_engine_territories_variant {
+public:
+    enum e_territories_flags {
+        _territories_flags_one_sided = 0,
+        _territories_flags_lock_after_first_capture,
+        k_territories_flags
+    };
+    enum e_territories_respawn_on_capture_settings {
+        _territories_respawn_on_capture_disabled = 0,
+        _territories_respawn_on_capture_ally,
+        _territories_respawn_on_capture_enemy,
+        _territories_respawn_on_capture_all,
+        k_territories_respawn_on_capture_settings
+    };
+
+    c_game_engine_miscellaneous_options m_misc;
+    c_flags_no_init<e_territories_flags, short, k_territories_flags> m_flags;
+    short m_respawn_on_capture;
+    short m_capture_time;
+    short sudden_death_time;
+    c_player_traits m_defender_traits;
+    c_player_traits m_attacker_traits;
+
+    __forceinline bool get_one_sided() const { return m_flags.test(_territories_flags_one_sided); }
+    __forceinline bool get_lock_after_first_capture() const {
+        return m_flags.test(_territories_flags_lock_after_first_capture);
+    }
+    __forceinline e_territories_respawn_on_capture_settings get_respawn_on_capture() const {
+        return (e_territories_respawn_on_capture_settings)m_respawn_on_capture;
+    }
+    __forceinline short get_capture_time() const { return m_capture_time; }
+    __forceinline short get_sudden_death_time() const { return sudden_death_time; }
+    __forceinline bool get_sudden_death_enabled() const { return sudden_death_time != 0; }
+    __forceinline const c_game_engine_miscellaneous_options *get_miscellaneous_options() const {
+        return &m_misc;
+    }
+    bool can_be_cast_to(e_game_engine_type engine_type, const void **variant) const {
+        if (engine_type != _game_engine_territories) {
+            *variant = nullptr;
+            return false;
+        }
+        *variant = this;
+        return true;
+    }
+};
+
+struct c_game_variant {
+    c_game_engine_territories_variant territories_variant;
+    const c_game_engine_territories_variant *get_active_variant() const { return &territories_variant; }
+};
+
+struct game_options {
+    long game_mode;
+    long simulation_type;
+    c_game_variant game_variant;
+};
+
+struct s_game_globals_storage {
+    game_options options;
+};
+
+struct s_game_time_globals {
+    long time;
+    long ticks_per_second;
+    float tick_length;
+};
+
+struct player_datum {
+    unsigned long flags;
+    long unit_index;
+    long lives;
+    long respawn_timer;
+    long respawn_seconds;
+    struct {
+        struct {
+            long team_index;
+        } host;
+    } configuration;
+};
+
+struct s_game_engine_event_data {
+    long type;
+    long event;
+    long identifier;
+    long flags;
+    long cause_player_index;
+    long cause_team_index;
+    long effect_player_index;
+    long effect_team_index;
+    long data;
+    short data_word;
+};
+
+struct c_game_statborg {
+    short team_stats[8][12];
+    short player_ousts[16];
+
+    short get_team_stat(long team, long stat) const {
+        if (team < 0 || team >= 8 || stat < 0 || stat >= 12) return 0;
+        return team_stats[team][stat];
+    }
+    void adjust_team_stat(e_game_team team, e_statborg_entry stat, short delta, long) {
+        if (team >= 0 && team < 8 && (long)stat >= 0 && (long)stat < 12) {
+            team_stats[team][(long)stat] = (short)(team_stats[team][(long)stat] + delta);
+        }
+    }
+    void adjust_player_stat(long player_index, e_statborg_entry stat, short delta, long, bool) {
+        long idx = (unsigned short)player_index;
+        if (idx >= 0 && idx < 16 && stat == _statborg_entry_territories_ousts) {
+            player_ousts[idx] = (short)(player_ousts[idx] + delta);
+        }
+    }
+};
+
+struct s_game_engine_globals {
+    long game_engine_index;
+    short round_index;
+    long round_start_time;
+    unsigned short active_teams;
+    unsigned short designator_mask;
+    unsigned short valid_team_mask;
+    short team_mapping[9];
+    c_game_statborg statborg;
+    alignas(8) char variant_globals[sizeof(s_territories_globals)];
+
+    __forceinline s_territories_globals &territories() {
+        return *(s_territories_globals *)variant_globals;
+    }
+};
+
+struct TerritoriesState {
+    long initialized;
+    s_game_engine_globals engine_globals;
+    player_datum players[16];
+    object_datum objects[32];
+    s_object_header headers[32];
+};
+static_assert(sizeof(TerritoriesState) <= 32768, "TerritoriesState exceeds 32768 bytes");
+
+struct Context {
+    match_io::Frame *io;
+    TerritoriesState *state;
+    s_game_globals_storage game_globals_store;
+    s_game_time_globals time_globals;
+    s_data_array player_array;
+    s_data_array object_header_array;
+    bool allow_dead;
+};
+
+extern "C" unsigned h3_zone_membership(const match_io::Zone *, int, const match_io::Player *, int);
+
+TERR_TLS Context *g_ctx = nullptr;
+TERR_TLS s_game_globals_storage *game_globals = nullptr;
+TERR_TLS s_game_engine_globals *game_engine_globals = nullptr;
+TERR_TLS s_data_array *player_data = nullptr;
+TERR_TLS s_data_array *object_header_data = nullptr;
+TERR_TLS c_game_engine_territories_variant *g_territories_variant = nullptr;
+
+#pragma push_macro("TLS_GAME_TIME_GLOBALS")
+#undef TLS_GAME_TIME_GLOBALS
+#define TLS_GAME_TIME_GLOBALS (&g_ctx->time_globals)
+
+static __forceinline long datum_index_to_absolute_index(long handle) {
+    return (long)(unsigned short)handle;
+}
+template <typename T>
+static __forceinline T *datum_get(s_data_array *arr, long handle) {
+    return (T *)(arr->data + arr->size * datum_index_to_absolute_index(handle));
+}
+
+static __forceinline s_game_engine_globals *tls_game_engine_globals() { return game_engine_globals; }
+static __forceinline c_game_statborg *game_engine_get_statborg() { return &game_engine_globals->statborg; }
+static __forceinline bool game_engine_in_round() { return g_ctx->io->initialize == 0; }
+static __forceinline bool game_is_authoritative() { return true; }
+static __forceinline bool game_engine_player_is_out_of_lives(long) { return false; }
+
+static __forceinline e_game_team game_engine_team_designator_to_team_index(
+    e_multiplayer_team_designator designator) {
+    if (designator < 0 || designator > 8) return _game_team_none;
+    return (e_game_team)game_engine_globals->team_mapping[designator];
+}
+
+static __forceinline object_datum *object_get_and_verify_type(long handle, long) {
+    long idx = datum_index_to_absolute_index(handle);
+    if (idx < 0 || idx >= object_header_data->first_unallocated) return nullptr;
+    return &g_ctx->state->objects[idx];
+}
+static __forceinline s_multiplayer_object_properties *object_try_and_get_multiplayer(long handle) {
+    object_datum *obj = object_get_and_verify_type(handle, NONE);
+    return obj ? &obj->multiplayer_properties : nullptr;
+}
+static __forceinline const void *object_header_block_get(const object_datum *,
+                                                         const s_multiplayer_object_properties *mp) {
+    return mp;
+}
+
+static __forceinline void simulation_action_object_update(long, long) {}
+static __forceinline void simulation_action_game_engine_globals_update(long) {}
+static __forceinline void simulation_action_game_engine_player_update(short player_index, long flags) {
+    if ((flags & 0x800) != 0 && player_index >= 0 && player_index < g_ctx->io->player_count)
+        g_ctx->io->force_spawn |= 1u << player_index;
+}
+static __forceinline void game_results_statistic_increment(long, e_game_team, e_game_results_statistic, long) {}
+static __forceinline void game_engine_handle_player_killed(
+    void *, long, long, long, bool, c_flags<e_game_engine_kill_flags, long, 24>, long) {}
+static __forceinline void game_engine_handle_new_team_mapping() {}
+static __forceinline void calculate_influence_boundary_geometry(int, s_territory_data *, int) {}
+static __forceinline void update_territory_flag_color(long) {}
+static __forceinline long create_territory_flag(long) { return -1; }
+struct s_multiplayer_weapon_tracker {
+    long weapon_index;
+};
+static __forceinline const s_multiplayer_weapon_tracker *game_engine_multiplayer_weapon_get(short) {
+    return nullptr;
+}
+static __forceinline void game_engine_multiplayer_weapon_deregister(long) {}
+static __forceinline void object_delete(long) {}
+
+static __forceinline void game_engine_initialize_event(long type, long event_code,
+                                                       s_game_engine_event_data *event) {
+    event->type = type;
+    event->event = event_code;
+    event->identifier = -1;
+    event->flags = -1;
+    event->cause_player_index = -1;
+    event->cause_team_index = -1;
+    event->effect_player_index = -1;
+    event->effect_team_index = -1;
+    event->data = 0;
+    event->data_word = -1;
+}
+
+static __forceinline void game_engine_send_event(const s_game_engine_event_data *event) {
+    match_io::Frame *io = g_ctx->io;
+    if (io->event_count < 16) {
+        int slot = io->event_count++;
+        io->capture(slot, event);
+        io->events[slot][0] = (int)event->event;
+        io->events[slot][1] = (int)event->cause_player_index;
+        io->events[slot][2] = (int)event->effect_player_index;
+        io->events[slot][3] = (int)event->cause_team_index;
+    }
+}
+
+static __forceinline bool player_in_multiplayer_object_boundary(
+    long player_index, const s_multiplayer_object_boundary_geometry_data *boundary) {
+    const c_area *area = (const c_area *)boundary;
+    long zone_idx = datum_index_to_absolute_index(area->m_object_index);
+    long p = datum_index_to_absolute_index(player_index);
+    if (zone_idx < 0 || zone_idx >= g_ctx->io->zone_count || p < 0 || p >= g_ctx->io->player_count)
+        return false;
+    if (g_ctx->io->players[p].alive)
+        return (g_ctx->io->zones[zone_idx].inside & (1u << p)) != 0;
+    if (!g_ctx->allow_dead)
+        return false;
+    if ((g_ctx->io->zones[zone_idx].inside & (1u << p)) != 0)
+        return true;
+    match_io::Player probe = g_ctx->io->players[p];
+    probe.alive = 1;
+    return h3_zone_membership(&g_ctx->io->zones[zone_idx], 0, &probe, 1) != 0;
+}
+
+class c_territories_area_object_iterator {
+    long m_cursor;
+    long m_count;
+public:
+    __forceinline void begin(unsigned long, unsigned long) {
+        m_cursor = -1;
+        m_count = g_ctx->io->zone_count;
+        if (m_count > 32) m_count = 32;
+    }
+    __forceinline bool next() {
+        ++m_cursor;
+        return m_cursor < m_count;
+    }
+    __forceinline long get_index() const { return (1L << 16) | m_cursor; }
+};
+
+struct s_player_iter_core {
+    long absolute_index;
+    long index;
+    s_data_array *data;
+};
+struct s_player_iter_mid {
+    s_player_iter_core m_iterator;
+    player_datum *m_datum;
+};
+struct c_player_in_game_iterator {
+    s_player_iter_mid m_iterator;
+
+    void begin() {
+        m_iterator.m_iterator.absolute_index = -1;
+        m_iterator.m_iterator.index = -1;
+        m_iterator.m_iterator.data = player_data;
+        m_iterator.m_datum = nullptr;
+    }
+    bool next() {
+        long next_idx = m_iterator.m_iterator.absolute_index + 1;
+        if (next_idx < m_iterator.m_iterator.data->first_unallocated) {
+            m_iterator.m_iterator.absolute_index = next_idx;
+            m_iterator.m_iterator.index = next_idx;
+            m_iterator.m_datum = &((player_datum *)m_iterator.m_iterator.data->data)[next_idx];
+            return true;
+        }
+        return false;
+    }
+    long get_index() const { return m_iterator.m_iterator.index; }
+    player_datum *get_datum() const { return m_iterator.m_datum; }
+};
+
+class c_territories_engine {
+public:
+    bool validate_team_designator_for_new_map(e_multiplayer_team_designator designator) const {
+        return designator >= 0 && designator < 8;
+    }
+    long get_score_to_win_round() const;
+    bool initialize_for_new_map() const;
+    bool initialize_for_new_round() const;
+    void update() const;
+    void apply_game_engine_traits_for_player(long player_index, c_player_traits *traits) const;
+    long get_time_left_in_ticks(long time_left, bool include_sudden_death, bool include_grace_period) const;
+    e_game_team get_defending_team_index() const;
+    void player_killed_player(long killer, long victim, long dead_unit, bool suicide,
+                              c_flags<e_game_engine_kill_flags, long, 24> kill_flags, long damage) const;
+    bool should_end_round(long *winner) const;
+};
+using c_game_engine = c_territories_engine;
+
+static c_territories_engine internal_territories_engine;
+static c_game_engine *game_engines[11] = {
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    &internal_territories_engine, nullptr, nullptr,
+};
+
+static __forceinline const c_game_engine *current_game_engine() {
+    return &internal_territories_engine;
+}
+
+// @source source/game/game_engine_area_set.cpp|void c_area::set_selected(bool selected)|}
+// @source source/game/game_engine_area_set.cpp|bool c_area::is_selected() const|}
+// @source source/game/game_engine_area_set.cpp|static __forceinline signed char game_engine_area_set_key_byte(const object_datum *object)|}
+// @source source/game/game_engine_area_set.cpp|int c_area_set_compare_by_order_index(void const *_sym_p0, void const *_sym_p1)|}
+
+// @source source/game/game_engine_team.cpp|static __forceinline bool game_engine_is_team_designator_valid(e_multiplayer_team_designator designator)|}
+// @source source/game/game_engine_team.cpp|static __forceinline e_game_team game_engine_next_team(e_game_team team, bool active)|}
+// @source source/game/game_engine_team.cpp|e_multiplayer_team_designator game_engine_team_index_to_team_designator(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_active_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|e_game_team game_engine_next_inactive_team(e_game_team team)|}
+// @source source/game/game_engine_team.cpp|static __forceinline const c_game_engine *game_engine_team_inline_current_engine(void)|}
+// @source source/game/game_engine_team.cpp|void game_engine_build_valid_team_mapping(void)|}
+
+// @source source/game/game_engine_territories.cpp|static __forceinline s_territories_globals *territories_globals()|}
+// @source source/game/game_engine_territories.cpp|static __forceinline const c_game_variant *territories_game_variant_get()|}
+// @source source/game/game_engine_territories.cpp|static __forceinline bool territories_game_is_predicted()|}
+// @source source/game/game_engine_territories.cpp|long c_territories_engine::get_score_to_win_round() const|}
+// @source source/game/game_engine_territories.cpp|bool c_territories_engine::initialize_for_new_map() const|}
+// @source source/game/game_engine_territories.cpp|long c_territories_engine::get_time_left_in_ticks(long time_left, bool include_sudden_death,|}
+// @source source/game/game_engine_territories.cpp|e_game_team c_territories_engine::get_defending_team_index() const|}
+// @source source/game/game_engine_territories.cpp|void c_territories_engine::apply_game_engine_traits_for_player(long player_index, class c_player_traits *traits) const|}
+
+static __forceinline long territories_game_engine_get_round_time_limit_seconds() {
+    return (long)g_ctx->io->seconds;
+}
+// @source source/game/game_engine_territories.cpp|static __forceinline long territories_game_seconds_integer_to_ticks(long seconds)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline long territories_game_engine_round_time_get()|}
+// @source source/game/game_engine_territories.cpp|void update_sudden_death()|}
+
+void update_territory(long territory_index);
+
+// @source source/game/game_engine_territories.cpp|void c_territories_engine::update() const|}
+template <class t_area, long k_area_count>
+// @source source/game/game_engine_territories.cpp|void c_area_set<t_area, k_area_count>::initialize(long maximum_count_value, long area_type_flags_value,|}
+template void c_area_set<s_territory_data, 8>::initialize(long, long, e_multiplayer_team_designator);
+
+// @source source/game/game_engine_territories.cpp|static __forceinline void *territories_area_datum_try_and_get(s_data_array *data, long handle)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline object_datum *territories_area_object_try_and_get_and_verify_type(long object_index,|}
+// @source source/game/game_engine_territories.cpp|static __forceinline s_multiplayer_object_properties *territories_area_object_get_owner_data(long object_index)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline s_object_header *territories_area_object_get_header(long object_index)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline long territories_area_get_object_index(const s_territory_data &area)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void territories_area_set_object_index(s_territory_data &area, long index)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void territories_area_calculate_boundary_geometry(s_territory_data &area)|}
+// @source source/game/game_engine_territories.cpp|template <class t_area, long k_area_count> void c_area_set<t_area, k_area_count>::update_areas()|}
+template void c_area_set<s_territory_data, 8>::update_areas();
+
+// @source source/game/game_engine_territories.cpp|void adjust_statborg_team_stat(e_game_team team_index, e_statborg_entry statistic, short adjustment,|}
+// @source source/game/game_engine_territories.cpp|static __forceinline player_datum *territories_player_datum_get(long player_index)|}
+// @source source/game/game_engine_territories.cpp|void capture_territory(long territory_index, e_multiplayer_team_designator team_designator)|}
+// @source source/game/game_engine_territories.cpp|void c_territories_engine::player_killed_player(long killer, long victim, long dead_unit, bool suicide,|}
+// @source source/game/game_engine_territories.cpp|static __forceinline c_area_set<s_territory_data, 8> *territories_get_area_set()|}
+// @source source/game/game_engine_territories.cpp|static __forceinline c_game_engine *territories_current_game_engine()|}
+// @source source/game/game_engine_territories.cpp|static __forceinline long territories_game_engine_get_round()|}
+// @source source/game/game_engine_territories.cpp|static __forceinline e_game_team territories_game_engine_next_team(e_game_team team, bool active)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void territories_delete_territory_flag(long territory_index)|}
+// @source source/game/game_engine_territories.cpp|bool c_territories_engine::initialize_for_new_round() const|}
+// @source source/game/game_engine_territories.cpp|bool c_territories_engine::should_end_round(long *winner) const|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void territories_capture_progress_update(s_territory_data *territory, long team)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void *territories_update_datum_get(s_data_array *data, long index)|}
+// @source source/game/game_engine_territories.cpp|static __forceinline void territories_update_adjust_statistic(long player_index, bool adjust_team,|}
+// @source source/game/game_engine_territories.cpp|void update_territory(long territory_index)|}
+
+static void sync_variant_from_io(const match_io::Frame *io, c_game_engine_territories_variant *v) {
+    v->m_misc.round_time_limit_minutes = io->seconds > 0 ? (io->seconds + 59) / 60 : 0;
+    v->m_flags.clear();
+    v->m_flags.set(c_game_engine_territories_variant::_territories_flags_one_sided, io->options[0] != 0);
+    v->m_flags.set(c_game_engine_territories_variant::_territories_flags_lock_after_first_capture,
+                   io->options[1] != 0);
+    v->m_respawn_on_capture = (short)io->options[2];
+    v->m_capture_time = (short)io->options[3];
+    v->sudden_death_time = (short)io->options[4];
+    v->m_defender_traits.applied_mask = 1;
+    v->m_attacker_traits.applied_mask = 2;
+}
+
+static void sync_zone_objects_from_io(const match_io::Frame *io, TerritoriesState *state, bool preserve_selected) {
+    long zcount = io->zone_count;
+    if (zcount < 0) zcount = 0;
+    if (zcount > 32) zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        bool prev_selected =
+            preserve_selected && state->objects[z].multiplayer_properties.flags.test(_multiplayer_object_data_flag_selected);
+        state->objects[z].scenario_datum_index = (short)z;
+        state->objects[z].map_variant_index = 0;
+        state->objects[z].multiplayer_data_offset = (long)__builtin_offsetof(object_datum, multiplayer_properties);
+        state->objects[z].multiplayer_properties.flags.clear();
+        state->objects[z].multiplayer_properties.flags.set(_multiplayer_object_data_flag_selected, prev_selected);
+        state->objects[z].multiplayer_properties.team_designator = (short)io->zones[z].team;
+        state->objects[z].multiplayer_properties.spawn_sequence = (signed char)io->zones[z].sequence;
+
+        state->headers[z].identifier = 1;
+        state->headers[z].flags = 0;
+        state->headers[z].object_type = 0;
+        state->headers[z].datum = &state->objects[z];
+    }
+}
+
+static unsigned short compute_active_teams(const match_io::Frame *io, long pcount) {
+    unsigned short mask = 0;
+    for (long i = 0; i < pcount; ++i) {
+        int t = io->players[i].team;
+        if (t >= 0 && t < 8) mask |= (unsigned short)(1u << t);
+    }
+    if (mask == 0) mask = 0x3;
+    return mask;
+}
+
+static void write_zone_outputs(match_io::Frame *io, TerritoriesState *state) {
+    long zcount = io->zone_count;
+    if (zcount > 32) zcount = 32;
+    for (long z = 0; z < zcount; ++z) {
+        io->zones[z].active = 0;
+        io->zones[z].owner = -1;
+        io->zones[z].progress = 0.0f;
+    }
+
+    s_territories_globals *tg = &state->engine_globals.territories();
+    io->territory_count = 0;
+    long denom = 30L * (long)g_territories_variant->m_capture_time * 6L;
+    for (long i = 0; i < tg->count; ++i) {
+        s_territory_data &t = tg->areas[i];
+        long zidx = datum_index_to_absolute_index(t.m_object_index);
+        if (zidx < 0 || zidx >= zcount) continue;
+
+        int *row=io->territories[io->territory_count++];
+        row[0]=(int)zidx;
+        row[1]=(int)t.flags;
+        int owner = -1;
+        if (t.team_designator >= 0 && t.team_designator < 8) {
+            owner = (int)state->engine_globals.team_mapping[t.team_designator];
+        }
+
+        int active = (t.flags == 2) ? 2 : 1;
+
+        float progress = 0.0f;
+        if (t.flags != 1 && denom > 0) {
+            unsigned short best = 0;
+            for (long d = 0; d < 8; ++d) {
+                if (t.capture_progress[d] > best) best = t.capture_progress[d];
+            }
+            progress = (float)best / (float)denom;
+            if (progress > 1.0f) progress = 1.0f;
+        }
+
+        io->zones[zidx].active = active;
+        io->zones[zidx].owner = owner;
+        io->zones[zidx].progress = progress;
+    }
+}
+
+static void step(match_io::Frame *io, void *memory) {
+    TerritoriesState *state = (TerritoriesState *)memory;
+    Context ctx{};
+    ctx.io = io;
+    ctx.state = state;
+    ctx.game_globals_store.options.game_mode = 2;
+    ctx.game_globals_store.options.simulation_type = 1;
+    ctx.time_globals.time = (long)io->tick;
+    ctx.time_globals.ticks_per_second = 30;
+    ctx.time_globals.tick_length = 1.0f / 30.0f;
+    sync_variant_from_io(io, &ctx.game_globals_store.options.game_variant.territories_variant);
+
+    long pcount = io->player_count;
+    if (pcount < 0) pcount = 0;
+    if (pcount > 16) pcount = 16;
+    long zcount = io->zone_count;
+    if (zcount < 0) zcount = 0;
+    if (zcount > 32) zcount = 32;
+
+    ctx.player_array.data = (char *)state->players;
+    ctx.player_array.size = (long)sizeof(player_datum);
+    ctx.player_array.first_unallocated = pcount;
+
+    ctx.object_header_array.data = (char *)state->headers;
+    ctx.object_header_array.size = (long)sizeof(s_object_header);
+    ctx.object_header_array.first_unallocated = zcount;
+
+    g_ctx = &ctx;
+    game_globals = &ctx.game_globals_store;
+    game_engine_globals = &state->engine_globals;
+    player_data = &ctx.player_array;
+    object_header_data = &ctx.object_header_array;
+    g_territories_variant = &ctx.game_globals_store.options.game_variant.territories_variant;
+
+    io->event_count = 0;
+
+    if (io->initialize != 0 || state->initialized == 0) {
+        long prev_defending = (state->initialized != 0 && io->round > 0)
+                                  ? state->engine_globals.territories().defending_team
+                                  : -1;
+        if (state->initialized == 0 || io->round == 0) {
+            memset(state, 0, sizeof(TerritoriesState));
+            state->initialized = 1;
+            state->engine_globals.game_engine_index = 8;
+            internal_territories_engine.initialize_for_new_map();
+            prev_defending = -1;
+        }
+        state->engine_globals.game_engine_index = 8;
+        state->engine_globals.round_index = (short)io->round;
+        state->engine_globals.round_start_time = (io->round == 0) ? 1 : 0;
+        state->engine_globals.active_teams = compute_active_teams(io, pcount);
+        memset(&state->engine_globals.statborg, 0, sizeof(c_game_statborg));
+
+        sync_zone_objects_from_io(io, state, false);
+        for (long i = 0; i < pcount; ++i) {
+            state->players[i].flags = 1;
+            state->players[i].unit_index = -1;
+            state->players[i].lives = 0;
+            state->players[i].respawn_timer = 0;
+            state->players[i].respawn_seconds = 0;
+            state->players[i].configuration.host.team_index = io->players[i].team;
+        }
+
+        // Align defending team rotation with parent's io->defending if specified (0 or 1).
+        if (g_territories_variant->get_one_sided() && (io->defending == 0 || io->defending == 1) &&
+            (state->engine_globals.active_teams & (1u << io->defending))) {
+            long target = io->defending;
+            long prev = -1;
+            for (long t = target - 1; t >= 0; --t) {
+                if (state->engine_globals.active_teams & (1u << t)) {
+                    prev = t;
+                    break;
+                }
+            }
+            state->engine_globals.territories().defending_team = prev;
+        } else {
+            state->engine_globals.territories().defending_team = prev_defending;
+        }
+
+        game_engine_build_valid_team_mapping();
+        internal_territories_engine.initialize_for_new_round();
+
+        io->custom_team_score = 1;
+        io->team_score[0] = 0;
+        io->team_score[1] = 0;
+        io->round_over = 0;
+        io->overtime = 0;
+        io->winning_team = -1;
+        for (long i = 0; i < pcount; ++i) {
+            io->players[i].role = 0;
+            io->players[i].traits = 0;
+            io->players[i].force_team = -1;
+            io->players[i].enemies = -1;
+        }
+        write_zone_outputs(io, state);
+
+        g_ctx = nullptr;
+        game_globals = nullptr;
+        game_engine_globals = nullptr;
+        player_data = nullptr;
+        object_header_data = nullptr;
+        g_territories_variant = nullptr;
+        return;
+    }
+
+    state->engine_globals.active_teams = compute_active_teams(io, pcount);
+    sync_zone_objects_from_io(io, state, true);
+    for (long i = 0; i < pcount; ++i) {
+        state->players[i].flags = 1;
+        state->players[i].configuration.host.team_index = io->players[i].team;
+    }
+
+    // Process deaths this tick (records territory ousts).
+    ctx.allow_dead = true;
+    for (long i = 0; i < pcount; ++i) {
+        int killer = io->players[i].killed_by;
+        if (killer != -2) {
+            if (killer >= 0 && killer < pcount && killer != i) {
+                bool betrayal = (io->players[killer].team == io->players[i].team);
+                c_flags<e_game_engine_kill_flags, long, 24> kflags;
+                kflags.clear();
+                internal_territories_engine.player_killed_player(killer, i, i, betrayal, kflags, 0);
+            }
+        }
+    }
+    ctx.allow_dead = false;
+
+    for (long i = 0; i < pcount; ++i) {
+        state->players[i].unit_index = io->players[i].alive ? i : -1;
+    }
+
+    internal_territories_engine.update();
+
+    long winner = -1;
+    if (internal_territories_engine.should_end_round(&winner)) {
+        io->round_over = 1;
+        io->winning_team = (int)winner;
+    }
+
+    // Compute overtime from original sudden_death_timer / ending_timer state.
+    s_territories_globals *tg = &state->engine_globals.territories();
+    int overtime = 0;
+    if (tg->ending_timer != -1) {
+        overtime = tg->ending_timer > 0 ? 1 : 0;
+    } else if (tg->sudden_death_timer != -1) {
+        overtime = (g_territories_variant->get_sudden_death_time() < 0 || tg->sudden_death_timer > 0) ? 1 : 0;
+    }
+    io->overtime = overtime;
+
+    // Apply defender/attacker traits for each player.
+    for (long i = 0; i < pcount; ++i) {
+        c_player_traits probe{0};
+        internal_territories_engine.apply_game_engine_traits_for_player(i, &probe);
+        io->players[i].role = 0;
+        io->players[i].traits = probe.applied_mask;
+        io->players[i].force_team = -1;
+        io->players[i].enemies = -1;
+    }
+
+    io->custom_team_score = 1;
+    io->team_score[0] = (int)state->engine_globals.statborg.get_team_stat(0, _statborg_entry_score);
+    io->team_score[1] = (int)state->engine_globals.statborg.get_team_stat(1, _statborg_entry_score);
+    write_zone_outputs(io, state);
+
+    g_ctx = nullptr;
+    game_globals = nullptr;
+    game_engine_globals = nullptr;
+    player_data = nullptr;
+    object_header_data = nullptr;
+    g_territories_variant = nullptr;
+}
+
+#pragma pop_macro("TLS_GAME_TIME_GLOBALS")
+#undef TERR_TLS
+
+} // namespace objective_territories
+
+extern "C" void h3_objective_territories(match_io::Frame *io, void *memory) {
+    objective_territories::step(io, memory);
+}

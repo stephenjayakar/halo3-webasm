@@ -1,0 +1,15 @@
+[package]
+name = "h3-sim"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+
+[[test]]
+name = "guardian_sim"
+path = "src/guardian_sim.rs"

@@ -1,0 +1,309 @@
+// Local prediction services from Halo 3's distributed simulation. The web
+// transport still delivers an ordered authority stream. Only the owner sees
+// these extrapolated poses and they are never accepted as world updates.
+namespace network_prediction {
+using network_action::player_action;
+using network_action::memset;
+using network_action::real_point2d;
+using network_action::real_euler_angles2d;
+using network_action::real_vector2d;
+using network_action::real_vector3d;
+using network_action::s_unit_weapon_set;
+using network_action::s_aim_assist_targeting_result;
+// @source source/math/real_math_types.h|union real_point3d|}
+;
+// @source source/networking/replication/replication_prediction.h|struct s_player_predicted_aim_assist|}
+;
+// @source source/networking/replication/replication_prediction.h|struct s_player_prediction|}
+;
+// @source source/networking/replication/replication_motion.h|struct s_player_motion|}
+;
+static_assert(sizeof(s_player_motion)==0x4c && sizeof(s_player_prediction)==0x48);
+
+#pragma push_macro("SET_BIT")
+#pragma push_macro("TEST_BIT")
+#undef SET_BIT
+#undef TEST_BIT
+#define SET_BIT(v,b,c) ((v) = ((v)&~(1u<<(b))) | ((c)?(1u<<(b)):0u))
+#define TEST_BIT(v,b) ((v)&(1u<<(b)))
+
+struct unit_datum {
+    struct {
+        long object_type;
+        long parent_object_index;
+        struct { long type; long get_type() const { return type; } } identifier;
+    } object;
+    struct {
+        long player_index, driver_object_index, gunner_object_index, actor_index;
+        long last_in_phantom_volume_time;
+        short zoom_level;
+        s_unit_weapon_set current_weapon_set;
+        bool death_state;
+    } unit;
+    real_point3d position;
+};
+using biped_datum = unit_datum;
+struct s_network_configuration {
+    float position_update_distance, position_update_distance_remote;
+    float vehicle_position_update_distance, vehicle_position_update_distance_remote;
+};
+struct Time { int time; float tick_length; };
+struct Scope {
+    unit_datum owner;
+    int local;
+    Time clock;
+    s_network_configuration limits;
+};
+#if defined(__wasm__)
+static Scope state;
+#else
+static thread_local Scope state;
+#endif
+static unit_datum *object_get_and_verify_type(long, unsigned long) {return &state.owner;}
+static bool object_velocity_exceeds_threshold(long) {return false;}
+static bool simulation_game_action_is_distributed_inline() {return true;}
+namespace game_simulation {static bool game_is_predicted() {return true;}}
+static bool player_is_on_local_machine(long id) {return id==state.local;}
+// @source source/simulation/game_interface/simulation_game_action.cpp|bool simulation_query_predictive_control(long object_index, long control_type, long *controlling_player_index)|}
+// @source source/simulation/game_interface/simulation_game_action.cpp|bool simulation_query_local_predictive_control(long object_index, long control_type)|}
+
+// @source source/simulation/game_interface/simulation_game_interface.cpp|static __forceinline s_unit_weapon_set *simulation_game_motion_weapon(s_player_motion *motion)|}
+// @source source/simulation/game_interface/simulation_game_interface.cpp|static __forceinline const s_unit_weapon_set *simulation_game_action_weapon(const player_action *action)|}
+// The web match already carries complete trigger button inputs. Build just
+// the motion portion at the input boundary, before an inventory is attached.
+static void simulation_game_build_predicted_weapon(long unit_index, const s_aim_assist_targeting_result *, s_player_motion *player_motion) {
+// @source source/simulation/game_interface/simulation_game_interface.cpp|player_motion->aim_assist.primary_autoaim_level = 0.0f;|unit_datum *unit =
+}
+// @source source/simulation/game_interface/simulation_game_interface.cpp|extern "C" void simulation_game_build_motion_data_from_action(|}
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("SET_BIT")
+
+extern "C" int h3_prediction_motion(const void *data, int player, int local, float *axes) {
+    state.local=local;
+    auto &u=state.owner;
+    u.unit.player_index=player;
+    u.unit.driver_object_index=u.unit.gunner_object_index=u.unit.actor_index=-1;
+    u.object.identifier.type=u.object.object_type=0;
+    u.object.parent_object_index=-1;
+    if(!simulation_query_local_predictive_control(player,0)) return 0;
+    player_action a;
+    __builtin_memcpy(&a,data,sizeof(a));
+    s_player_motion motion;
+    simulation_game_build_motion_data_from_action(&a,-1,&motion);
+    axes[0]=motion.throttle.i; axes[1]=-motion.throttle.j;
+    axes[2]=motion.facing.yaw; axes[3]=motion.facing.pitch;
+    return 1;
+}
+
+// @source source/simulation/simulation_game_position_update_types.h|enum e_simulation_game_position_update_context|}
+;
+// @source source/simulation/simulation_game_position_update_types.h|enum e_simulation_game_position_update_result|}
+;
+// @source source/math/real_math.h|static __forceinline float magnitude_squared3d(const real_vector3d *a)|}
+// @source source/math/real_math.h|static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b,|}
+// @source source/math/real_math.h|static __forceinline float distance_squared3d(const real_point3d *a, const real_point3d *b)|}
+#pragma push_macro("sqrtf")
+#undef sqrtf
+#define sqrtf __builtin_sqrtf
+using object_datum = unit_datum;
+struct s_simulation_object_interpolation_data { real_point3d position; unsigned flags; };
+// @source source/simulation/game_interface/simulation_game_action.cpp|static const float k_object_position_fraction =|;
+// @source source/simulation/game_interface/simulation_game_action.cpp|static __forceinline void simulation_game_action_position_delta(|static __forceinline bool simulation_game_action_fire_is_predicted
+#pragma pop_macro("sqrtf")
+
+static unit_datum *simulation_game_internal_object_datum(long) { return &state.owner; }
+static unsigned short *simulation_game_internal_try_interpolation(long) { return nullptr; }
+static bool simulation_game_internal_multiplayer_is_selected(unsigned short) {return false;}
+static bool simulation_game_internal_is_predicted() {return true;}
+static bool object_is_dead_or_dying_biped(long) {return false;}
+static long object_get_type(long) {return state.owner.object.object_type;}
+static void object_get_origin(long,real_point3d *p) { *p=state.owner.position; }
+static void object_get_orientation(long,real_vector3d *f,real_vector3d *u) {*f={}; *u={};}
+static Time *tls_game_time_globals() {return &state.clock;}
+static bool teleporter_are_points_linked(const real_point3d *,const real_point3d *) {return false;}
+static bool editing(long,long *) {return false;}
+#pragma push_macro("game_engine_is_object_being_edited")
+#pragma push_macro("g_network_configuration")
+#undef game_engine_is_object_being_edited
+#undef g_network_configuration
+#define game_engine_is_object_being_edited network_prediction::editing
+#define g_network_configuration state.limits
+// Only the authority performs the following collision check on client-supplied
+// coordinates. No such coordinates cross this transport.
+e_simulation_game_position_update_result
+// @source source/simulation/game_interface/simulation_game_internal.cpp|simulation_evaluate_position_update(long object_index, e_simulation_game_position_update_context context,|if (!simulation_game_internal_is_predicted() && position && object_get_type(object_index) == 0
+    return result;
+}
+#pragma pop_macro("g_network_configuration")
+#pragma pop_macro("game_engine_is_object_being_edited")
+
+// Movement is integrated by the normal biped motor, then only the display
+// position is corrected. Never apply a velocity adjustment as displacement.
+extern "C" int h3_prediction_correct(const real_point3d *current, const real_point3d *position,
+        int in_phantom, int vehicle, unsigned samples, real_point3d *display) {
+    auto *tail=&state.limits;
+// @source source/networking/network_configuration.cpp|tail->position_update_distance = 3.0f;|tail->supercombine_minimum_time
+    auto *config=tail;
+    {
+// @source source/networking/network_configuration.cpp|config->position_update_distance = 1.5f;|}
+    state.owner.position=*current;
+    state.owner.object.object_type=vehicle!=0;
+    state.owner.object.parent_object_index=-1;
+    state.owner.unit.last_in_phantom_volume_time=in_phantom ? 0 : -1;
+    state.clock={0,1.0f/30.0f};
+    const auto result=simulation_evaluate_position_update(0,_simulation_game_position_update_context_predicted,
+        position,nullptr,nullptr,nullptr,nullptr);
+    if (result==_simulation_game_position_update_result_none) {
+        // Evaluate both game thresholds at the actual error distance.
+        // Resample the resulting display correction over the input span
+        // after interpolation so the snap threshold never grows with RTT.
+        state.owner.position=*position;
+        s_simulation_object_interpolation_data entry = {*current,1};
+        simulation_update_object_interpolated_position(0,&entry);
+        if (samples>1)
+            simulation_game_action_points_interpolate(current,&entry.position,1.f/(float)samples,display);
+        else
+            *display=entry.position;
+    } else {
+        *display=*position;
+    }
+    return result!=_simulation_game_position_update_result_none;
+}
+}
+
+// The transport reconstructs the current weapon from confirmed state and
+// pending controls. Apply that snapshot to the local presentation with the
+// same prediction lock as simulation_game_units_set_weapon_state. The
+// authoritative weapon is never edited here.
+namespace prediction_weapon {
+// @source source/units/unit_seat.h|struct s_unit_predicted_weapon_state|}
+;
+// @source source/ai/weapon_datum_types.h|struct s_weapon_magazine|}
+;
+static_assert(sizeof(s_unit_predicted_weapon_state)==8);
+struct weapon_datum {
+    long definition_index;
+    union { unsigned char prediction_ticks, predicted; };
+    float age, predicted_age;
+    s_weapon_magazine magazines[1];
+};
+struct unit_datum {
+    struct {
+        long weapon_object_indices[1];
+        s_unit_predicted_weapon_state predicted_weapon_states[1];
+    } unit;
+};
+struct s_weapon_magazine_definition {
+    short rounds_loaded_maximum, rounds_inventory_maximum;
+};
+struct s_tag_block { long count; };
+struct weapon_definition {
+    struct MagazineList : s_tag_block {
+        s_weapon_magazine_definition item;
+        long count() const { return s_tag_block::count; }
+        s_weapon_magazine_definition& operator[](long) { return item; }
+    } magazines;
+};
+struct Locals {
+    struct { struct { int simulation_type; } options; } game;
+    struct { long ticks_per_second; } time;
+    struct { float weapon_ticks_seconds; } config;
+    unit_datum unit;
+    weapon_definition definition;
+    weapon_datum weapon;
+};
+#if defined(__wasm__)
+static Locals state;
+#else
+static thread_local Locals state;
+#endif
+static unit_datum *unit_get(long index) {
+    return index ? reinterpret_cast<unit_datum*>(&state.weapon) : &state.unit;
+}
+static void *object_get(long index) { return unit_get(index); }
+static weapon_datum *weapon_get(long) { return &state.weapon; }
+static weapon_definition *weapon_definition_get(long) { return &state.definition; }
+static void *tag_get(long, long) { return &state.definition; }
+static auto *tls_game_globals() {return &state.game;}
+#pragma push_macro("game_time_globals")
+#pragma push_macro("g_network_configuration")
+#pragma push_macro("NONE")
+#pragma push_macro("units_min")
+#pragma push_macro("units_max")
+#undef game_time_globals
+#undef g_network_configuration
+#undef NONE
+#undef units_min
+#undef units_max
+#define game_time_globals (&state.time)
+#define g_network_configuration (state.config)
+#define NONE -1
+// @source source/items/weapons.cpp|static __forceinline bool game_simulation_predicted(void)|}
+// The owning distributed client creates visual projectiles for the
+// specified barrel, while replicated projectiles wait for authority.
+#pragma push_macro("game_globals")
+#undef game_globals
+#define game_globals (&state.game)
+// @source source/items/weapons.cpp|static __forceinline bool weapons_create_game_is_distributed()|}
+#pragma pop_macro("game_globals")
+extern "C" int h3_prediction_projectile(int prediction_type) {
+    state.game.options.simulation_type=4;
+    struct Barrel { int prediction_type; } barrel{prediction_type};
+    const auto *barrel_definition=&barrel;
+    bool create_projectiles = true, replicate_projectiles = false, generate_fire_event = false;
+    const bool force=false;
+// @source source/items/weapons.cpp|if (weapons_create_game_is_distributed())|block
+    (void)replicate_projectiles;
+    return create_projectiles;
+}
+
+// @source source/items/weapons.cpp|void weapon_set_state_update_timer(long weapon_index)|}
+// @source source/units/units.cpp|#define units_min(a, b)|void unit_update_predicted_vehicle(long unit_index)
+// @source source/simulation/game_interface/simulation_game_units.cpp|static inline void simulation_game_units_set_weapon_state(long unit_index, long weapon_index, long rounds_loaded,|}
+static void weapon_update_clock(long weapon_index) {
+    weapon_datum *weapon = weapon_get(weapon_index);
+    bool result = false;
+// @source source/items/weapons.cpp|if (weapon->prediction_ticks != 0)|block
+    (void)result;
+}
+#pragma pop_macro("units_min")
+#pragma pop_macro("units_max")
+#pragma pop_macro("NONE")
+#pragma pop_macro("g_network_configuration")
+#pragma pop_macro("game_time_globals")
+
+extern "C" unsigned h3_prediction_weapon(s_unit_predicted_weapon_state *display,
+    const s_unit_predicted_weapon_state *snapshot, unsigned ticks, int weapon_event,
+    int loaded_max, int inventory_max, int tick_rate) {
+    auto *tail=&state.config;
+// @source source/networking/network_configuration.cpp|tail->weapon_ticks_seconds =|;
+    state.time.ticks_per_second=tick_rate;
+    state.game.options.simulation_type=4; // _game_simulation_distributed_client
+    state.unit.unit.weapon_object_indices[0]=1;
+    state.definition.magazines.s_tag_block::count = loaded_max>=0;
+    state.definition.magazines.item={(short)loaded_max,(short)inventory_max};
+    auto& w=state.weapon;
+    auto& mag=w.magazines[0];
+    w.prediction_ticks=(unsigned char)ticks;
+    w.age=display->age;
+    mag.rounds_loaded=display->rounds_loaded;
+    mag.rounds_inventory=display->rounds_inventory;
+    simulation_game_units_set_weapon_state(0,0,snapshot->rounds_loaded,
+        snapshot->rounds_inventory,snapshot->age);
+    weapon_update_clock(1);
+    if (weapon_event) {
+        // A local shot, reload or energy change has already been evaluated
+        // in the shared action step. Use its actual result and arm the timer.
+        w.age=snapshot->age;
+        mag.rounds_loaded=snapshot->rounds_loaded;
+        mag.rounds_inventory=snapshot->rounds_inventory;
+        weapon_set_state_update_timer(1);
+    }
+    display->age=w.age;
+    if (loaded_max>=0) {
+        display->rounds_loaded=mag.rounds_loaded;
+        display->rounds_inventory=mag.rounds_inventory;
+    }
+    return w.prediction_ticks;
+}
+}

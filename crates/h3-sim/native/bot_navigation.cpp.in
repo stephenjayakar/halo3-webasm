@@ -1,0 +1,92 @@
+// port/sdk/bots/navigation.cc and port/sdk/navmesh/query.cpp.
+// The PC port loads Detour polygons from .nav sidecars. Our collision pack
+// supplies a graph of capsule-cleared floor samples, without polygon hulls.
+// Each is a point polygon here, with a nonzero ref and its real outgoing
+// edges. Run the PC snap, traversal and spawn union over this graph.
+// All storage is provided by the caller. No STL or static scratch on WASM.
+namespace nav_spawn {
+using size_t = __SIZE_TYPE__;
+using dtPolyRef = unsigned;
+struct Vec3 {float x,y,z;};
+struct Marker {Vec3 position;};
+struct Snap {dtPolyRef ref; Vec3 point; float distance;};
+
+namespace std {
+static float max(float a,float b) {return a>b?a:b;}
+static float hypot(double x,double y,double z=0) {
+    return (float)__builtin_sqrt(x*x+y*y+z*z);
+}
+static dtPolyRef *find(dtPolyRef *first,dtPolyRef *last,dtPolyRef want) {
+    while (first!=last && *first!=want) ++first;
+    return first;
+}
+static void fill(unsigned char *from,unsigned char *to,bool value) {
+    for (;from!=to;++from) *from=value;
+}
+}
+template<typename T> struct Storage {
+    T *data;
+    size_t n;
+    T *begin() const {return data;}
+    T *end() const {return data+n;}
+    T &operator[](size_t index) const {return data[index];}
+    size_t size() const {return n;}
+    void push_back(T v) {data[n++]=v;}
+    T front() const {return data[0];}
+    T back() const {return data[n-1];}
+    bool empty() const {return n==0;}
+    void pop_back() {--n;}
+};
+struct Edge { unsigned short to; };
+struct Nodes {
+    const unsigned *offsets;
+    const Edge *edges;
+    struct Node { Storage<const Edge> edges; };
+    Node operator[](unsigned i) const {
+        return {{edges+offsets[i],offsets[i+1]-offsets[i]}};
+    }
+};
+struct Query {
+    const Vec3 *positions;
+    unsigned count;
+    Nodes nodes;
+    unsigned *search;
+    Storage<unsigned char> visited;
+
+    Snap snapBox(Vec3 point,float horizRadius,float downRadius,float upRadius) {
+// @source port/sdk/navmesh/query.cpp|const float maxVert = std::max(downRadius, upRadius);|Closest match(query, point, maxDist,
+        Snap result{0,{},maxDist};
+        scoreCandidates(point,horizRadius,downRadius,upRadius,maxDist,result);
+        return result;
+    }
+    void scoreCandidates(Vec3 point,float horizLimit,float downLimit,float upLimit,
+                         float maxDist,Snap &result) {
+        float bestScore=__builtin_inff();
+        for(unsigned index=0;index<count;++index) {
+            const dtPolyRef refs[]={index+1};
+            const unsigned i=0;
+            const auto hp=positions[index];
+// @source port/sdk/navmesh/query.cpp|const float dx = hp.x - point.x;|const dtNavMeshQuery &query;
+
+    Storage<unsigned char> reachable(dtPolyRef ref) {
+        std::fill(visited.begin(),visited.end(),false);
+        Storage<unsigned> stack{search,0};
+        stack.push_back(ref-1);
+// @source port/sdk/navmesh/query.cpp|visited[stack.front()] = true;|return visited;
+        return visited;
+    }
+};
+
+extern "C" void h3_nav_spawn_mask(const Vec3 *points, unsigned count,
+    const unsigned *offsets, const Edge *edges, const Marker *markers, unsigned nmarkers,
+    unsigned *search, unsigned char *visited, unsigned char *mask) {
+    Query data{points,count,{offsets,edges},search,{visited,count}};
+    Query *query=&data;
+    Storage<unsigned char> spawn_reachable{mask,count};
+    std::fill(spawn_reachable.begin(),spawn_reachable.end(),false);
+    Storage<dtPolyRef> spawn_refs{search+count,0};
+    // The metadata collection already contains only spawn markers.
+    for(const auto &marker : Storage<const Marker>{markers,nmarkers}) {
+// @source port/sdk/bots/navigation.cc|auto s = query->snapBox(marker.position, 2.0f, 2.5f, 1.0f);|for (const auto &link : mesh->links)
+}
+}

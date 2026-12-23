@@ -1,0 +1,1299 @@
+// Postmortem corpse interaction & wake routines compiled directly from the
+// supplied Halo 3 decompilation without custom tuning or approximated equations.
+//
+// Imported verbatim via @source:
+// - source/math/real_math.cpp: perpendicular3d
+// - source/units/units.cpp: limit3d, k_units_melee_attack_ray_offset,
+//     unit_cause_player_melee_attack (5x5 ray fan + target priority selection)
+// - source/objects/damage.cpp: g_damage_acceleration_threshold,
+//     g_damage_acceleration_threshold_biped, damage_handle_acceleration,
+//     damage_handle_area_effect (vertical center lift, cone, falloff, discard)
+// - source/objects/objects.cpp: object_clamp_acceleration
+// - source/motor/motor_tasks_common.cpp: biped_accelerate
+// - source/motor/biped_dead_motor_program.cpp: biped_dead_reset_airborne_state,
+//     biped_dead_force_airborne_submit
+// - source/motor/motor_system_biped.cpp: k_motor_system_biped_crouch_epsilon,
+//     biped_physics_update_crouch (postmortem crouch contact on body marker)
+// - source/physics/havok_component.cpp: havok_component_activate_rigid_bodies
+// - source/physics/havok.cpp: havok_acceleration_angular,
+//     havok_object_apply_acceleration
+//
+// Platform boundary notes:
+// - Browser Havok (@babylonjs/havok 1.3.14) runs in meters (METERS = 1 / 0.328)
+//   and has no legacy hkpWorldOperationUtil island-sleep counter; the host
+//   bridges havok_component_activate_rigid_bodies via HP_Body_SetActivationState
+//   on all bodies in the ragdoll chain and scales angular impulses by METERS^2.
+// - No collision filter layers are modified (layer 11 living bipeds never
+//   collide with layer 13/14 dead bipeds per havok_collision_filter.cpp).
+
+namespace corpse_response {
+
+#pragma push_macro("NULL")
+#pragma push_macro("NONE")
+#pragma push_macro("MIN")
+#pragma push_macro("MAX")
+#pragma push_macro("PIN")
+#pragma push_macro("FLAG")
+#pragma push_macro("TEST_BIT")
+#pragma push_macro("OBJECT_GET")
+#pragma push_macro("TAG_GET")
+#pragma push_macro("fabsf")
+#pragma push_macro("fabs")
+#pragma push_macro("sqrtf")
+#pragma push_macro("__assume")
+
+#ifndef NULL
+#define NULL nullptr
+#endif
+#undef NONE
+#define NONE (-1)
+#undef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#undef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#undef PIN
+#define PIN(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
+#undef FLAG
+#define FLAG(b) (1u << (b))
+#undef TEST_BIT
+#define TEST_BIT(f, b) (((f) >> (b)) & 1)
+#undef fabsf
+#define fabsf __builtin_fabsf
+#undef fabs
+#define fabs __builtin_fabs
+#undef sqrtf
+#define sqrtf __builtin_sqrtf
+#undef __assume
+#define __assume(x) do { (void)(x); } while (0)
+
+extern "C" float h3_acos(float cosine);
+static float arccosine(float x) { return h3_acos(PIN(x, -1.0f, 1.0f)); }
+
+struct real_vector3d {
+    union {
+        struct { float i, j, k; };
+        float n[3];
+    };
+};
+struct real_point3d {
+    union {
+        struct { float x, y, z; };
+        float n[3];
+    };
+};
+struct real_rectangle3d {
+    float x0, x1, y0, y1, z0, z1;
+};
+struct real_plane3d {
+    real_vector3d n;
+    float d;
+};
+struct real_matrix4x3 {
+    real_vector3d forward, left, up;
+    real_point3d position;
+};
+
+static constexpr real_vector3d k_up3d{0.0f, 0.0f, 1.0f};
+static constexpr real_vector3d k_zero3d{0.0f, 0.0f, 0.0f};
+static constexpr const real_vector3d *global_up3d = &k_up3d;
+static constexpr const real_vector3d *global_zero_vector3d = &k_zero3d;
+static constexpr float k_damage_cone_epsilon = 0.0001f;
+
+static float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+    return a->i * b->i + a->j * b->j + a->k * b->k;
+}
+static float magnitude_squared3d(const real_vector3d *v) {
+    return dot_product3d(v, v);
+}
+static float distance_squared3d(const real_point3d *a, const real_point3d *b) {
+    float dx = a->x - b->x, dy = a->y - b->y, dz = a->z - b->z;
+    return dx * dx + dy * dy + dz * dz;
+}
+static real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *out) {
+    out->i = b->x - a->x;
+    out->j = b->y - a->y;
+    out->k = b->z - a->z;
+    return out;
+}
+static real_vector3d *scale_vector3d(const real_vector3d *v, float s, real_vector3d *out) {
+    out->i = v->i * s;
+    out->j = v->j * s;
+    out->k = v->k * s;
+    return out;
+}
+static real_vector3d *cross_product3d(const real_vector3d *a, const real_vector3d *b, real_vector3d *out) {
+    real_vector3d r{a->j * b->k - a->k * b->j, a->k * b->i - a->i * b->k, a->i * b->j - a->j * b->i};
+    *out = r;
+    return out;
+}
+static real_point3d *point_from_line3d(const real_point3d *p, const real_vector3d *v, float t, real_point3d *out) {
+    out->x = p->x + v->i * t;
+    out->y = p->y + v->j * t;
+    out->z = p->z + v->k * t;
+    return out;
+}
+static float normalize3d(real_vector3d *v) {
+    float len = sqrtf(magnitude_squared3d(v));
+    if (len > 0.0f) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+    } else {
+        *v = k_zero3d;
+    }
+    return len;
+}
+static float normalize3d_with_default(real_vector3d *v, const real_vector3d *def) {
+    float len = sqrtf(magnitude_squared3d(v));
+    if (len > 0.0001f) {
+        float inv = 1.0f / len;
+        v->i *= inv;
+        v->j *= inv;
+        v->k *= inv;
+        return len;
+    }
+    *v = *def;
+    return 0.0f;
+}
+static void *memcpy(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (unsigned long i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+
+// @source source/math/real_math.cpp|real_vector3d *perpendicular3d(const real_vector3d *vector, real_vector3d *result)|}
+// @source source/units/units.cpp|inline bool limit3d(real_vector3d *vector, float maximum)|}
+
+// ---- Minimal C ABI output structs ----
+
+struct CorpseImpulseResult {
+    unsigned char applied;
+    unsigned char woke_bodies;
+    unsigned char force_airborne;
+    signed char new_relaxation_state;
+    int reset_airborne_ticks;
+    int reset_ground_ticks;
+    int reset_contact_ticks;
+    int last_airborne_time;
+    int last_motion_time;
+    unsigned char apply_all_bodies;
+    unsigned char apply_linear;
+    unsigned char apply_angular;
+    unsigned char set_biped_flag;
+    int target_body_index;
+    int activated_body_count;
+    int accelerated_body_count;
+    float linear_accel[3];
+    float angular_accel[3];
+};
+
+struct CorpseAreaEffectResult {
+    float direction[3];
+    float closest_pos[3];
+    float distance;
+    float weight;
+    float cone_amount;
+    unsigned char discarded;
+    unsigned char close_spike;
+    unsigned char in_cone;
+    unsigned char overlapping;
+};
+
+struct MeleeRayHit {
+    unsigned char hit_type; // 1=bsp, 3=inst, 4=object
+    unsigned char flags;
+    short object_type;      // 0=biped, 1=vehicle, ...
+    int object_index;
+    int parent_object_index;
+    int team;
+    float fraction;
+    float point[3];
+    float normal[3];
+    int global_material;
+    int material_index;
+};
+
+struct CorpseMeleeResult {
+    unsigned char hit;
+    unsigned char allied;
+    short target_type;
+    int target_index;
+    int best_distance;
+    int rays_tested;
+    float best_fraction;
+    float position[3];
+    float normal[3];
+};
+
+struct CrouchCorpseCandidate {
+    int corpse_id;
+    float body_marker_pos[3];
+    float body_marker_up[3];
+    float pelvis_com[3];
+    int relaxation_state;
+    unsigned char has_physics_model;
+    unsigned char dead;
+    unsigned char pad[2];
+};
+
+struct CorpseCrouchResult {
+    unsigned char applied;
+    unsigned char woke_relaxation;
+    unsigned char pad[2];
+    int corpse_id;
+    float point[3];
+    float acceleration[3];
+};
+
+// ---- Engine shims wired to thread-local / static call context ----
+
+struct phys_vec4 {
+    float v[4];
+    void set(float a, float b, float c, float d) { v[0] = a; v[1] = b; v[2] = c; v[3] = d; }
+    void mul4(float s) { v[0] *= s; v[1] *= s; v[2] *= s; v[3] *= s; }
+};
+struct phys_island {};
+struct phys_world {
+    struct {
+        struct {
+            unsigned char m_inactive_frame_select[2];
+            unsigned char m_integrate_sleep_counter;
+        } m_solver_info;
+    } m_dynamics_step_info;
+};
+struct phys_world_op_util {
+    static void mark_island_active(phys_world *, phys_island *) {}
+};
+struct phys_entity {
+    bool active;
+    int activate_calls;
+    void activate() {
+        active = true;
+        activate_calls++;
+    }
+};
+struct phys_motion {
+    int m_type;
+    float mass;
+    unsigned char m_inactive_frame_counts[2];
+    real_vector3d linear_accel_applied;
+    real_vector3d angular_torque_applied;
+    bool applied_linear;
+    bool applied_angular;
+    float get_mass() const { return mass; }
+    void set_world_select_flags_neg(unsigned char, unsigned char, unsigned char) {}
+    void apply_torque(float dt, const phys_vec4 &torque) {
+        angular_torque_applied.i += torque.v[0] * dt;
+        angular_torque_applied.j += torque.v[1] * dt;
+        angular_torque_applied.k += torque.v[2] * dt;
+        applied_angular = true;
+    }
+};
+struct phys_rigid_body : phys_entity {
+    phys_motion m_motion;
+    phys_island *m_owner_island;
+    phys_motion *get_rigid_motion() { return &m_motion; }
+    bool is_body_active() const { return active; }
+};
+struct c_havok_component {
+    unsigned long m_flags;
+    long m_object_index;
+    long m_object_postion_controlling_rigid_body_index;
+    struct RigidBodyEntry {
+        phys_rigid_body *m_rigid_body;
+        unsigned long m_flags;
+    };
+    struct RigidBodyArray {
+        RigidBodyEntry *m_data;
+        long m_size;
+    } m_rigid_bodies;
+    long get_rigid_body_count() const { return m_rigid_bodies.m_size; }
+    long get_object_postion_controlling_rigid_body_index() const {
+        return m_object_postion_controlling_rigid_body_index;
+    }
+    phys_rigid_body *havok_component_get_rigid_body(long i) { return m_rigid_bodies.m_data[i].m_rigid_body; }
+    void rigid_body_apply_acceleration(long index, const real_vector3d *accel) {
+        auto &m = m_rigid_bodies.m_data[index].m_rigid_body->m_motion;
+        m.linear_accel_applied.i += accel->i;
+        m.linear_accel_applied.j += accel->j;
+        m.linear_accel_applied.k += accel->k;
+        m.applied_linear = true;
+    }
+    void rigid_body_apply_acceleration_at_point(long index, const real_point3d *pt, const real_vector3d *accel);
+    void get_rigid_body_linear_velocity(long, real_vector3d *out) const { *out = k_zero3d; }
+    void get_rigid_body_angular_velocity(long, real_vector3d *out) const { *out = k_zero3d; }
+    bool calculate_physics_bounding_box(real_rectangle3d *bounds) const;
+    void get_rigid_body_center_of_mass(long, real_point3d *out) const;
+};
+
+enum e_action { _action_none = 0 };
+enum e_motor_result { _motor_result_failed = 0, _motor_result_pending = 1, _motor_result_success = 2 };
+enum e_ragdoll_source { _ragdoll_source_death = 0 };
+enum { _object_mask_biped = 1 };
+
+struct c_state_flags {
+    unsigned long bits;
+    void set(long b, bool v) { if (v) bits |= (1ul << b); else bits &= ~(1ul << b); }
+};
+struct s_biped_dead_holder {
+    long last_airborne_time;
+    long last_motion_time;
+    unsigned char ground_ticks;
+    unsigned char airborne_ticks;
+    signed char state;
+    c_state_flags state_flags;
+};
+struct c_character_physics_mode_dead_datum {
+    unsigned char m_contact_ticks;
+    unsigned char m_ground_ticks;
+};
+struct c_character_physics_component {
+    unsigned short m_flags;
+    long m_mode;
+    c_character_physics_mode_dead_datum dead_mode;
+    long get_mode() const { return m_mode; }
+    c_character_physics_mode_dead_datum *get_mode_dead() { return &dead_mode; }
+};
+struct s_damage_owner {
+    long player_index, object_index, team;
+};
+struct s_damage_effect_definition {
+    struct {
+        float instantaneous_acceleration;
+        unsigned long flags;
+        float dmg_inner_cone_angle;
+        float dmg_outer_cone_angle;
+    } damage;
+    struct {
+        float lower, upper;
+    } radius;
+    float aoe_spike_radius;
+    unsigned long effect_flags;
+    float shake_radius;
+};
+struct s_object_header {
+    long object_type;
+    void *datum;
+};
+struct s_object_definition {
+    float acceleration_scale;
+    long object_type;
+};
+struct biped_definition {
+    struct { unsigned long flags; } unit;
+    struct { unsigned long flags; float height_standing; float height_crouching; } physics;
+};
+struct s_damage_object_datum {
+    long object_type;
+    long definition_index;
+    long parent_object_index;
+    long havok_component_index;
+    long component_index;
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+    real_vector3d linear_velocity;
+    struct {
+        unsigned long unit_flags;
+        unsigned long control_flags;
+        long player_index;
+        long team;
+        long actor_index;
+        real_vector3d aiming_vector;
+        struct { short offset; } motor_program;
+    } unit;
+};
+struct biped_datum {
+    struct {
+        long object_type;
+        long definition_index;
+        long parent_object_index;
+        long havok_component_index;
+        unsigned long damage_flags;
+        unsigned long physics_flags;
+        real_vector3d linear_velocity;
+        real_point3d position;
+        int location;
+    } object;
+    struct {
+        unsigned long unit_flags;
+        unsigned long control_flags;
+        long player_index;
+        long team;
+        long actor_index;
+        real_vector3d aiming_vector;
+        struct { short offset; } motor_program;
+    } unit;
+    struct {
+        c_character_physics_component physics;
+    } biped;
+    s_biped_dead_holder dead_holder;
+};
+
+struct game_time_globals_definition {
+    short ticks_per_second;
+    long time;
+};
+
+struct c_motor_request {
+    int kind; // 1=force_airborne, 2=force_relaxation_state
+    int relaxation_type;
+    bool interrupt;
+    void setup_force_airborne(e_action) { kind = 1; }
+    void setup_force_relaxation_state(e_action, int type, bool intr) {
+        kind = 2;
+        relaxation_type = type;
+        interrupt = intr;
+    }
+};
+
+struct object_marker {
+    real_matrix4x3 matrix;
+};
+
+struct s_corpse_ctx {
+    // Active damage/accelerate state
+    s_damage_effect_definition effect;
+    s_object_definition obj_def;
+    biped_definition biped_def;
+    biped_datum biped;
+    s_damage_object_datum damage_obj;
+    s_object_header header;
+    game_time_globals_definition time_globals;
+    phys_world world;
+    phys_rigid_body bodies[64];
+    c_havok_component::RigidBodyEntry body_entries[64];
+    c_havok_component havok;
+    unsigned long rng_seed;
+    bool submitted_accel;
+    real_vector3d submitted_vec;
+    real_point3d submitted_pt;
+    bool submitted_ignore_node;
+    bool submitted_set_biped_flag;
+    long submitted_node_index;
+    bool woke_at_rest;
+    bool force_airborne_called;
+    bool applied_via_havok;
+    bool apply_linear_flag;
+    bool apply_angular_flag;
+    real_vector3d applied_linear_vec;
+    real_vector3d applied_angular_vec;
+    long target_node_index;
+    // Area effect state
+    real_rectangle3d aoe_bbox;
+    bool aoe_has_bbox;
+    bool aoe_has_contacts;
+    bool aoe_has_closest;
+    real_point3d aoe_com;
+    real_point3d aoe_closest;
+    real_point3d aoe_bounding_center;
+    float aoe_bounding_radius;
+    // Crouch state
+    real_point3d crouch_player_origin;
+    const CrouchCorpseCandidate *crouch_candidates;
+    int crouch_count;
+    biped_datum crouch_candidate_bipeds[8];
+    c_havok_component crouch_havoks[8];
+    bool crouch_applied;
+    bool crouch_woke;
+    int crouch_hit_id;
+    real_point3d crouch_point;
+    real_vector3d crouch_accel;
+    int crouch_active_idx;
+};
+
+#ifdef __wasm__
+static s_corpse_ctx g_ctx_storage;
+static s_corpse_ctx *g_ctx = &g_ctx_storage;
+static phys_world *g_havok_world = &g_ctx_storage.world;
+#else
+static thread_local s_corpse_ctx g_ctx_storage;
+static thread_local s_corpse_ctx *g_ctx = &g_ctx_storage;
+static thread_local phys_world *g_havok_world = &g_ctx_storage.world;
+#endif
+
+static game_time_globals_definition *game_time_globals_ptr() { return &g_ctx->time_globals; }
+#define game_time_globals (game_time_globals_ptr())
+static long game_time_get() { return g_ctx->time_globals.time; }
+
+// Forward declarations for cross-function calls among imported @source blocks.
+extern "C" void object_clamp_acceleration(long object_index, real_vector3d *vector);
+extern "C" void havok_component_activate_rigid_bodies(c_havok_component *component, unsigned char restart);
+extern "C" void biped_dead_reset_airborne_state(long object_index);
+enum e_motor_result biped_dead_force_airborne_submit(long biped_index, class c_motor_request const *request);
+bool havok_object_apply_acceleration(long object_index, long node_index, const real_point3d *point,
+                                     const real_vector3d *translational_acceleration,
+                                     const real_vector3d *angular_acceleration, long *out_accelerated_object_index,
+                                     real_vector3d *out_translational_velocity, real_vector3d *out_angular_velocity);
+
+static s_object_header *object_header_get(long) { return &g_ctx->header; }
+static void *object_get_raw(long idx) {
+    if (idx >= 100 && idx < 100 + g_ctx->crouch_count)
+        return &g_ctx->crouch_candidate_bipeds[idx - 100];
+    return &g_ctx->biped;
+}
+#define OBJECT_GET(index, type, mask) ((type *)object_get_for_type<type>(index))
+template <typename T> static T *object_get_for_type(long idx);
+template <> s_damage_object_datum *object_get_for_type<s_damage_object_datum>(long) { return &g_ctx->damage_obj; }
+template <> biped_datum *object_get_for_type<biped_datum>(long idx) { return (biped_datum *)object_get_raw(idx); }
+
+static void *tag_get(unsigned long tag, long) {
+    if (tag == 'jpt!') return &g_ctx->effect;
+    if (tag == 'obje') return &g_ctx->obj_def;
+    return &g_ctx->biped_def;
+}
+#define TAG_GET(group, type, index) ((type *)tag_get((unsigned long)(group), (index)))
+
+static float damage_get_object_scale(long) { return g_ctx->obj_def.acceleration_scale; }
+static void object_set_damage_owner(long, const s_damage_owner *, bool) {}
+static bool game_secondary_skull_is_active(long) { return false; }
+static bool vehicle_has_passengers(long, bool, bool, long, long, long) { return false; }
+
+static void object_submit_acceleration(long, bool ignore_node_index, long node_index, bool,
+                                       bool set_biped_flag, const real_point3d *point,
+                                       const real_vector3d *acceleration) {
+    g_ctx->submitted_accel = true;
+    g_ctx->submitted_vec = *acceleration;
+    g_ctx->submitted_pt = point ? *point : real_point3d{0.0f, 0.0f, 0.0f};
+    g_ctx->submitted_ignore_node = ignore_node_index;
+    g_ctx->submitted_node_index = node_index;
+    g_ctx->submitted_set_biped_flag = set_biped_flag;
+}
+
+static bool object_get_localized_velocities(long, real_vector3d *lin, real_vector3d *, real_vector3d *, real_vector3d *) {
+    if (lin) *lin = g_ctx->biped.object.linear_velocity;
+    return true;
+}
+
+// @source source/objects/damage.cpp|float g_damage_acceleration_threshold =|;
+// @source source/objects/damage.cpp|float g_damage_acceleration_threshold_biped =|;
+// @source source/objects/damage.cpp|extern "C" void damage_handle_acceleration(long object_index, long damage_effect_index, long node_index,|}
+
+// @source source/objects/objects.cpp|extern "C" void object_clamp_acceleration(long object_index, real_vector3d *vector)|}
+
+// ---- Havok activation & acceleration shims ----
+
+struct havok_object_shim {
+    long parent_object_index;
+    long havok_component_index;
+    long definition_index;
+};
+static havok_object_shim *object_get_havok(long) {
+    static_assert(sizeof(long) == 4);
+    return nullptr;
+}
+
+static c_havok_component *havok_velocity_component_get(long) { return &g_ctx->havok; }
+static unsigned char havok_component_has_active_entity(c_havok_component *component) {
+    for (long i = 0; i < component->m_rigid_bodies.m_size; ++i) {
+        if (component->m_rigid_bodies.m_data[i].m_rigid_body->is_body_active())
+            return 1;
+    }
+    return 0;
+}
+static bool havok_velocity_rigid_body_is_fixed(c_havok_component *c, long i) {
+    return c->m_rigid_bodies.m_data[i].m_rigid_body->m_motion.m_type == 7;
+}
+static bool havok_velocity_rigid_body_is_keyframed(c_havok_component *c, long i) {
+    return c->m_rigid_bodies.m_data[i].m_rigid_body->m_motion.m_type == 6;
+}
+static long havok_object_compute_rigid_body_index_of_node(long, long node_index) { return node_index; }
+static void havok_acceleration_scale(real_vector3d *v, float s) { v->i *= s; v->j *= s; v->k *= s; }
+
+// Minimal object_get wrapper returning biped_datum::object_t-like fields for havok.cpp
+struct s_havok_obj_view {
+    long parent_object_index;
+    long havok_component_index;
+    long definition_index;
+    long object_type;
+    unsigned long damage_flags;
+    unsigned long physics_flags;
+};
+static s_havok_obj_view g_havok_obj_view;
+static s_havok_obj_view *havok_obj_get(long) {
+    g_havok_obj_view.parent_object_index = g_ctx->biped.object.parent_object_index;
+    g_havok_obj_view.havok_component_index = g_ctx->biped.object.havok_component_index;
+    g_havok_obj_view.definition_index = g_ctx->biped.object.definition_index;
+    g_havok_obj_view.object_type = g_ctx->biped.object.object_type;
+    g_havok_obj_view.damage_flags = g_ctx->biped.object.damage_flags;
+    g_havok_obj_view.physics_flags = g_ctx->biped.object.physics_flags;
+    return &g_havok_obj_view;
+}
+static long havok_acceleration_ultimate_parent(long idx) { return idx; }
+
+// @source source/physics/havok_component.cpp|extern "C" void havok_component_activate_rigid_bodies(c_havok_component *component, unsigned char restart)|}
+
+// Scope object_get inside havok_object_apply_acceleration to return s_havok_obj_view.
+namespace havok_accel_ns {
+using namespace corpse_response;
+using object_datum = s_havok_obj_view;
+static object_datum *object_get(long idx) { return havok_obj_get(idx); }
+// @source source/physics/havok.cpp|static __forceinline void havok_acceleration_angular(c_havok_component *component, long index,|}
+// @source source/physics/havok.cpp|bool havok_object_apply_acceleration(long object_index, long node_index, const real_point3d *point,|}
+} // namespace havok_accel_ns
+
+bool havok_object_apply_acceleration(long object_index, long node_index, const real_point3d *point,
+                                     const real_vector3d *translational_acceleration,
+                                     const real_vector3d *angular_acceleration, long *out_accelerated_object_index,
+                                     real_vector3d *out_translational_velocity, real_vector3d *out_angular_velocity) {
+    return havok_accel_ns::havok_object_apply_acceleration(
+        object_index, node_index, point, translational_acceleration, angular_acceleration,
+        out_accelerated_object_index, out_translational_velocity, out_angular_velocity);
+}
+
+// ---- biped_dead_reset_airborne_state + biped_dead_force_airborne_submit ----
+
+static void *object_header_block_get(biped_datum *b, const void *) { return &b->dead_holder; }
+static c_havok_component *havok_component_get(long) { return &g_ctx->havok; }
+static short biped_dead_controlling_rigid_body_index(const c_havok_component *c) {
+    return (short)c->m_object_postion_controlling_rigid_body_index;
+}
+static void biped_dead_get_rigid_body_linear_velocity(c_havok_component *, long, real_vector3d *v) {
+    *v = g_ctx->biped.object.linear_velocity;
+}
+static float biped_dead_velocity_magnitude_squared(const real_vector3d &v) {
+    return v.i * v.i + v.j * v.j + v.k * v.k;
+}
+static void biped_dead_apply_relaxation_velocity(long, const real_vector3d *, float) {}
+static void havok_object_rebuild(long, long) {}
+static void object_in_early_mover_detach(long) {}
+static bool game_can_create_additonal_ragdoll(e_ragdoll_source) { return true; }
+static void biped_exit_relaxation(long, bool) { g_ctx->biped.dead_holder.state = 0; }
+static void object_set_at_rest(long, bool at_rest) {
+    if (!at_rest) {
+        g_ctx->woke_at_rest = true;
+        havok_component_activate_rigid_bodies(&g_ctx->havok, 0);
+        g_ctx->biped.object.physics_flags &= ~(1ul << 9);
+    }
+}
+static bool biped_start_relaxation(long idx, bool) {
+    g_ctx->biped.dead_holder.state = 1;
+    object_set_at_rest(idx, false);
+    return true;
+}
+
+// @source source/motor/biped_dead_motor_program.cpp|extern "C" void biped_dead_reset_airborne_state(long object_index)|}
+// @source source/motor/biped_dead_motor_program.cpp|enum e_motor_result biped_dead_force_airborne_submit(long biped_index, class c_motor_request const *request)|}
+
+// ---- biped_accelerate ----
+
+static short motor_system_is_relaxed(long idx) {
+    if (idx >= 100 && idx < 100 + g_ctx->crouch_count)
+        return g_ctx->crouch_candidate_bipeds[idx - 100].dead_holder.state;
+    return g_ctx->biped.dead_holder.state;
+}
+static unsigned long *tls_random_seed() { return &g_ctx->rng_seed; }
+static void random_seed_next(unsigned long *seed) {
+    *seed = (*seed) * 1664525u + 1013904223u;
+}
+static e_motor_result motor_system_submit(long idx, const c_motor_request *req) {
+    if (req->kind == 1) {
+        g_ctx->force_airborne_called = true;
+        return biped_dead_force_airborne_submit(idx, req);
+    }
+    if (req->kind == 2 && idx >= 100 && idx < 100 + g_ctx->crouch_count) {
+        g_ctx->crouch_candidate_bipeds[idx - 100].dead_holder.state = 1;
+        g_ctx->crouch_woke = true;
+        return _motor_result_pending;
+    }
+    return _motor_result_failed;
+}
+static void object_apply_acceleration(long object_index, long node_index, const real_point3d *point,
+                                      const real_vector3d *linear_acceleration,
+                                      const real_vector3d *angular_acceleration) {
+    g_ctx->applied_via_havok = true;
+    g_ctx->target_node_index = node_index;
+    g_ctx->apply_linear_flag = linear_acceleration != nullptr;
+    g_ctx->apply_angular_flag = angular_acceleration != nullptr;
+    if (linear_acceleration) g_ctx->applied_linear_vec = *linear_acceleration;
+    if (angular_acceleration) g_ctx->applied_angular_vec = *angular_acceleration;
+    long out_obj = -1;
+    real_vector3d out_lin{}, out_ang{};
+    havok_object_apply_acceleration(object_index, node_index, point, linear_acceleration, angular_acceleration,
+                                    &out_obj, &out_lin, &out_ang);
+}
+static void object_set_position_direct(long, const real_point3d *, const real_vector3d *, const real_vector3d *,
+                                       const real_vector3d *, bool) {}
+
+// @source source/motor/motor_tasks_common.cpp|void biped_accelerate(long biped_index, const real_vector3d *acceleration)|}
+
+// ---- Area-of-effect direction, cone, falloff, discard ----
+
+bool c_havok_component::calculate_physics_bounding_box(real_rectangle3d *bounds) const {
+    if (!g_ctx->aoe_has_bbox) return false;
+    *bounds = g_ctx->aoe_bbox;
+    return true;
+}
+void c_havok_component::get_rigid_body_center_of_mass(long, real_point3d *out) const {
+    *out = g_ctx->crouch_candidates[g_ctx->crouch_active_idx].pelvis_com[0] ==
+                   g_ctx->crouch_candidates[g_ctx->crouch_active_idx].pelvis_com[0]
+               ? real_point3d{g_ctx->crouch_candidates[g_ctx->crouch_active_idx].pelvis_com[0],
+                              g_ctx->crouch_candidates[g_ctx->crouch_active_idx].pelvis_com[1],
+                              g_ctx->crouch_candidates[g_ctx->crouch_active_idx].pelvis_com[2]}
+               : real_point3d{0.0f, 0.0f, 0.0f};
+}
+void c_havok_component::rigid_body_apply_acceleration_at_point(long, const real_point3d *pt,
+                                                               const real_vector3d *accel) {
+    g_ctx->crouch_applied = true;
+    g_ctx->crouch_point = *pt;
+    g_ctx->crouch_accel = *accel;
+}
+
+struct c_havok_contact_point_iterator {
+    c_havok_contact_point_iterator(long, bool) {}
+    bool valid() const { return g_ctx->aoe_has_contacts; }
+};
+struct vehicle_datum {
+    struct { long braking_ticks; } vehicle;
+};
+struct damage_proximity_object {};
+static bool damage_proximity_find_nearest(damage_proximity_object *, const real_point3d *, real_point3d *, float *) {
+    return true;
+}
+static c_havok_component *damage_component_get(long) { return &g_ctx->havok; }
+static void object_get_bounding_sphere(long, real_point3d *pos, float *r) {
+    *pos = g_ctx->aoe_bounding_center;
+    *r = g_ctx->aoe_bounding_radius;
+}
+static void object_get_center_of_mass(long, real_point3d *pos) { *pos = g_ctx->aoe_com; }
+static void object_get_origin(long, real_point3d *pos) { *pos = g_ctx->crouch_player_origin; }
+static bool calculate_closest_point_and_normal_on_havok_component(long, const real_point3d *, real_point3d *closest,
+                                                                  real_vector3d *normal) {
+    if (!g_ctx->aoe_has_closest) return false;
+    *closest = g_ctx->aoe_closest;
+    *normal = k_up3d;
+    return true;
+}
+
+struct s_damage_data_aoe {
+    real_point3d position;
+    real_vector3d direction;
+    real_vector3d initial_direction;
+    real_vector3d cone_direction;
+    float distance;
+    float cone_amount;
+    float weight;
+    float shield_amount;
+    float amount;
+    unsigned long flags;
+    long ultimate_parent_index;
+    unsigned char close;
+    damage_proximity_object *proximity;
+};
+
+static void run_area_effect_slice(s_damage_data_aoe *damage, const s_damage_effect_definition *effect_definition,
+                                  const s_damage_object_datum *object, long object_index, long exclude_index,
+                                  CorpseAreaEffectResult *out) {
+    float proximity_weight = 1.0f;
+    bool in_cone = false;
+    bool discard = false;
+// @source source/objects/damage.cpp|bool overlapping = (object->physics_flags >> 9) & 1;|if (effect_definition->shake_radius > 0.0f)
+    out->direction[0] = damage->direction.i;
+    out->direction[1] = damage->direction.j;
+    out->direction[2] = damage->direction.k;
+    out->closest_pos[0] = damage->position.x;
+    out->closest_pos[1] = damage->position.y;
+    out->closest_pos[2] = damage->position.z;
+    out->distance = damage->distance;
+    out->weight = damage->weight;
+    out->cone_amount = damage->cone_amount;
+    out->discarded = (unsigned char)(discard ? 1 : 0);
+    out->close_spike = damage->close;
+    out->in_cone = (unsigned char)(in_cone ? 1 : 0);
+    out->overlapping = (unsigned char)(overlapping ? 1 : 0);
+}
+
+// ---- Melee 5x5 ray fan + target priority selection ----
+
+// @source source/units/units.cpp|static const float k_units_melee_attack_ray_offset =|;
+
+typedef bool (*melee_ray_fn)(void *ctx, const float *start, const float *vector, MeleeRayHit *out);
+
+namespace melee_fan_ns {
+using namespace corpse_response;
+struct s_melee_ray_ctx {
+    melee_ray_fn cb;
+    void *user_ctx;
+    int rays_tested;
+    int attacker_team;
+    struct unit_view {
+        struct {
+            long object_type;
+            long parent_object_index;
+            long havok_component_index;
+        } object;
+        struct {
+            long team;
+            long actor_index;
+            real_vector3d aiming_vector;
+        } unit;
+    } attacker, last_hit;
+    s_object_header hit_header;
+};
+
+#ifdef __wasm__
+static s_melee_ray_ctx g_melee;
+#else
+static thread_local s_melee_ray_ctx g_melee;
+#endif
+
+struct c_global_material_type { short m_index; };
+struct collision_result {
+    long type;
+    long object_index;
+    long structure_bsp_index;
+    long breakable_surface;
+    long breakable_surface_bit;
+    long instance_index;
+    long surface_index;
+    long material_index;
+    unsigned long flags;
+    float fraction;
+    real_point3d point;
+    real_plane3d plane;
+    c_global_material_type global_material;
+};
+struct s_havok_ray_test {
+    real_point3d start;
+    real_vector3d vector;
+    long object_index;
+    float fraction;
+    real_vector3d normal;
+};
+struct s_havok_constants_shim { float minimum_radius; };
+static constexpr s_havok_constants_shim g_havok_constants{0.01f};
+static constexpr int k_projectiles_collision_test_flags = 0;
+
+using unit_datum = s_melee_ray_ctx::unit_view;
+enum e_game_team { _team_none = -1 };
+static unit_datum *unit_get(long idx) { return idx == 0 ? &g_melee.attacker : &g_melee.last_hit; }
+static s_object_header *object_header_get(long idx) {
+    g_melee.hit_header.object_type = (idx == 0 ? g_melee.attacker.object.object_type : g_melee.last_hit.object.object_type);
+    return &g_melee.hit_header;
+}
+static float units_melee_attack_bounds_k_get(const real_vector3d *b) { return b->k; }
+static float units_melee_attack_aiming_i_get(const unit_datum *u) { return u->unit.aiming_vector.i; }
+static long units_melee_attack_abs(long v) { return v < 0 ? -v : v; }
+static c_global_material_type units_melee_attack_material(short m) { return {m}; }
+static void unit_clamp_point_to_physics_shape(long, real_point3d *, float) {}
+static bool game_team_is_ally(e_game_team a, e_game_team b) { return a != _team_none && a == b; }
+static bool havok_ray_cast_in_world(s_havok_ray_test *, long, long, long) { return false; }
+
+static bool collision_test_vector(int, bool, const real_point3d *start, const real_vector3d *vector,
+                                  long, long, long, collision_result *col) {
+    g_melee.rays_tested++;
+    MeleeRayHit hit{};
+    float s[3] = {start->x, start->y, start->z};
+    float v[3] = {vector->i, vector->j, vector->k};
+    if (!g_melee.cb || !g_melee.cb(g_melee.user_ctx, s, v, &hit)) return false;
+    col->type = hit.hit_type;
+    col->flags = hit.flags;
+    col->object_index = hit.object_index;
+    col->fraction = hit.fraction;
+    col->point = {hit.point[0], hit.point[1], hit.point[2]};
+    col->plane.n = {hit.normal[0], hit.normal[1], hit.normal[2]};
+    col->global_material.m_index = (short)hit.global_material;
+    col->material_index = hit.material_index;
+    col->structure_bsp_index = 0;
+    col->breakable_surface = NONE;
+    col->breakable_surface_bit = NONE;
+    col->instance_index = NONE;
+    col->surface_index = NONE;
+    g_melee.last_hit.object.object_type = hit.object_type;
+    g_melee.last_hit.object.parent_object_index = hit.parent_object_index;
+    g_melee.last_hit.object.havok_component_index = NONE;
+    g_melee.last_hit.unit.team = hit.team;
+    g_melee.last_hit.unit.actor_index = NONE;
+    return true;
+}
+
+static void run_melee_fan(const real_point3d *camera_pos, const real_vector3d *aim_dir,
+                          const real_vector3d *melee_bounds, int attacker_team, bool attacker_is_ai,
+                          melee_ray_fn cb, void *user_ctx, CorpseMeleeResult *out) {
+    g_melee.cb = cb;
+    g_melee.user_ctx = user_ctx;
+    g_melee.rays_tested = 0;
+    g_melee.attacker_team = attacker_team;
+    g_melee.attacker.object.object_type = 0;
+    g_melee.attacker.object.parent_object_index = NONE;
+    g_melee.attacker.object.havok_component_index = NONE;
+    g_melee.attacker.unit.team = attacker_team;
+    g_melee.attacker.unit.actor_index = attacker_is_ai ? 1 : NONE;
+    g_melee.attacker.unit.aiming_vector = *aim_dir;
+
+    long unit_index = 0;
+    unit_datum *unit = &g_melee.attacker;
+    struct { long object_type; } def_storage{0};
+    auto *definition = &def_storage;
+    real_point3d camera_position = *camera_pos;
+    const real_vector3d *bounds = melee_bounds;
+    long target_index = NONE;
+    short target_type = NONE;
+    long best_distance = 0x7fffffff;
+    float best_fraction = 1.0f;
+    bool allied = false;
+    real_point3d position = camera_position;
+    real_vector3d normal = k_up3d;
+    long breakable_surface_set_index = NONE;
+    long breakable_surface_index = NONE;
+    long breakable_surface_instance_index = NONE;
+    long breakable_surface_bsp_index = NONE;
+    long breakable_surface_cluster_index = NONE;
+    long model_region_index = NONE;
+    c_global_material_type material{NONE};
+    real_vector3d left{};
+    real_vector3d up{};
+
+    {
+// @source source/units/units.cpp|normalize3d(perpendicular3d(&unit->unit.aiming_vector, &left));|material = global_material_resolve_underwater_material_proxy
+    }
+
+    (void)breakable_surface_set_index;
+    (void)breakable_surface_index;
+    (void)breakable_surface_instance_index;
+    (void)breakable_surface_bsp_index;
+    (void)breakable_surface_cluster_index;
+    (void)model_region_index;
+    (void)material;
+
+    out->hit = (unsigned char)(target_index != NONE ? 1 : 0);
+    out->allied = (unsigned char)(allied ? 1 : 0);
+    out->target_type = target_type;
+    out->target_index = (int)target_index;
+    out->best_distance = (int)best_distance;
+    out->rays_tested = g_melee.rays_tested;
+    out->best_fraction = best_fraction;
+    out->position[0] = position.x;
+    out->position[1] = position.y;
+    out->position[2] = position.z;
+    out->normal[0] = normal.i;
+    out->normal[1] = normal.j;
+    out->normal[2] = normal.k;
+}
+} // namespace melee_fan_ns
+
+// ---- Postmortem crouch contact on corpse "body" marker ----
+
+// @source source/motor/motor_system_biped.cpp|static const float k_motor_system_biped_crouch_epsilon =|;
+
+namespace crouch_corpse_ns {
+using namespace corpse_response;
+static bool crouch_physics_flag_test(const unsigned long *flags, long bit) {
+    return ((*flags >> bit) & 1ul) != 0;
+}
+static int crouch_game_tick_rate() { return 30; }
+static bool motor_system_in_airborne_state(long) { return g_ctx->biped.biped.physics.m_mode != 0; }
+static void *object_get(long idx) { return object_get_raw(idx); }
+static long objects_in_sphere(long, long, const int *, const real_point3d *, float, long *indices, long max_count) {
+    long n = g_ctx->crouch_count < max_count ? g_ctx->crouch_count : max_count;
+    for (long i = 0; i < n; ++i) indices[i] = 100 + i;
+    return n;
+}
+static long internal_object_get_markers_by_string_id(long idx, long string_id, object_marker *marker, long, bool) {
+    if (string_id != 177 || idx < 100 || idx >= 100 + g_ctx->crouch_count) return 0;
+    const auto &c = g_ctx->crouch_candidates[idx - 100];
+    marker->matrix.position = {c.body_marker_pos[0], c.body_marker_pos[1], c.body_marker_pos[2]};
+    marker->matrix.up = {c.body_marker_up[0], c.body_marker_up[1], c.body_marker_up[2]};
+    return 1;
+}
+static c_havok_component *motor_system_biped_crouch_havok_component_get(long idx) {
+    g_ctx->crouch_active_idx = (int)idx;
+    return &g_ctx->crouch_havoks[idx];
+}
+static short motor_system_biped_crouch_controlling_rigid_body_index(const c_havok_component *c) {
+    return (short)c->m_object_postion_controlling_rigid_body_index;
+}
+static real_point3d *motor_system_biped_point3d_from_line3d(const real_point3d *p, const real_vector3d *v, float t,
+                                                            real_point3d *out) {
+    return point_from_line3d(p, v, t, out);
+}
+
+static void run_crouch_slice(long biped_index, float crouch_delta) {
+    biped_datum *biped = &g_ctx->biped;
+    biped_definition *definition = &g_ctx->biped_def;
+    struct { unsigned long state; } mover_storage{0};
+    auto *mover = &mover_storage;
+// @source source/motor/motor_system_biped.cpp|if (biped->object.parent_object_index == -1 && biped->unit.player_index != -1 &&|mover->state |= 1;
+    (void)mover;
+}
+} // namespace crouch_corpse_ns
+
+// ---- Exported C ABI ----
+
+extern "C" void h3_corpse_damage_impulse(
+    float instantaneous_acceleration,
+    float object_scale,
+    unsigned int damage_flags,
+    float damage_scale,
+    const float *direction,
+    const float *point,
+    const float *cur_vel,
+    bool dead,
+    int relaxation_state,
+    int physics_mode,
+    unsigned int unit_flags,
+    unsigned int biped_def_unit_flags,
+    unsigned int biped_def_phys_flags,
+    bool any_body_active,
+    int rigid_body_count,
+    int current_tick,
+    unsigned int *rng_seed,
+    bool apply_acceleration,
+    bool ignore_acceleration,
+    bool ignore_node_index,
+    int node_index,
+    CorpseImpulseResult *out) {
+    auto &c = *g_ctx;
+    c = s_corpse_ctx{};
+    c.time_globals.ticks_per_second = 30;
+    c.time_globals.time = current_tick;
+    c.effect.damage.instantaneous_acceleration = instantaneous_acceleration;
+    c.effect.damage.flags = damage_flags;
+    c.obj_def.acceleration_scale = object_scale;
+    c.obj_def.object_type = 0; // _object_type_biped
+    c.biped_def.unit.flags = biped_def_unit_flags;
+    c.biped_def.physics.flags = biped_def_phys_flags;
+
+    c.header.object_type = 0;
+    c.header.datum = &c.damage_obj;
+
+    c.damage_obj.object_type = 0;
+    c.damage_obj.definition_index = 0;
+    c.damage_obj.parent_object_index = NONE;
+    c.damage_obj.havok_component_index = 0;
+    c.damage_obj.component_index = 0;
+    c.damage_obj.damage_flags = dead ? FLAG(2) : 0;
+    c.damage_obj.physics_flags = any_body_active ? 0 : FLAG(9);
+    c.damage_obj.unit.unit_flags = unit_flags;
+    c.damage_obj.unit.player_index = NONE;
+
+    c.biped.object.object_type = 0;
+    c.biped.object.definition_index = 0;
+    c.biped.object.parent_object_index = NONE;
+    c.biped.object.havok_component_index = 0;
+    c.biped.object.damage_flags = dead ? FLAG(2) : 0;
+    c.biped.object.physics_flags = any_body_active ? 0 : FLAG(9);
+    c.biped.object.linear_velocity = {cur_vel[0], cur_vel[1], cur_vel[2]};
+    c.biped.unit.unit_flags = unit_flags;
+    c.biped.unit.player_index = NONE;
+    c.biped.unit.motor_program.offset = (short)__builtin_offsetof(biped_datum, dead_holder);
+    c.biped.biped.physics.m_mode = physics_mode;
+    c.biped.biped.physics.m_flags = 0;
+    c.biped.biped.physics.dead_mode.m_contact_ticks = 9;
+    c.biped.biped.physics.dead_mode.m_ground_ticks = 9;
+    c.biped.dead_holder.state = (signed char)relaxation_state;
+    c.biped.dead_holder.ground_ticks = 127;
+    c.biped.dead_holder.airborne_ticks = 0;
+    c.biped.dead_holder.last_airborne_time = -1;
+    c.biped.dead_holder.last_motion_time = -1;
+
+    int body_n = PIN(rigid_body_count, 1, 64);
+    c.havok.m_flags = FLAG(3) | FLAG(8);
+    c.havok.m_object_index = 0;
+    c.havok.m_object_postion_controlling_rigid_body_index = 0;
+    c.havok.m_rigid_bodies.m_data = c.body_entries;
+    c.havok.m_rigid_bodies.m_size = body_n;
+    for (int i = 0; i < body_n; ++i) {
+        c.bodies[i].active = any_body_active;
+        c.bodies[i].activate_calls = 0;
+        c.bodies[i].m_motion.m_type = 0;
+        c.bodies[i].m_motion.mass = 1.0f;
+        c.bodies[i].m_motion.linear_accel_applied = k_zero3d;
+        c.bodies[i].m_motion.angular_torque_applied = k_zero3d;
+        c.bodies[i].m_motion.applied_linear = false;
+        c.bodies[i].m_motion.applied_angular = false;
+        c.body_entries[i].m_rigid_body = &c.bodies[i];
+        c.body_entries[i].m_flags = 0;
+    }
+
+    c.rng_seed = rng_seed ? *rng_seed : 1u;
+
+    s_damage_owner owner{NONE, NONE, NONE};
+    real_vector3d dir{direction[0], direction[1], direction[2]};
+    real_point3d pt{point[0], point[1], point[2]};
+
+    // Step 1: source/objects/damage.cpp::damage_handle_acceleration
+    damage_handle_acceleration(0, 0, node_index, &owner, damage_scale, &dir, &pt,
+                               apply_acceleration, ignore_acceleration, ignore_node_index);
+
+    if (c.submitted_accel) {
+        // Step 2: source/objects/objects.cpp::object_apply_acceleration_info
+        //   -> object_clamp_acceleration -> biped_accelerate
+        //   -> biped_dead_force_airborne_submit -> biped_dead_reset_airborne_state
+        //   -> havok_object_apply_acceleration -> havok_component_activate_rigid_bodies
+        real_vector3d accel = c.submitted_vec;
+        object_clamp_acceleration(0, &accel);
+        biped_accelerate(0, &accel);
+    }
+
+    if (rng_seed) *rng_seed = (unsigned int)c.rng_seed;
+
+    int activated_n = 0;
+    int accel_n = 0;
+    for (int i = 0; i < body_n; ++i) {
+        if (c.bodies[i].activate_calls > 0) activated_n++;
+        if (c.bodies[i].m_motion.applied_linear || c.bodies[i].m_motion.applied_angular) accel_n++;
+    }
+
+    *out = CorpseImpulseResult{};
+    out->applied = (unsigned char)(c.submitted_accel && c.applied_via_havok ? 1 : 0);
+    out->woke_bodies = (unsigned char)((c.woke_at_rest || activated_n > 0) ? 1 : 0);
+    out->force_airborne = (unsigned char)(c.force_airborne_called ? 1 : 0);
+    out->new_relaxation_state = c.biped.dead_holder.state;
+    out->reset_airborne_ticks = c.biped.dead_holder.airborne_ticks;
+    out->reset_ground_ticks = c.biped.dead_holder.ground_ticks;
+    out->reset_contact_ticks = c.biped.biped.physics.dead_mode.m_contact_ticks;
+    out->last_airborne_time = (int)c.biped.dead_holder.last_airborne_time;
+    out->last_motion_time = (int)c.biped.dead_holder.last_motion_time;
+    out->apply_all_bodies = (unsigned char)(c.target_node_index == NONE ? 1 : 0);
+    out->apply_linear = (unsigned char)(c.apply_linear_flag ? 1 : 0);
+    out->apply_angular = (unsigned char)(c.apply_angular_flag ? 1 : 0);
+    out->set_biped_flag = (unsigned char)(c.submitted_set_biped_flag ? 1 : 0);
+    out->target_body_index = (int)c.target_node_index;
+    out->activated_body_count = activated_n;
+    out->accelerated_body_count = accel_n;
+    out->linear_accel[0] = c.applied_linear_vec.i;
+    out->linear_accel[1] = c.applied_linear_vec.j;
+    out->linear_accel[2] = c.applied_linear_vec.k;
+    out->angular_accel[0] = c.applied_angular_vec.i;
+    out->angular_accel[1] = c.applied_angular_vec.j;
+    out->angular_accel[2] = c.applied_angular_vec.k;
+}
+
+extern "C" void h3_corpse_area_effect(
+    const float *blast_origin,
+    const float *cone_direction,
+    float inner_cone_angle,
+    float outer_cone_angle,
+    float radius_lower,
+    float radius_upper,
+    float aoe_spike_radius,
+    unsigned int effect_flags,
+    const float *com,
+    const float *closest_point,
+    bool has_havok_closest,
+    const float *bounding_center,
+    float bounding_radius,
+    float bounds_z0,
+    float bounds_z1,
+    bool has_physics_bbox,
+    bool at_rest,
+    bool has_contacts,
+    bool in_early_mover,
+    CorpseAreaEffectResult *out) {
+    auto &c = *g_ctx;
+    c = s_corpse_ctx{};
+    c.header.object_type = 0; // biped
+    c.header.datum = &c.damage_obj;
+    c.damage_obj.object_type = 0;
+    c.damage_obj.component_index = has_physics_bbox || has_havok_closest ? 0 : NONE;
+    c.damage_obj.physics_flags = (at_rest ? FLAG(9) : 0) | (in_early_mover ? FLAG(4) : 0);
+    c.aoe_has_bbox = has_physics_bbox;
+    c.aoe_bbox = {0.0f, 0.0f, 0.0f, 0.0f, bounds_z0, bounds_z1};
+    c.aoe_has_contacts = has_contacts;
+    c.aoe_has_closest = has_havok_closest;
+    c.aoe_com = {com[0], com[1], com[2]};
+    c.aoe_closest = {closest_point[0], closest_point[1], closest_point[2]};
+    c.aoe_bounding_center = {bounding_center[0], bounding_center[1], bounding_center[2]};
+    c.aoe_bounding_radius = bounding_radius;
+
+    c.effect.damage.dmg_inner_cone_angle = inner_cone_angle;
+    c.effect.damage.dmg_outer_cone_angle = outer_cone_angle;
+    c.effect.radius.lower = radius_lower;
+    c.effect.radius.upper = radius_upper;
+    c.effect.aoe_spike_radius = aoe_spike_radius;
+    c.effect.effect_flags = effect_flags;
+    c.effect.shake_radius = 0.0f;
+
+    s_damage_data_aoe dmg{};
+    dmg.position = {blast_origin[0], blast_origin[1], blast_origin[2]};
+    dmg.cone_direction = {cone_direction[0], cone_direction[1], cone_direction[2]};
+    dmg.cone_amount = 1.0f;
+    dmg.amount = 1.0f;
+    dmg.ultimate_parent_index = NONE;
+    dmg.proximity = nullptr;
+
+    run_area_effect_slice(&dmg, &c.effect, &c.damage_obj, 0, NONE, out);
+}
+
+extern "C" void h3_corpse_melee_fan(
+    const float *camera_pos,
+    const float *aim_dir,
+    const float *melee_bounds,
+    int attacker_team,
+    bool attacker_is_ai,
+    melee_ray_fn cb,
+    void *user_ctx,
+    CorpseMeleeResult *out) {
+    real_point3d cam{camera_pos[0], camera_pos[1], camera_pos[2]};
+    real_vector3d aim{aim_dir[0], aim_dir[1], aim_dir[2]};
+    real_vector3d b{melee_bounds[0], melee_bounds[1], melee_bounds[2]};
+    melee_fan_ns::run_melee_fan(&cam, &aim, &b, attacker_team, attacker_is_ai, cb, user_ctx, out);
+}
+
+extern "C" void h3_corpse_crouch_impulse(
+    const float *player_origin,
+    float standing_height,
+    float crouching_height,
+    float crouch_delta,
+    bool player_alive,
+    bool player_airborne,
+    bool player_in_vehicle,
+    bool is_player,
+    const CrouchCorpseCandidate *corpses,
+    int corpse_count,
+    CorpseCrouchResult *out) {
+    auto &c = *g_ctx;
+    c = s_corpse_ctx{};
+    c.crouch_player_origin = {player_origin[0], player_origin[1], player_origin[2]};
+    c.biped_def.physics.height_standing = standing_height;
+    c.biped_def.physics.height_crouching = crouching_height;
+    c.biped.object.parent_object_index = player_in_vehicle ? 1 : NONE;
+    c.biped.object.damage_flags = player_alive ? 0 : FLAG(2);
+    c.biped.unit.player_index = is_player ? 0 : NONE;
+    c.biped.biped.physics.m_mode = player_airborne ? 1 : 0;
+
+    int n = PIN(corpse_count, 0, 8);
+    c.crouch_candidates = corpses;
+    c.crouch_count = n;
+    for (int i = 0; i < n; ++i) {
+        c.crouch_candidate_bipeds[i].object.parent_object_index = NONE;
+        c.crouch_candidate_bipeds[i].object.damage_flags = corpses[i].dead ? FLAG(2) : 0;
+        c.crouch_candidate_bipeds[i].object.havok_component_index = corpses[i].has_physics_model ? i : NONE;
+        c.crouch_candidate_bipeds[i].dead_holder.state = (signed char)corpses[i].relaxation_state;
+        c.crouch_havoks[i].m_flags = corpses[i].has_physics_model ? FLAG(8) : 0;
+        c.crouch_havoks[i].m_object_postion_controlling_rigid_body_index = 0;
+        c.crouch_havoks[i].m_rigid_bodies.m_size = 1;
+    }
+
+    crouch_corpse_ns::run_crouch_slice(0, crouch_delta);
+
+    *out = CorpseCrouchResult{};
+    out->applied = (unsigned char)(c.crouch_applied ? 1 : 0);
+    out->woke_relaxation = (unsigned char)(c.crouch_woke ? 1 : 0);
+    out->corpse_id = c.crouch_applied ? corpses[c.crouch_active_idx].corpse_id : NONE;
+    out->point[0] = c.crouch_point.x;
+    out->point[1] = c.crouch_point.y;
+    out->point[2] = c.crouch_point.z;
+    out->acceleration[0] = c.crouch_accel.i;
+    out->acceleration[1] = c.crouch_accel.j;
+    out->acceleration[2] = c.crouch_accel.k;
+}
+
+#undef game_time_globals
+#pragma pop_macro("__assume")
+#pragma pop_macro("sqrtf")
+#pragma pop_macro("fabs")
+#pragma pop_macro("fabsf")
+#pragma pop_macro("TAG_GET")
+#pragma pop_macro("OBJECT_GET")
+#pragma pop_macro("TEST_BIT")
+#pragma pop_macro("FLAG")
+#pragma pop_macro("PIN")
+#pragma pop_macro("MAX")
+#pragma pop_macro("MIN")
+#pragma pop_macro("NONE")
+#pragma pop_macro("NULL")
+
+} // namespace corpse_response

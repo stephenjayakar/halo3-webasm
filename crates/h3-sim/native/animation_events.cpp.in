@@ -1,0 +1,54 @@
+// Mixer clock and event lookup in the supplied animation graph. Compact
+// tag tables are rebuilt on the stack because native pointers, WASM offsets
+// and the original engine's tag indices have different representations.
+namespace animation_events {
+struct s_tag_reference { long index; };
+struct s_tag_block { long count; const void *address; };
+// @source source/animations/animation_definitions.cpp|struct s_animation_event_reference|class c_weapon_class;
+// @source source/animations/animation_definition_types.h|struct s_frame_event|struct s_object_space_correction;
+// @source source/animations/animation_definitions_internal.h|struct s_animation_range_event_data|extern "C" unsigned long check_animation_frame_range_for_events(
+struct c_model_animation_graph {
+    s_tag_block m_sound_references, m_effect_references;
+};
+struct c_model_animation {
+    struct {
+        const s_frame_event *begin() const {return nullptr;}
+        long count() const {return 0;}
+    } frame_events;
+    s_tag_block sound_events, effect_events, dialogue_events;
+};
+static __forceinline const s_animation_event_reference *
+// @source source/animations/animation_definitions.cpp|animation_definitions_sound_reference(const c_model_animation_graph *graph, long index)|bool animation_definitions_try_and_get_data(
+struct Event {
+    short frame;
+    unsigned short flags;
+    int effect;
+};
+static_assert(sizeof(Event)==8 && sizeof(long)==4);
+#ifdef __wasm__
+static unsigned emitted;
+#else
+static thread_local unsigned emitted;
+#endif
+static void collect(const s_animation_range_event_data *data, long) {
+    if(data->type==1 || data->type==2) emitted |= 1u<<data->u.asset.asset;
+}
+extern "C" unsigned h3_animation_asset_events(const Event *events,unsigned n, float start, float end,
+                                               unsigned short channel_flags) {
+    if(!n || n>32)return 0;
+    s_animation_event_reference refs[32];
+    s_animation_asset_event sounds[32], effects[32];
+    long sound_count=0, effect_count=0;
+    for(unsigned i=0;i<n;i++){
+        refs[i]={{(long)i},events[i].flags,0};
+        auto &asset = events[i].effect ? effects[effect_count++] : sounds[sound_count++];
+        asset={(short)i,events[i].frame,0};
+    }
+    c_model_animation_graph graph{{(long)n,refs},{(long)n,refs}};
+    c_model_animation animation{{},{sound_count,sounds},{effect_count,effects},{0,nullptr}};
+    s_animation_playback_flags flags{channel_flags};
+    emitted=0;
+    check_animation_frame_range_for_events(&graph,&animation,&flags,start,end,collect,0);
+    return emitted;
+}
+} // namespace animation_events
