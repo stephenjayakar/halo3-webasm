@@ -29,6 +29,7 @@ Read the [amended upstream license](LICENSE) before use. Keep generated data loc
 * Main Menu has a CSS bug that covers numBots
 * Forge doesn't work right now
 * Some objects, like traffic cones, don't have physics
+* Mobile support is untested
 
 # Attributions
 * halo 3 decomp: https://github.com/summers-aaron/halo-3
